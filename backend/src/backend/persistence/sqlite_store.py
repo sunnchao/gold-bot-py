@@ -5,38 +5,31 @@ DDL 完全由 migrations/ 控制;本模块只做查询层。
 
 from __future__ import annotations
 
-import math
 from typing import Any
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
 
 from backend.persistence.helpers import (
-    DEFAULT_MAX_BARS_PER_SERIES,
     account_id,
     build_runtime_command,
     build_stored_command,
     candidate_signal_decision_event,
     clone_record,
     command_decision_event,
-    command_delivery_rejection,
     command_result_decision_event,
     current_timestamp,
     filter_shadow_comparisons,
     from_json,
     is_active_ai_approve_pending,
     is_pending_signal_expired,
+    is_runtime_command_expired,
     normalize_api_token,
     normalize_decision_event,
     normalize_pending_signal,
     normalize_position_state,
-    normalize_symbol,
-    normalize_timeframe,
     numeric_field,
     position_state_from_row,
-    prepare_bar_rows,
-    requires_batch_cancel,
-    resolve_display_symbols,
     string_array_field,
     string_field,
     summarize_shadow_comparisons,
@@ -48,22 +41,9 @@ from backend.persistence.helpers import (
 from backend.persistence.records import EaRecord, StoredCommand, is_runtime_mode
 
 
-def _bar_opt_float(value: Any) -> float | None:
-    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
-        return float(value)
-    return None
-
-
-def _bar_opt_int(value: Any) -> int | None:
-    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
-        return int(value)
-    return None
-
-
 class SqliteEaStore:
-    def __init__(self, path: str, *, max_bars_per_series: int = DEFAULT_MAX_BARS_PER_SERIES) -> None:
+    def __init__(self, path: str) -> None:
         self._path = path
-        self._max_bars_per_series = max(1, int(max_bars_per_series))
         self._engine = create_async_engine(f"sqlite+aiosqlite:///{path}")
 
     # ------------------------------------------------------------------ 基础
@@ -100,36 +80,27 @@ class SqliteEaStore:
                 DO UPDATE SET payload_json = excluded.payload_json, updated_at = CURRENT_TIMESTAMP
                 """
             ),
-            {
-                "kind": kind,
-                "account": account,
-                # 写侧统一 upper():GOLDM#(bars) 与 GOLDm#(tick/positions) 曾分裂成两行,
-                # 只有折叠后才能收敛为单一行,避免陈旧变体被读侧命中。
-                "symbol": normalize_symbol(symbol),
-                "timeframe": normalize_timeframe(timeframe),
-                "payload": to_json(payload),
-            },
+            {"kind": kind, "account": account, "symbol": symbol, "timeframe": timeframe, "payload": to_json(payload)},
         )
 
     async def _get_snapshot(
         self, conn: AsyncConnection, kind: str, account: str, symbol: str, timeframe: str = ""
     ) -> EaRecord | None:
-        # 大小写不敏感匹配(写侧已 upper,读侧兜底折叠以兼容历史数据)。
-        # 历史库可能残留同品种的大小写变体,按 updated_at 倒序取最新一条 —— 若取最旧
-        # 会读到几个月前的陈旧 K 线,分析引擎拿到与实时价脱节的价格后直接降级不可用。
+        # 大小写不敏感匹配:/bars 入库 upper() 而 /tick /positions 保留 EA 原样,
+        # 查询侧统一折叠,避免 GOLDM#(bars) 与 GOLDm#(tick/positions) 分裂。
         row = await self._row(
             conn,
             f"""
             SELECT payload_json FROM ea_snapshots
             WHERE kind = :kind AND account_id = :account
-              AND upper(trim(symbol)) = :symbol AND upper(trim(timeframe)) = :timeframe
-            ORDER BY updated_at DESC, {self._row_order_column} DESC
+              AND upper(symbol) = upper(:symbol) AND timeframe = :timeframe
+            ORDER BY {self._row_order_column} ASC
             LIMIT 1
             """,
             kind=kind,
             account=account,
-            symbol=normalize_symbol(symbol),
-            timeframe=normalize_timeframe(timeframe),
+            symbol=symbol,
+            timeframe=timeframe,
         )
         return from_json(row["payload_json"]) if row is not None and isinstance(row.get("payload_json"), str) else None
 
@@ -161,187 +132,17 @@ class SqliteEaStore:
             return await self._get_snapshot(conn, "tick", account_id_, symbol)
 
     async def save_bars(self, payload: EaRecord) -> None:
-        acc = account_id(payload)
-        raw_sym = symbol_default(payload)
-        norm_sym = normalize_symbol(raw_sym)
-        norm_tf = normalize_timeframe(string_field(payload, "timeframe"))
-        raw_bars = payload.get("bars")
-        incoming = [b for b in raw_bars if isinstance(b, dict)] if isinstance(raw_bars, list) else []
-
         async with self._connect() as conn:
-            if incoming:
-                cnt_row = await self._row(
-                    conn,
-                    """
-                    SELECT COUNT(*) AS cnt FROM market_bars
-                    WHERE account_id = :account AND symbol = :symbol AND timeframe = :timeframe
-                    """,
-                    account=acc,
-                    symbol=norm_sym,
-                    timeframe=norm_tf,
-                )
-                existing_cnt = int(cnt_row["cnt"]) if cnt_row is not None else 0
-                combined = incoming
-                if existing_cnt == 0:
-                    legacy = await self._get_snapshot(conn, "bars", acc, norm_sym, norm_tf)
-                    if legacy is not None and isinstance(legacy.get("bars"), list) and legacy["bars"]:
-                        legacy_bars = [b for b in legacy["bars"] if isinstance(b, dict)]
-                        combined = [*legacy_bars, *incoming]
-
-                prepared = prepare_bar_rows(combined)
-                if prepared:
-                    now_iso = current_timestamp()
-                    await conn.execute(
-                        text(
-                            """
-                            INSERT INTO market_bars (
-                                account_id, symbol, timeframe, bar_time, bar_time_ms,
-                                open, high, low, close, volume, payload_json, updated_at
-                            ) VALUES (
-                                :account_id, :symbol, :timeframe, :bar_time, :bar_time_ms,
-                                :open, :high, :low, :close, :volume, :payload_json, :updated_at
-                            )
-                            ON CONFLICT(account_id, symbol, timeframe, bar_time) DO UPDATE SET
-                                bar_time_ms = excluded.bar_time_ms,
-                                open = excluded.open,
-                                high = excluded.high,
-                                low = excluded.low,
-                                close = excluded.close,
-                                volume = excluded.volume,
-                                payload_json = excluded.payload_json,
-                                updated_at = excluded.updated_at
-                            """
-                        ),
-                        [
-                            {
-                                "account_id": acc,
-                                "symbol": norm_sym,
-                                "timeframe": norm_tf,
-                                "bar_time": bar_time,
-                                "bar_time_ms": bar_time_ms,
-                                "open": _bar_opt_float(bar.get("open")),
-                                "high": _bar_opt_float(bar.get("high")),
-                                "low": _bar_opt_float(bar.get("low")),
-                                "close": _bar_opt_float(bar.get("close")),
-                                "volume": _bar_opt_int(bar.get("volume")),
-                                "payload_json": to_json(bar),
-                                "updated_at": now_iso,
-                            }
-                            for bar_time, bar_time_ms, bar in prepared
-                        ],
-                    )
-                    total_row = await self._row(
-                        conn,
-                        """
-                        SELECT COUNT(*) AS cnt FROM market_bars
-                        WHERE account_id = :account AND symbol = :symbol AND timeframe = :timeframe
-                        """,
-                        account=acc,
-                        symbol=norm_sym,
-                        timeframe=norm_tf,
-                    )
-                    total_cnt = int(total_row["cnt"]) if total_row is not None else 0
-                    if total_cnt > self._max_bars_per_series:
-                        cutoff = await self._row(
-                            conn,
-                            """
-                            SELECT bar_time_ms, bar_time FROM market_bars
-                            WHERE account_id = :account AND symbol = :symbol AND timeframe = :timeframe
-                            ORDER BY bar_time_ms DESC, bar_time DESC
-                            LIMIT 1 OFFSET :offset
-                            """,
-                            account=acc,
-                            symbol=norm_sym,
-                            timeframe=norm_tf,
-                            offset=self._max_bars_per_series - 1,
-                        )
-                        if cutoff is not None:
-                            await conn.execute(
-                                text(
-                                    """
-                                    DELETE FROM market_bars
-                                    WHERE account_id = :account AND symbol = :symbol AND timeframe = :timeframe
-                                      AND (
-                                          bar_time_ms < :cut_ms
-                                          OR (bar_time_ms = :cut_ms AND bar_time < :cut_time)
-                                      )
-                                    """
-                                ),
-                                {
-                                    "account": acc,
-                                    "symbol": norm_sym,
-                                    "timeframe": norm_tf,
-                                    "cut_ms": int(cutoff["bar_time_ms"]),
-                                    "cut_time": str(cutoff["bar_time"]),
-                                },
-                            )
-
-            marker: EaRecord = {
-                "account_id": acc,
-                "symbol": raw_sym,
-                "timeframe": norm_tf,
-                "bars": [],
-                "stored_in": "market_bars",
-            }
-            await self._save_snapshot(conn, "bars", acc, raw_sym, marker, norm_tf)
+            await self._save_snapshot(
+                conn, "bars", account_id(payload), symbol_default(payload), payload, string_field(payload, "timeframe")
+            )
             await conn.commit()
 
-    async def get_bars(
-        self,
-        account_id_: str,
-        symbol: str,
-        timeframe: str,
-        *,
-        limit: int | None = None,
-    ) -> list[EaRecord]:
-        norm_sym = normalize_symbol(symbol)
-        norm_tf = normalize_timeframe(timeframe)
+    async def get_bars(self, account_id_: str, symbol: str, timeframe: str) -> list[EaRecord]:
         async with self._connect() as conn:
-            if limit is not None and limit > 0:
-                rows = await self._rows(
-                    conn,
-                    """
-                    SELECT payload_json FROM market_bars
-                    WHERE account_id = :account AND symbol = :symbol AND timeframe = :timeframe
-                    ORDER BY bar_time_ms DESC, bar_time DESC
-                    LIMIT :limit
-                    """,
-                    account=account_id_,
-                    symbol=norm_sym,
-                    timeframe=norm_tf,
-                    limit=int(limit),
-                )
-                rows.reverse()
-            else:
-                rows = await self._rows(
-                    conn,
-                    """
-                    SELECT payload_json FROM market_bars
-                    WHERE account_id = :account AND symbol = :symbol AND timeframe = :timeframe
-                    ORDER BY bar_time_ms ASC, bar_time ASC
-                    """,
-                    account=account_id_,
-                    symbol=norm_sym,
-                    timeframe=norm_tf,
-                )
-
-            if rows:
-                out: list[EaRecord] = []
-                for row in rows:
-                    raw_json = row.get("payload_json")
-                    if not isinstance(raw_json, str):
-                        continue
-                    parsed = from_json(raw_json)
-                    if isinstance(parsed, dict):
-                        out.append(parsed)
-                return out
-
             record = await self._get_snapshot(conn, "bars", account_id_, symbol, timeframe)
             bars = record.get("bars") if record is not None else None
-            if isinstance(bars, list) and bars:
-                sliced = bars[-int(limit) :] if (limit is not None and limit > 0) else bars
-                return [clone_record(b) for b in sliced if isinstance(b, dict)]
-            return []
+            return [clone_record(b) for b in bars] if isinstance(bars, list) else []
 
     async def claim_bar_close_event(
         self, account_id_: str, symbol: str, timeframe: str, bar_time: str
@@ -357,9 +158,8 @@ class SqliteEaStore:
                 ),
                 {
                     "account": account_id_,
-                    # 折叠大小写,避免同一根 K 线因 GOLDM#/GOLDm# 变体被重复 claim
-                    "symbol": normalize_symbol(symbol),
-                    "timeframe": normalize_timeframe(timeframe),
+                    "symbol": symbol,
+                    "timeframe": timeframe,
                     "bar_time": bar_time,
                 },
             )
@@ -374,19 +174,19 @@ class SqliteEaStore:
     async def get_positions(self, account_id_: str, symbol: str | None = None) -> list[EaRecord]:
         async with self._connect() as conn:
             if symbol is not None and len(symbol) > 0:
-                # 大小写不敏感匹配;历史变体并存(如 GOLDM#/GOLDm# 各存一份)时取
-                # 最新写入的快照,保证读到的是当前持仓而不是陈旧快照。
+                # 大小写不敏感匹配;变体并存(如 GOLDM#/GOLDm# 各存一份)时取最早
+                # 写入的快照(ORDER BY rowid LIMIT 1),避免重复持仓/选行不确定。
                 row = await self._row(
                     conn,
                     f"""
                     SELECT payload_json FROM ea_snapshots
                     WHERE kind = 'positions' AND account_id = :account
-                      AND upper(trim(symbol)) = :symbol
-                    ORDER BY updated_at DESC, {self._row_order_column} DESC
+                      AND upper(symbol) = upper(:symbol)
+                    ORDER BY {self._row_order_column} ASC
                     LIMIT 1
                     """,
                     account=account_id_,
-                    symbol=normalize_symbol(symbol),
+                    symbol=symbol,
                 )
                 payload_str = row.get("payload_json") if row is not None else None
                 record = (
@@ -397,19 +197,8 @@ class SqliteEaStore:
             row_order = self._row_order_column
             rows = await self._rows(
                 conn,
-                f"""
-                SELECT payload_json FROM (
-                    SELECT {row_order} AS rid, payload_json,
-                           ROW_NUMBER() OVER (
-                               PARTITION BY upper(trim(symbol))
-                               ORDER BY updated_at DESC, {row_order} DESC
-                           ) AS rn
-                    FROM ea_snapshots
-                    WHERE kind = 'positions' AND account_id = :account
-                ) ranked
-                WHERE rn = 1
-                ORDER BY rid ASC
-                """,
+                f"SELECT payload_json FROM ea_snapshots "
+                f"WHERE kind = 'positions' AND account_id = :account ORDER BY {row_order} ASC",
                 account=account_id_,
             )
             out: list[EaRecord] = []
@@ -448,9 +237,7 @@ class SqliteEaStore:
                 ),
                 {
                     "account_id": account_id_,
-                    # 折叠大小写:position_states 主键含 symbol,变体并存会让保本/移动止损
-                    # 状态分裂成两套,导致同一持仓的状态读不到。
-                    "symbol": normalize_symbol(symbol),
+                    "symbol": symbol,
                     "ticket": int(normalized["ticket"]),
                     "tp1_hit": 1 if normalized["tp1_hit"] else 0,
                     "tp2_hit": 1 if normalized["tp2_hit"] else 0,
@@ -476,53 +263,43 @@ class SqliteEaStore:
             rows = await self._rows(
                 conn,
                 f"""
-                SELECT ticket, tp1_hit, tp2_hit, max_profit_atr, be_moved, be_trigger_atr, best_sl,
-                       open_time, last_modify_time, add_on_count, last_add_on_time, last_add_on_price,
-                       group_id, group_avg_entry, group_best_sl, trailing_closed
-                FROM (
-                    SELECT ticket, tp1_hit, tp2_hit, max_profit_atr, be_moved, be_trigger_atr, best_sl,
-                           open_time, last_modify_time, add_on_count, last_add_on_time, last_add_on_price,
-                           group_id, group_avg_entry, group_best_sl, trailing_closed,
-                           ROW_NUMBER() OVER (
-                               PARTITION BY upper(trim(symbol)), ticket
-                               ORDER BY last_modify_time DESC, {self._row_order_column} DESC
-                           ) AS rn
-                    FROM position_states
-                    WHERE account_id = :account AND upper(trim(symbol)) = :symbol
-                ) ranked
-                WHERE rn = 1
-                ORDER BY ticket ASC
+                SELECT p.ticket, p.tp1_hit, p.tp2_hit, p.max_profit_atr, p.be_moved, p.be_trigger_atr, p.best_sl,
+                       p.open_time, p.last_modify_time, p.add_on_count, p.last_add_on_time, p.last_add_on_price,
+                       p.group_id, p.group_avg_entry, p.group_best_sl, p.trailing_closed
+                FROM position_states p
+                WHERE p.account_id = :account AND upper(p.symbol) = upper(:symbol)
+                  AND p.{self._row_order_column} = (
+                      SELECT MIN(q.{self._row_order_column}) FROM position_states q
+                      WHERE q.account_id = p.account_id AND upper(q.symbol) = upper(p.symbol)
+                        AND q.ticket = p.ticket
+                  )
+                ORDER BY p.ticket ASC
                 """,
                 account=account_id_,
-                symbol=normalize_symbol(symbol),
+                symbol=symbol,
             )
             states = [position_state_from_row(row) for row in rows]
             states.sort(key=lambda s: int(s["ticket"]))
             return states
 
     async def delete_stale_position_states(self, account_id_: str, symbol: str, active_tickets: list[int]) -> None:
-        normalized_symbol = normalize_symbol(symbol)
         async with self._connect() as conn:
             if not active_tickets:
                 await conn.execute(
                     text(
-                        "DELETE FROM position_states WHERE account_id = :account AND upper(trim(symbol)) = :symbol"
+                        "DELETE FROM position_states WHERE account_id = :account AND upper(symbol) = upper(:symbol)"
                     ),
-                    {"account": account_id_, "symbol": normalized_symbol},
+                    {"account": account_id_, "symbol": symbol},
                 )
             else:
                 placeholders = ", ".join(f":t{i}" for i in range(len(active_tickets)))
                 await conn.execute(
                     text(
                         f"DELETE FROM position_states WHERE account_id = :account "
-                        f"AND upper(trim(symbol)) = :symbol "
+                        f"AND upper(symbol) = upper(:symbol) "
                         f"AND ticket NOT IN ({placeholders})"
                     ),
-                    {
-                        "account": account_id_,
-                        "symbol": normalized_symbol,
-                        **{f"t{i}": t for i, t in enumerate(active_tickets)},
-                    },
+                    {"account": account_id_, "symbol": symbol, **{f"t{i}": t for i, t in enumerate(active_tickets)}},
                 )
             await conn.commit()
 
@@ -763,9 +540,7 @@ class SqliteEaStore:
             await conn.commit()
             return True
 
-    async def poll_commands(
-        self, account_id_: str, *, now_iso: str | None = None, event_controls: bool = True,
-    ) -> list[EaRecord]:
+    async def poll_commands(self, account_id_: str) -> list[EaRecord]:
         async with self._connect() as conn:
             rows = await self._rows(
                 conn,
@@ -778,40 +553,35 @@ class SqliteEaStore:
                 account=account_id_,
             )
             delivered: list[EaRecord] = []
-            delivered_at = now_iso or current_timestamp()
+            delivered_at = current_timestamp()
             for row in rows:
                 command, visible = build_runtime_command(row["command_id"], row)
-                rejection = command_delivery_rejection(command, delivered_at, event_controls)
-                if rejection is not None:
-                    result, error_text = rejection
+                if is_runtime_command_expired(command, delivered_at):
                     await conn.execute(
                         text(
                             """
                             UPDATE runtime_commands
-                            SET status = 'failed', result = :result, ticket = 0,
-                                error_text = :error_text, failed_at = :delivered_at,
+                            SET status = 'failed', result = 'expired', ticket = 0,
+                                error_text = 'command expired before delivery', failed_at = :delivered_at,
                                 updated_at = CURRENT_TIMESTAMP
                             WHERE command_id = :command_id AND account_id = :account AND status = 'queued'
                             """
                         ),
-                        {
-                            "delivered_at": delivered_at, "command_id": row["command_id"], "account": account_id_,
-                            "result": result, "error_text": error_text,
-                        },
+                        {"delivered_at": delivered_at, "command_id": row["command_id"], "account": account_id_},
                     )
-                    failed: StoredCommand = {
+                    expired: StoredCommand = {
                         **command,
                         "status": "failed",
-                        "result": result,
+                        "result": "expired",
                         "ticket": 0,
-                        "error_text": error_text,
+                        "error_text": "command expired before delivery",
                         "failed_at": delivered_at,
                     }
-                    event = command_result_decision_event(failed, result, 0, error_text, delivered_at, visible)
+                    event = command_result_decision_event(
+                        expired, "expired", 0, "command expired before delivery", delivered_at, visible
+                    )
                     if event is not None:
                         await self._insert_decision_event(conn, event)
-                    continue
-                if not event_controls and requires_batch_cancel(command):
                     continue
                 await conn.execute(
                     text(
@@ -898,7 +668,7 @@ class SqliteEaStore:
                 ),
                 {
                     "account_id": payload.get("account_id", ""),
-                    "symbol": normalize_symbol(string_field(payload, "symbol")),
+                    "symbol": payload.get("symbol", ""),
                     "source": payload.get("source", ""),
                     "payload": to_json(payload),
                 },
@@ -909,14 +679,10 @@ class SqliteEaStore:
         async with self._connect() as conn:
             row = await self._row(
                 conn,
-                f"""
-                SELECT payload_json FROM shadow_snapshots
-                WHERE account_id = :account AND upper(trim(symbol)) = :symbol AND source = :source
-                ORDER BY updated_at DESC, {self._row_order_column} DESC
-                LIMIT 1
-                """,
+                "SELECT payload_json FROM shadow_snapshots "
+                "WHERE account_id = :account AND symbol = :symbol AND source = :source",
                 account=account_id_,
-                symbol=normalize_symbol(symbol),
+                symbol=symbol,
                 source=source,
             )
             value = row.get("payload_json") if row is not None else None
@@ -959,10 +725,9 @@ class SqliteEaStore:
     async def list_decision_events(self, filter_: EaRecord) -> list[EaRecord]:
         clauses = ["account_id = :account"]
         params: dict[str, Any] = {"account": string_field(filter_, "account_id")}
-        normalized_symbol = normalize_symbol(string_field(filter_, "symbol"))
-        if len(normalized_symbol) > 0:
-            clauses.append("upper(trim(symbol)) = :symbol")
-            params["symbol"] = normalized_symbol
+        if len(string_field(filter_, "symbol")) > 0:
+            clauses.append("upper(symbol) = upper(:symbol)")
+            params["symbol"] = string_field(filter_, "symbol")
         if len(string_field(filter_, "status")) > 0:
             clauses.append("status = :status")
             params["status"] = string_field(filter_, "status")
@@ -1014,9 +779,7 @@ class SqliteEaStore:
                 await conn.commit()
                 return
             signal["id"] = await self._next_pending_signal_id_in_sqlite(conn)
-            await self._insert_event(
-                conn, "pending_signal", account_id(signal), normalize_symbol(symbol_default(signal)), signal, 1
-            )
+            await self._insert_event(conn, "pending_signal", account_id(signal), symbol_default(signal), signal, 1)
             event = candidate_signal_decision_event(signal)
             if event is not None:
                 await self._insert_decision_event(conn, event)
@@ -1051,7 +814,7 @@ class SqliteEaStore:
                     ),
                     {
                         "account": account_id(signal),
-                        "symbol": normalize_symbol(symbol_default(signal)),
+                        "symbol": symbol_default(signal),
                         "payload": to_json(signal),
                         "row_id": row["row_id"],
                     },
@@ -1065,11 +828,11 @@ class SqliteEaStore:
                 conn,
                 f"""
                 SELECT payload_json FROM ea_events
-                WHERE kind = 'pending_signal' AND account_id = :account AND upper(trim(symbol)) = :symbol
+                WHERE kind = 'pending_signal' AND account_id = :account AND upper(symbol) = upper(:symbol)
                 ORDER BY {self._row_order_column} ASC
                 """,
                 account=account_id_,
-                symbol=normalize_symbol(symbol),
+                symbol=symbol,
             )
             payloads: list[EaRecord] = []
             for row in rows:
@@ -1143,19 +906,8 @@ class SqliteEaStore:
         async with self._connect() as conn:
             rows = await self._rows(
                 conn,
-                f"""
-                SELECT payload_json FROM (
-                    SELECT {self._row_order_column} AS rid, payload_json,
-                           ROW_NUMBER() OVER (
-                               PARTITION BY upper(trim(symbol))
-                               ORDER BY updated_at DESC, {self._row_order_column} DESC
-                           ) AS rn
-                    FROM ea_snapshots
-                    WHERE kind = 'ai_result' AND account_id = :account
-                ) ranked
-                WHERE rn = 1
-                ORDER BY rid ASC
-                """,
+                "SELECT payload_json FROM ea_snapshots "
+                f"WHERE kind = 'ai_result' AND account_id = :account ORDER BY {self._row_order_column} ASC",
                 account=account_id_,
             )
             results: list[EaRecord] = []
@@ -1242,35 +994,36 @@ class SqliteEaStore:
 
     async def list_symbols(self, account_id_: str) -> list[str]:
         async with self._connect() as conn:
-            # 写侧将 symbol 折叠为大写;从 payload_json 还原 EA 原始大小写(如 GOLDm#),
-            # 并按首次出现顺序保留分组。
+            # 大小写折叠去重;代表符号取首行(窗口函数 PG/SQLite 3.25+ 均支持)。
+            # 注意不能用 GROUP BY upper(symbol) 直接 SELECT symbol —— Postgres 会报
+            # "column must appear in GROUP BY",SQLite 宽松导致测试漏掉。
             rows = await self._rows(
                 conn,
                 f"""
-                SELECT kind, symbol, payload_json, updated_at
-                FROM ea_snapshots
-                WHERE account_id = :account AND symbol <> '' AND kind IN ('tick', 'bars', 'positions')
-                ORDER BY {self._row_order_column} ASC
+                SELECT symbol FROM (
+                    SELECT {self._row_order_column} AS rid, symbol,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY upper(symbol)
+                               ORDER BY {self._row_order_column} ASC
+                           ) AS rn
+                    FROM ea_snapshots
+                    WHERE account_id = :account AND symbol <> '' AND kind IN ('tick', 'bars', 'positions')
+                ) ranked
+                WHERE rn = 1
+                ORDER BY rid ASC
                 """,
                 account=account_id_,
             )
-        entries: list[tuple[str, str, str, str, int]] = []
-        for idx, row in enumerate(rows):
-            payload_str = row.get("payload_json")
-            payload = from_json(payload_str) if isinstance(payload_str, str) else None
-            payload_symbol = string_field(payload, "symbol") if isinstance(payload, dict) else ""
-            raw_updated_at = row.get("updated_at")
-            updated_at = raw_updated_at if isinstance(raw_updated_at, str) else ""
-            entries.append(
-                (
-                    str(row.get("kind") or ""),
-                    str(row.get("symbol") or ""),
-                    payload_symbol,
-                    updated_at,
-                    idx,
-                )
-            )
-        return resolve_display_symbols(entries)
+        out: list[str] = []
+        seen: set[str] = set()
+        for row in rows:
+            value = row["symbol"]
+            if isinstance(value, str) and len(value) > 0:
+                key = value.upper()
+                if key not in seen:
+                    seen.add(key)
+                    out.append(value)
+        return out
 
     async def list_ai_symbols(self, account_id_: str) -> list[str]:
         registration_symbols = string_array_field(await self.get_registration(account_id_), "ai_symbols")
@@ -1380,193 +1133,6 @@ class SqliteEaStore:
                 {"account": account_id_, "utc_date": utc_date, "equity": equity},
             )
             await conn.commit()
-
-    # ---- SOP 增量记忆账本 & 巡检日志
-    async def get_watch_ledger(self, account_id_: str, symbol: str) -> EaRecord | None:
-        norm_symbol = normalize_symbol(symbol)
-        async with self._connect() as conn:
-            row = await self._row(
-                conn,
-                """
-                SELECT account_id, symbol, ledger_json, version, htf_reviewed_at, m15_reviewed_at, updated_at
-                FROM watch_ledgers
-                WHERE account_id = :account AND upper(trim(symbol)) = :symbol
-                """,
-                account=account_id_,
-                symbol=norm_symbol,
-            )
-        if row is None:
-            return None
-        parsed = from_json(row["ledger_json"])
-        data: EaRecord = dict(parsed) if isinstance(parsed, dict) else {}
-        data["account_id"] = str(row["account_id"])
-        data["symbol"] = normalize_symbol(str(row["symbol"]))
-        data["version"] = int(row["version"])
-        data["htf_reviewed_at"] = row["htf_reviewed_at"]
-        data["m15_reviewed_at"] = row["m15_reviewed_at"]
-        data["updated_at"] = str(row["updated_at"])
-        return data
-
-    async def save_watch_ledger(self, account_id_: str, symbol: str, ledger: EaRecord) -> EaRecord:
-        norm_symbol = normalize_symbol(symbol)
-        now = current_timestamp()
-        async with self._connect() as conn:
-            existing = await self._row(
-                conn,
-                """
-                SELECT version
-                FROM watch_ledgers
-                WHERE account_id = :account AND upper(trim(symbol)) = :symbol
-                """,
-                account=account_id_,
-                symbol=norm_symbol,
-            )
-            next_version = (
-                int(existing["version"]) + 1
-                if existing is not None
-                else max(1, int(ledger.get("version") or 1))
-            )
-            stored = clone_record(ledger)
-            stored["account_id"] = account_id_
-            stored["symbol"] = norm_symbol
-            stored["version"] = next_version
-            stored["updated_at"] = now
-            htf_reviewed_at = stored.get("htf_reviewed_at")
-            m15_reviewed_at = stored.get("m15_reviewed_at")
-            stored["htf_reviewed_at"] = htf_reviewed_at
-            stored["m15_reviewed_at"] = m15_reviewed_at
-            await conn.execute(
-                text(
-                    """
-                    INSERT INTO watch_ledgers (
-                        account_id, symbol, ledger_json, version, htf_reviewed_at, m15_reviewed_at, updated_at
-                    ) VALUES (
-                        :account_id, :symbol, :ledger_json, :version, :htf_reviewed_at, :m15_reviewed_at, :updated_at
-                    )
-                    ON CONFLICT(account_id, symbol) DO UPDATE SET
-                        ledger_json = excluded.ledger_json,
-                        version = excluded.version,
-                        htf_reviewed_at = excluded.htf_reviewed_at,
-                        m15_reviewed_at = excluded.m15_reviewed_at,
-                        updated_at = excluded.updated_at
-                    """
-                ),
-                {
-                    "account_id": account_id_,
-                    "symbol": norm_symbol,
-                    "ledger_json": to_json(stored),
-                    "version": next_version,
-                    "htf_reviewed_at": htf_reviewed_at,
-                    "m15_reviewed_at": m15_reviewed_at,
-                    "updated_at": now,
-                },
-            )
-            await conn.commit()
-        return clone_record(stored)
-
-    async def append_patrol_log(self, payload: EaRecord) -> EaRecord:
-        from uuid import uuid4
-
-        log_id = str(payload.get("id") or uuid4())
-        account_id_ = str(payload["account_id"])
-        symbol = normalize_symbol(str(payload["symbol"]))
-        trigger_type = str(payload.get("trigger_type") or "")
-        tier = str(payload.get("tier") or "")
-        alert_level = str(payload.get("alert_level") or "silent")
-        action_taken = str(payload.get("action_taken") or "")
-        summary = str(payload.get("summary") or "")
-        raw_details = payload.get("details")
-        details: EaRecord = clone_record(raw_details) if isinstance(raw_details, dict) else {}
-        created_at = str(payload.get("created_at") or current_timestamp())
-        async with self._connect() as conn:
-            await conn.execute(
-                text(
-                    """
-                    INSERT INTO patrol_logs (
-                        id, account_id, symbol, trigger_type, tier, alert_level,
-                        action_taken, summary, details_json, created_at
-                    ) VALUES (
-                        :id, :account_id, :symbol, :trigger_type, :tier, :alert_level,
-                        :action_taken, :summary, :details_json, :created_at
-                    )
-                    """
-                ),
-                {
-                    "id": log_id,
-                    "account_id": account_id_,
-                    "symbol": symbol,
-                    "trigger_type": trigger_type,
-                    "tier": tier,
-                    "alert_level": alert_level,
-                    "action_taken": action_taken,
-                    "summary": summary,
-                    "details_json": to_json(details),
-                    "created_at": created_at,
-                },
-            )
-            await conn.commit()
-        return {
-            "id": log_id,
-            "account_id": account_id_,
-            "symbol": symbol,
-            "trigger_type": trigger_type,
-            "tier": tier,
-            "alert_level": alert_level,
-            "action_taken": action_taken,
-            "summary": summary,
-            "details": details,
-            "created_at": created_at,
-        }
-
-    async def list_patrol_logs(
-        self,
-        account_id_: str,
-        symbol: str | None = None,
-        *,
-        limit: int = 50,
-        since: str | None = None,
-    ) -> list[EaRecord]:
-        safe_limit = max(1, min(int(limit), 500))
-        clauses = ["account_id = :account"]
-        params: dict[str, Any] = {"account": account_id_, "limit": safe_limit}
-        if symbol is not None and symbol.strip():
-            clauses.append("upper(trim(symbol)) = :symbol")
-            params["symbol"] = normalize_symbol(symbol)
-        if since is not None and since.strip():
-            clauses.append("created_at >= :since")
-            params["since"] = since.strip()
-        where_sql = " AND ".join(clauses)
-        async with self._connect() as conn:
-            rows = await self._rows(
-                conn,
-                f"""
-                SELECT id, account_id, symbol, trigger_type, tier, alert_level,
-                       action_taken, summary, details_json, created_at
-                FROM patrol_logs
-                WHERE {where_sql}
-                ORDER BY created_at DESC, id DESC
-                LIMIT :limit
-                """,
-                **params,
-            )
-        out: list[EaRecord] = []
-        for row in rows:
-            parsed_details = from_json(row["details_json"])
-            out.append(
-                {
-                    "id": str(row["id"]),
-                    "account_id": str(row["account_id"]),
-                    "symbol": normalize_symbol(str(row["symbol"])),
-                    "trigger_type": str(row["trigger_type"]),
-                    "tier": str(row["tier"]),
-                    "alert_level": str(row["alert_level"]),
-                    "action_taken": str(row["action_taken"]),
-                    "summary": str(row["summary"]),
-                    "details": parsed_details if isinstance(parsed_details, dict) else {},
-                    "created_at": str(row["created_at"]),
-                }
-            )
-        return out
 
     async def close(self) -> None:
         await self._engine.dispose()

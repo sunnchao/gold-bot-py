@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any, Literal
+from typing import Literal
 
 from backend.agents.types.analysis import (
     ArbitrationResult,
@@ -89,9 +89,6 @@ class TradePlan:
     add_on_level: int | None = None
     max_add_count: int | None = None
     max_total_lots: float | None = None
-    analysis_started_at: str | None = None
-    analysis_start_price: float | None = None
-    inference_latency_ms: int | None = None
 
 
 @dataclass
@@ -124,7 +121,6 @@ class AISignalResult:
     trade_recommendation: TradeRecommendation | None = None
     trade_plan: TradePlan | None = None
     dual_trade_plan: DualTradePlan | None = None  # 双向下单支持
-    sop_context: dict[str, Any] | None = None
 
 
 # --- Analysis State ---

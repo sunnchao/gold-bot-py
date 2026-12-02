@@ -27,7 +27,6 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from backend.agents.agents._support import get_logger
-from backend.notifications.display import clean_feishu_card
 
 __all__ = [
     "FEISHU_RATE_LIMIT_BACKOFF_MS",
@@ -483,28 +482,6 @@ def build_feishu_card(account_id: str, symbol: str, result: JSONDict) -> JSONDic
                 lines.append(tr["rationale"])
             analysis_sections.append({"tag": "div", "text": {"tag": "lark_md", "content": "\n".join(lines)}})
 
-    if isinstance(result.get("sop_context"), dict):
-        sop = result["sop_context"]
-        role_map = {
-            "htf_anchor": "高周期(1H/4H)日内方向锚定",
-            "m15_entry": "M15 入场切入",
-            "daily_close_review": "每日收盘日内走势复盘",
-            "weekly_close_review": "每周收盘周内走势复盘",
-        }
-        raw_role = str(sop.get("analysis_role") or "standard")
-        role_label = role_map.get(raw_role, raw_role)
-        sop_lines = [
-            "**🧭 多周期协同与盯盘框架:**",
-            f"角色层级: `{role_label}` | 高周期偏向: {sop.get('macro_bias')} "
-            f"| 日内前提: {sop.get('intraday_direction')}",
-            f"短期目标: {sop.get('short_term_targets') or []} | 长期目标: {sop.get('long_term_targets') or []}",
-        ]
-        if sop.get("veto_boundary"):
-            sop_lines.append(f"否决边界: {sop['veto_boundary']}")
-        if sop.get("sop_blocks"):
-            sop_lines.append(f"规则拦截标记: {', '.join(sop['sop_blocks'])}")
-        analysis_sections.append({"tag": "div", "text": {"tag": "lark_md", "content": "\n".join(sop_lines)}})
-
     analysis_sections.append({"tag": "hr"})
     analysis_sections.append(
         {
@@ -513,7 +490,7 @@ def build_feishu_card(account_id: str, symbol: str, result: JSONDict) -> JSONDic
         }
     )
 
-    return clean_feishu_card({
+    return {
         "msg_type": "interactive",
         "card": {
             "config": {"wide_screen_mode": True},
@@ -523,7 +500,7 @@ def build_feishu_card(account_id: str, symbol: str, result: JSONDict) -> JSONDic
             },
             "elements": analysis_sections,
         },
-    })
+    }
 
 
 def _search(pattern: str, text: str) -> bool:

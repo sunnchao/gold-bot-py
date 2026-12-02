@@ -17,7 +17,6 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, cast
 
 from backend.agents.graph.state import AnalysisGraphState
-from backend.agents.tools.breakout_confirmation import UNCONFIRMED_BREAKOUT, breakout_entry_rejection
 from backend.agents.types.agent import (
     AISignalResult,
     DualTradePlan,
@@ -26,12 +25,11 @@ from backend.agents.types.agent import (
 )
 from backend.agents.types.analysis import ArbitrationResult
 from backend.agents.types.trade_action import MarketOrderAction, PendingOrderAction, TradeAction
-from backend.trading_core.riskgate.economic_calendar import EVENT_BLACKOUT
 
 TRADE_PLAN_SCHEMA_VERSION: Literal["trade_plan.v1"] = "trade_plan.v1"
 TRADE_PLAN_EXPIRY_MS = 15 * 60 * 1000
 
-CRITICAL_BLOCKING = ["market.closed", "market.trade_not_allowed", "tick.missing", "tick.stale", EVENT_BLACKOUT]
+CRITICAL_BLOCKING = ["market.closed", "market.trade_not_allowed", "tick.missing", "tick.stale"]
 
 TradePlanMode = Literal["observe", "veto", "approve", "modify", "reduce", "close"]
 TradePlanSide = Literal["buy", "sell", "dual", "none"]
@@ -237,20 +235,6 @@ def _entry_bid_ask(state: AnalysisGraphState) -> tuple[float, float]:
     return float(bid), float(ask)
 
 
-def _analysis_timing_meta(state: AnalysisGraphState) -> tuple[str | None, float | None, int | None]:
-    raw_meta = _get(state.get("comprehensiveAnalysis"), "_meta")
-    if not isinstance(raw_meta, dict):
-        return None, None, None
-    started_at = raw_meta.get("analysis_started_at")
-    start_price = raw_meta.get("analysis_start_price")
-    latency = raw_meta.get("inference_latency_ms")
-    return (
-        str(started_at) if isinstance(started_at, str) and started_at else None,
-        float(start_price) if isinstance(start_price, (int, float)) and not isinstance(start_price, bool) else None,
-        int(latency) if isinstance(latency, (int, float)) and not isinstance(latency, bool) else None,
-    )
-
-
 def _expires_at_from(timestamp: str) -> str:
     return _iso_z(_parse_ts(timestamp) + timedelta(milliseconds=TRADE_PLAN_EXPIRY_MS))
 
@@ -303,7 +287,6 @@ def build_trade_plan_from_trade_action(
         expiry_ms = int(_coalesce(expiry_hours, 4)) * 3600 * 1000
 
     timestamp = state.get("timestamp") or _now_iso()
-    started_at, start_price, latency_ms = _analysis_timing_meta(state)
     return TradePlan(
         schema_version=TRADE_PLAN_SCHEMA_VERSION,
         decision_id=decision_id_for(state.get("accountId", ""), state.get("symbol", ""), timestamp, arbitration),
@@ -323,9 +306,6 @@ def build_trade_plan_from_trade_action(
         conflicts=[],
         narrative=_get(action, "reason", ""),
         add_on=bool(_get(state.get("riskAssessment"), "addOn", False)),
-        analysis_started_at=started_at,
-        analysis_start_price=start_price,
-        inference_latency_ms=latency_ms,
     )
 
 
@@ -360,8 +340,7 @@ def build_trade_plan(state: AnalysisGraphState, confidence: float) -> TradePlan 
         and len(take_profit) > 0
         and max_lots > 0
     )
-    requires_entry_fields = intended_mode in ("approve", "modify")
-    missing_execution_fields = requires_entry_fields and not has_complete_execution_fields
+    missing_execution_fields = is_active_mode(intended_mode) and not has_complete_execution_fields
     mode: TradePlanMode = "observe" if missing_execution_fields else intended_mode
     side: TradePlanSide = "none" if missing_execution_fields or mode == "veto" else intended_side
     if missing_execution_fields:
@@ -375,7 +354,6 @@ def build_trade_plan(state: AnalysisGraphState, confidence: float) -> TradePlan 
         return None
 
     isolated = mode in ("observe", "veto")
-    started_at, start_price, latency_ms = _analysis_timing_meta(state)
     return TradePlan(
         schema_version=TRADE_PLAN_SCHEMA_VERSION,
         decision_id=decision_id_for(state.get("accountId", ""), state.get("symbol", ""), timestamp, arbitration),
@@ -395,9 +373,6 @@ def build_trade_plan(state: AnalysisGraphState, confidence: float) -> TradePlan 
         conflicts=_conflicts_for(missing_execution_fields, mode, filters, arbitration),
         narrative=_get(arbitration, "reasoning", ""),
         add_on=bool(_get(state.get("riskAssessment"), "addOn", False)),
-        analysis_started_at=started_at,
-        analysis_start_price=start_price,
-        inference_latency_ms=latency_ms,
     )
 
 
@@ -423,8 +398,7 @@ def build_single_trade_plan(
         and len(take_profit) > 0
         and max_lots > 0
     )
-    requires_entry_fields = intended_mode in ("approve", "modify")
-    missing_execution_fields = requires_entry_fields and not has_complete_execution_fields
+    missing_execution_fields = is_active_mode(intended_mode) and not has_complete_execution_fields
     mode: TradePlanMode = "observe" if missing_execution_fields else intended_mode
     if missing_execution_fields:
         extra_reason_codes = ["execution.incomplete_fields"]
@@ -434,7 +408,6 @@ def build_single_trade_plan(
         extra_reason_codes = []
 
     isolated = mode in ("observe", "veto")
-    started_at, start_price, latency_ms = _analysis_timing_meta(state)
     return TradePlan(
         schema_version=TRADE_PLAN_SCHEMA_VERSION,
         decision_id=decision_id_for(state.get("accountId", ""), state.get("symbol", ""), timestamp, arbitration),
@@ -454,9 +427,6 @@ def build_single_trade_plan(
         conflicts=_conflicts_for(missing_execution_fields, mode, filters, arbitration),
         narrative=_get(arbitration, "reasoning", ""),
         add_on=bool(_get(state.get("riskAssessment"), "addOn", False)),
-        analysis_started_at=started_at,
-        analysis_start_price=start_price,
-        inference_latency_ms=latency_ms,
     )
 
 
@@ -527,13 +497,6 @@ def compose_final_signal(state: AnalysisGraphState) -> AISignalResult | None:
     if arbitration is None:
         return None
 
-    if EVENT_BLACKOUT in filters["blocking"] and _get(arbitration, "action") in ("open", "modify"):
-        arbitration = _with_arbitration(arbitration, {
-            "action": "hold", "final_direction": "hold",
-            "reasoning": f"{_get(arbitration, 'reasoning', '')} | {EVENT_BLACKOUT}",
-            "trade_recommendation": None,
-        })
-
     final_direction = _get(arbitration, "final_direction")
     if final_direction == "buy":
         bias: str = "bullish"
@@ -557,8 +520,6 @@ def compose_final_signal(state: AnalysisGraphState) -> AISignalResult | None:
         and _get(wave_analysis, "wave_confirmation") == "confirmed"
     ):
         confidence = min(100, confidence + 10)
-    if UNCONFIRMED_BREAKOUT in _get(arbitration, "reasoning", "") and _get(arbitration, "action") == "hold":
-        confidence = min(confidence, 20)
 
     dow_theory = _get(arbitration, "dow_theory")
     multi_tf_align = bool(_get(dow_theory, "multi_tf_confirm", False))
@@ -608,13 +569,7 @@ def compose_final_signal(state: AnalysisGraphState) -> AISignalResult | None:
         state if arbitration is state.get("arbitration") else _with_state_arbitration(state, arbitration)
     )
 
-    analysis_role = state.get("analysisRole")
-    is_non_entry_role = analysis_role in ("htf_anchor", "daily_close_review", "weekly_close_review")
-
-    trade_plan: TradePlan | None
-    if is_non_entry_role:
-        trade_plan = None
-    elif resolved_trade_action is not None:
+    if resolved_trade_action is not None:
         trade_plan = build_trade_plan_from_trade_action(
             effective_state,
             cast(OrderPlacingAction, resolved_trade_action),
@@ -624,7 +579,7 @@ def compose_final_signal(state: AnalysisGraphState) -> AISignalResult | None:
     else:
         trade_plan = build_trade_plan(effective_state, confidence)
 
-    if not is_non_entry_role and market_first and _get(arbitration, "action") == "open" and trade_plan is None:
+    if market_first and _get(arbitration, "action") == "open" and trade_plan is None:
         reasoning = _get(arbitration, "reasoning", "")
         arbitration = _with_arbitration(
             arbitration,
@@ -636,134 +591,21 @@ def compose_final_signal(state: AnalysisGraphState) -> AISignalResult | None:
         )
         effective_state = _with_state_arbitration(state, arbitration)
 
-    dual_trade_plan: DualTradePlan | None = (
+    dual_trade_plan = (
         build_dual_trade_plan(effective_state, confidence)
-        if (not is_non_entry_role and not market_first and _get(arbitration, "action") == "open")
+        if (not market_first and _get(arbitration, "action") == "open")
         else None
     )
 
-    levels = [
-        level
-        for level in (_get(state.get("payload"), "breakout_levels") or [])
-        if str(_get(level, "timeframe", "") or "").upper() != "D1"
-    ]
-    bid, ask = _entry_bid_ask(state)
-    plans = (dual_trade_plan.buy, dual_trade_plan.sell) if dual_trade_plan is not None else (trade_plan,)
-    if not is_non_entry_role and any(
-        breakout_entry_rejection(
-            levels, plan.side, bid or ask, (plan.entry_zone.min + plan.entry_zone.max) / 2,
-            phase=_get(technical, "phase", ""), basis=_get(arbitration, "trigger_basis") or "",
-            market=plan.execution_type == "market",
-        )
-        for plan in plans
-        if plan is not None and plan.mode == "approve"
-    ):
-        confidence = min(confidence, 20)
-        arbitration = _with_arbitration(arbitration, {
-            "action": "hold", "final_direction": "hold", "confidence": confidence,
-            "reasoning": f"{_get(arbitration, 'reasoning', '')} | {UNCONFIRMED_BREAKOUT}",
-            "trade_recommendation": None,
-        })
-        trade_plan = dual_trade_plan = None
-
-    sop_blocks: list[str] = []
-    raw_prev_ledger = state.get("previousLedger")
-    prev_ledger: dict[str, Any] | None = raw_prev_ledger if isinstance(raw_prev_ledger, dict) else None
-    raw_patrol_ctx = state.get("patrolContext")
-    patrol_ctx: dict[str, Any] = raw_patrol_ctx if isinstance(raw_patrol_ctx, dict) else {}
-    raw_triggers = patrol_ctx.get("trigger_reasons")
-    trigger_reasons = [str(r) for r in raw_triggers] if isinstance(raw_triggers, list) else []
-
-    if is_non_entry_role:
-        trade_plan = dual_trade_plan = None
-    elif prev_ledger is not None:
-        raw_anchor = prev_ledger.get("htf_anchor")
-        htf_anchor: dict[str, Any] = raw_anchor if isinstance(raw_anchor, dict) else {}
-        htf_dir = str(htf_anchor.get("intraday_direction") or "wait").lower()
-        arb_dir = str(_get(arbitration, "final_direction") or "hold").lower()
-        arb_action = str(_get(arbitration, "action") or "hold").lower()
-        proposed_dir = (
-            "long" if arb_dir in ("long", "buy", "bullish")
-            else ("short" if arb_dir in ("short", "sell", "bearish") else None)
-        )
-        has_veto_breach = "veto_boundary_breached" in trigger_reasons
-        has_reclaim_or_break = any(
-            r in trigger_reasons
-            for r in (
-                "false_breakout_reclaim",
-                "false_breakdown_reclaim",
-                "key_level_breakout",
-                "key_level_breakdown",
-                "playbook_invalidated",
-            )
-        )
-        double_evidence = bool(
-            patrol_ctx.get("double_evidence")
-            or patrol_ctx.get("veto_confirmed")
-            or (has_veto_breach and has_reclaim_or_break)
-        )
-
-        if (
-            htf_dir in ("long", "short")
-            and proposed_dir in ("long", "short")
-            and proposed_dir != htf_dir
-            and arb_action == "open"
-            and not double_evidence
-        ):
-            if analysis_role == "m15_entry":
-                sop_blocks.append("sop.m15_counter_htf_blocked")
-            sop_blocks.append("sop.reverse_missing_double_evidence")
-
-        # 仅当剧本目标已全部兑现 ("logic_exhausted") 时拦截 M15 追单;
-        # 已移除日 ATR 预算耗尽 (range_exhausted) 限制。
-        if (
-            analysis_role == "m15_entry"
-            and arb_action == "open"
-            and "logic_exhausted" in trigger_reasons
-        ):
-            sop_blocks.append("sop.logic_exhausted")
-
-    if sop_blocks:
-        confidence = min(confidence, 20)
-        arbitration = _with_arbitration(
-            arbitration,
-            {
-                "action": "hold",
-                "final_direction": "hold",
-                "confidence": confidence,
-                "reasoning": f"{_get(arbitration, 'reasoning', '')} | {' | '.join(sop_blocks)}",
-                "trade_recommendation": None,
-            },
-        )
-        trade_plan = dual_trade_plan = None
-
-    raw_positions = _get(state.get("payload"), "positions") or []
-    has_open_positions = any(
-        str(_get(pos, "order_class") or "").strip().lower() != "pending"
-        and str(_get(pos, "type") or _get(pos, "direction") or "").strip().upper() in ("BUY", "SELL")
-        for pos in raw_positions
-    )
-    exit_suggestion_val = _coalesce(_get(technical, "recommendation"), "none")
-    arb_action_val = str(_get(arbitration, "action") or "").strip().lower()
-    plan_mode_val = str(_get(trade_plan, "mode") or "").strip().lower()
-    exit_requested = (
-        exit_suggestion_val in ("close", "partial_close")
-        or arb_action_val == "close"
-        or plan_mode_val in ("close", "reduce")
-    )
-    auto_exit_alert = not is_non_entry_role and exit_requested and confidence >= 60 and has_open_positions
-
     risk_level = _get(risk_assessment, "riskLevel")
     trade_action_type = _get(trade_action, "type")
-    risk_blocking = [code for code in filters["blocking"] if code != EVENT_BLACKOUT]
     if trade_action_type == "place_pending_order":
         risk_alert = (
-            any(code in CRITICAL_BLOCKING for code in risk_blocking)
+            any(code in CRITICAL_BLOCKING for code in filters["blocking"])
             or risk_level in ("high", "extreme")
-            or auto_exit_alert
         )
     else:
-        risk_alert = bool(risk_blocking) or risk_level in ("high", "extreme") or auto_exit_alert
+        risk_alert = market_blocked or risk_level in ("high", "extreme")
 
     alert_reason_parts: list[str] = []
     if market_blocked:
@@ -771,10 +613,6 @@ def compose_final_signal(state: AnalysisGraphState) -> AISignalResult | None:
     warnings = _get(risk_assessment, "warnings")
     if warnings:
         alert_reason_parts.append("; ".join(warnings))
-    if sop_blocks:
-        alert_reason_parts.append("; ".join(sop_blocks))
-    if auto_exit_alert and not alert_reason_parts:
-        alert_reason_parts.append("ai_exit_signal")
     alert_reason = "; ".join(alert_reason_parts) or None
 
     if technical is not None:
@@ -792,11 +630,6 @@ def compose_final_signal(state: AnalysisGraphState) -> AISignalResult | None:
         }
     else:
         sr_levels = None
-
-    raw_sop_ctx = _get(state.get("comprehensiveAnalysis"), "sop_context")
-    sop_ctx: dict[str, Any] | None = dict(raw_sop_ctx) if isinstance(raw_sop_ctx, dict) else None
-    if sop_blocks:
-        sop_ctx = {**(sop_ctx or {}), "sop_blocks": list(sop_blocks)}
 
     return AISignalResult(
         bias=bias,  # type: ignore[arg-type]
@@ -817,7 +650,6 @@ def compose_final_signal(state: AnalysisGraphState) -> AISignalResult | None:
             "phase": _get(arbitration, "phase", ""),
             "contradiction": _get(arbitration, "primary_contradiction", ""),
             "united_front": _get(arbitration, "united_front_analysis", ""),
-            **({"trigger_basis": basis} if (basis := _get(arbitration, "trigger_basis")) else {}),
         },
         wave_analysis=(
             {
@@ -842,7 +674,6 @@ def compose_final_signal(state: AnalysisGraphState) -> AISignalResult | None:
         trade_recommendation=_get(arbitration, "trade_recommendation"),
         trade_plan=trade_plan,
         dual_trade_plan=dual_trade_plan,
-        sop_context=sop_ctx,
     )
 
 

@@ -127,104 +127,28 @@ async def test_symbol_lookup_is_case_insensitive_across_kinds(store: EaStore) ->
 
 
 async def test_variant_snapshots_coexist_read_deterministic(store: EaStore) -> None:
-    """写侧大小写折叠:先后用 GOLDm# / GOLDM# 写入同一品种时收敛为单一行(后者覆盖前者),
-    不重复持仓也不保留陈旧快照;list_symbols 优先从 tick/positions 载荷还原 EA 原始大小写。"""
-    # positions:先 GOLDm#,后 GOLDM# -> 折叠为单一行,最新写入胜出
+    """变体并存(Codex 复核项):GOLDM# 与 GOLDm# 各存一份快照时,
+    折叠查询必须确定地取最早写入的一份,不得合并(重复持仓)或随机选行。"""
+    # positions:先 GOLDm#(EA 原样),后 GOLDM#
     await store.save_positions({"account_id": "acc-1", "symbol": "GOLDm#", "positions": [{"ticket": 1}]})
     await store.save_positions({"account_id": "acc-1", "symbol": "GOLDM#", "positions": [{"ticket": 2}]})
-    assert (await store.get_positions("acc-1", "GOLDM#")) == [{"ticket": 2}]
-    assert (await store.get_positions("acc-1", "goldm#")) == [{"ticket": 2}]
+    assert (await store.get_positions("acc-1", "GOLDM#")) == [{"ticket": 1}]
+    assert (await store.get_positions("acc-1", "goldm#")) == [{"ticket": 1}]
+    # 无 symbol 列出全部(不折叠去重)
     all_pos = await store.get_positions("acc-1")
-    assert all_pos == [{"ticket": 2}]
+    assert sorted(p["ticket"] for p in all_pos) == [1, 2]
 
-    # tick:后写覆盖前写;payload 内保留最后写入的原始 symbol,bars 大写写入不覆盖 tick 原样
-    await store.save_tick({"account_id": "acc-1", "symbol": "GOLDM#", "bid": 111.0})
-    await store.save_tick({"account_id": "acc-1", "symbol": "GOLDm#", "bid": 222.0})
+    # tick:变体并存取最早
+    await store.save_tick({"account_id": "acc-1", "symbol": "GOLDm#", "bid": 111.0})
+    await store.save_tick({"account_id": "acc-1", "symbol": "GOLDM#", "bid": 222.0})
     tick = await store.get_latest_tick("acc-1", "GOLDM#")
-    assert tick is not None and tick["bid"] == 222.0
+    assert tick is not None and tick["bid"] == 111.0
 
-    # bars & claim_bar_close_event 同时折叠 symbol 和 timeframe (增量合并 + 同时间覆盖)
-    await store.save_bars(
-        {"account_id": "acc-1", "symbol": "GOLDM#", "timeframe": "h1", "bars": [{"time": "1", "close": 10.0}]}
-    )
-    await store.save_bars(
-        {
-            "account_id": "acc-1",
-            "symbol": "GOLDm#",
-            "timeframe": "H1",
-            "bars": [{"time": "1", "close": 15.0}, {"time": "2", "close": 20.0}],
-        }
-    )
-    assert (await store.get_bars("acc-1", " goldm# ", "h1")) == [
-        {"time": "1", "close": 15.0},
-        {"time": "2", "close": 20.0},
-    ]
-    assert await store.claim_bar_close_event("acc-1", "GOLDm#", "m15", "2026-08-25T08:00:00Z") is True
-    assert await store.claim_bar_close_event("acc-1", "GOLDM#", "M15", "2026-08-25T08:00:00Z") is False
-
-    # ai_result / position_state / shadow_snapshot 写侧折叠收敛
-    await store.save_ai_result("acc-1", "GOLDm#", {"bias": "bearish"})
-    await store.save_ai_result("acc-1", "GOLDM#", {"bias": "bullish"})
-    ai_results = await store.get_ai_results("acc-1")
-    assert len(ai_results) == 1
-    assert ai_results[0]["bias"] == "bullish"
-
-    await store.save_position_state("acc-1", "GOLDm#", {"ticket": 9, "tp1_hit": False})
-    await store.save_position_state("acc-1", "GOLDM#", {"ticket": 9, "tp1_hit": True})
-    states = await store.load_position_states("acc-1", "goldm#")
-    assert len(states) == 1
-    assert states[0]["tp1_hit"] is True
-    await store.delete_stale_position_states("acc-1", "GOLDm#", [])
-    assert await store.load_position_states("acc-1", "GOLDM#") == []
-
-    await store.save_shadow_snapshot(
-        {"account_id": "acc-1", "symbol": "GOLDm#", "source": "ea_analysis", "signal": {"side": "buy"}}
-    )
-    await store.save_shadow_snapshot(
-        {"account_id": "acc-1", "symbol": "GOLDM#", "source": "ea_analysis", "signal": {"side": "sell"}}
-    )
-    shadow = await store.get_latest_shadow_snapshot("acc-1", "goldm#", "ea_analysis")
-    assert shadow is not None and shadow["signal"] == {"side": "sell"}
-
-    # list_symbols 只返回一个代表,并优先从 tick/positions 还原 EA 原始大小写 GOLDm#
-    await store.save_positions({"account_id": "acc-1", "symbol": "GOLDm#", "positions": [{"ticket": 2}]})
+    # list_symbols 只返回一个代表(EA 原样)
     symbols = await store.list_symbols("acc-1")
     gold_variants = [s for s in symbols if s.upper() == "GOLDM#"]
-    assert gold_variants == ["GOLDm#"]
-
-
-async def test_case_insensitive_shadow_comparisons_and_pending_signals(store: EaStore) -> None:
-    await store.record_shadow_comparison(
-        {
-            "account_id": "acc-1",
-            "symbol": "GOLDM#",
-            "protocol_ok": True,
-            "signal_drift": False,
-            "command_drift": False,
-            "oracle_compared": True,
-            "source": "ea_analysis",
-            "created_at": "2026-08-22T00:00:00Z",
-        }
-    )
-    matched = await store.list_shadow_comparisons({"symbol": " goldm# "})
-    assert len(matched) == 1
-    assert matched[0]["symbol"] == "GOLDM#"
-
-    await store.save_pending_signal(
-        {
-            "account_id": "acc-1",
-            "symbol": "GOLDm#",
-            "side": "buy",
-            "score": 85,
-            "strategy": "pullback",
-            "expires_at": "2099-01-01T00:00:00Z",
-        }
-    )
-    pending = await store.get_pending_signals("acc-1", " goldm# ")
-    assert len(pending) == 1
-    assert pending[0]["symbol"] == "GOLDm#"
-    by_id = await store.get_pending_signal_by_id("acc-1", "GOLDM#", int(pending[0]["id"]))
-    assert by_id is not None and by_id["symbol"] == "GOLDm#"
+    assert len(gold_variants) == 1
+    assert gold_variants[0] == "GOLDm#"
 
 
 async def test_claims_each_bar_close_event_once(store: EaStore) -> None:
@@ -347,29 +271,6 @@ def test_ai_approve_commands_expire_after_four_hours() -> None:
     # 带显式 expiration 的任意来源也过期
     numeric: EaRecord = {"source": "ea_analysis", "expiration": 1000}
     assert is_runtime_command_expired(numeric, "2099-01-01T00:00:00Z") is True
-
-
-async def test_rechecks_queued_commands_at_event_delivery(store: EaStore, tmp_path, monkeypatch) -> None:
-    calendar = tmp_path / "calendar.json"
-    calendar.write_text('[{"type":"CPI","time_utc":"2030-01-07T13:30:00Z","symbols":["XAUUSD"]}]')
-    monkeypatch.setenv("GB_ECONOMIC_CALENDAR_PATH", str(calendar))
-    await store.enqueue_command("acc-1", command(command_id="unscaled"))
-    await store.enqueue_command("acc-1", command(
-        command_id="scaled", lot_scale=0.5, lots=0.05, tp_split=False,
-        expiration=1894021200, event_cutoff=1894021200,
-    ))
-    assert await store.poll_commands("acc-1", now_iso="2030-01-07T11:30:00Z", event_controls=False) == []
-    assert (await store.get_command("unscaled"))["error_text"] == "event.reduced_window"
-    assert (await store.get_command("scaled"))["error_text"] == "event.ea_upgrade_required"
-
-    await store.enqueue_command("acc-1", command(command_id="crossed-window", action="PENDING"))
-    await store.enqueue_command("acc-1", command(command_id="old-modification", action="MODIFY"))
-    await store.enqueue_command("acc-1", command(command_id="risk-reduction", action="CLOSE"))
-
-    polled = await store.poll_commands("acc-1", now_iso="2030-01-07T13:15:00Z")
-    assert [item["command_id"] for item in polled] == ["risk-reduction"]
-    assert (await store.get_command("crossed-window"))["error_text"] == "event.blackout_window"
-    assert (await store.get_command("old-modification"))["error_text"] == "event.blackout_window"
 
 
 async def test_applies_order_results_only_to_delivered_commands(store: EaStore) -> None:
@@ -770,159 +671,3 @@ async def test_list_commands_orders_by_created_at(store: EaStore) -> None:
     commands = await store.list_commands("acc-1")
     assert len(commands) == 2
     assert [c["command_id"] for c in commands] == ["list-1", "list-2"]
-
-
-async def test_watch_ledger_roundtrip_and_version_increment(store: EaStore) -> None:
-    assert await store.get_watch_ledger("acc-1", "XAUUSD") is None
-
-    saved_v1 = await store.save_watch_ledger(
-        "acc-1",
-        "xauusd",
-        {
-            "htf_anchor": {"macro_bias": "bullish", "intraday_direction": "long"},
-            "key_levels": [{"price": 4000.0, "tier": "core"}],
-            "playbooks": [{"id": "pb-1", "state": "armed"}],
-            "htf_reviewed_at": "2026-11-19T08:00:00Z",
-            "m15_reviewed_at": None,
-        },
-    )
-    assert saved_v1["symbol"] == "XAUUSD"
-    assert saved_v1["version"] == 1
-    assert saved_v1["htf_reviewed_at"] == "2026-11-19T08:00:00Z"
-
-    # 修改返回副本不能污染存储状态
-    saved_v1["key_levels"].append({"price": 9999.0})
-    loaded_v1 = await store.get_watch_ledger("acc-1", " XAUUSD ")
-    assert loaded_v1 is not None
-    assert loaded_v1["version"] == 1
-    assert len(loaded_v1["key_levels"]) == 1
-
-    saved_v2 = await store.save_watch_ledger(
-        "acc-1",
-        "XAUUSD",
-        {
-            **loaded_v1,
-            "m15_reviewed_at": "2026-11-19T08:15:00Z",
-        },
-    )
-    assert saved_v2["version"] == 2
-    assert saved_v2["m15_reviewed_at"] == "2026-11-19T08:15:00Z"
-
-
-async def test_patrol_logs_append_and_query(store: EaStore) -> None:
-    await store.append_patrol_log(
-        {
-            "id": "pl-1",
-            "account_id": "acc-1",
-            "symbol": "xauusd",
-            "trigger_type": "htf_schedule",
-            "tier": "htf_anchor",
-            "alert_level": "notify",
-            "action_taken": "htf_reviewed",
-            "summary": "H1/H4 锚定完成",
-            "details": {"bias": "long"},
-            "created_at": "2026-11-19T08:00:00Z",
-        }
-    )
-    await store.append_patrol_log(
-        {
-            "id": "pl-2",
-            "account_id": "acc-1",
-            "symbol": "xagusd",
-            "trigger_type": "m15_close",
-            "tier": "m15_entry",
-            "alert_level": "silent",
-            "action_taken": "no_setup",
-            "summary": "无动作",
-            "details": {},
-            "created_at": "2026-11-19T08:15:00Z",
-        }
-    )
-    await store.append_patrol_log(
-        {
-            "id": "pl-3",
-            "account_id": "acc-1",
-            "symbol": "XAUUSD",
-            "trigger_type": "key_level_break",
-            "tier": "m15_entry",
-            "alert_level": "actionable",
-            "action_taken": "entry_signal",
-            "summary": "破位站稳触发",
-            "details": {"level": 4050.0},
-            "created_at": "2026-11-19T08:30:00Z",
-        }
-    )
-
-    xau_logs = await store.list_patrol_logs("acc-1", "XAUUSD")
-    assert [row["id"] for row in xau_logs] == ["pl-3", "pl-1"]
-    assert xau_logs[0]["details"] == {"level": 4050.0}
-
-    all_since = await store.list_patrol_logs("acc-1", since="2026-11-19T08:15:00Z", limit=10)
-    assert [row["id"] for row in all_since] == ["pl-3", "pl-2"]
-
-
-async def test_save_bars_merges_deduplicates_and_windowed_limit(store: EaStore) -> None:
-    await store.save_bars(
-        {
-            "account_id": "acc-bars",
-            "symbol": "XAUUSD",
-            "timeframe": "M15",
-            "bars": [
-                {"time": "1735689600", "open": 4000, "high": 4010, "low": 3995, "close": 4005, "volume": 10},
-                {"time": "1735690500", "open": 4005, "high": 4015, "low": 4000, "close": 4012, "volume": 12},
-                {"time": "1735690500", "open": 4005, "high": 4018, "low": 4000, "close": 4016, "volume": 15},
-            ],
-        }
-    )
-    await store.save_bars(
-        {
-            "account_id": "acc-bars",
-            "symbol": "XAUUSD",
-            "timeframe": "M15",
-            "bars": [
-                {"time": "1735690500", "open": 4005, "high": 4020, "low": 4000, "close": 4019, "volume": 20},
-                {"time": "1735691400", "open": 4019, "high": 4030, "low": 4015, "close": 4028, "volume": 30},
-            ],
-        }
-    )
-    # 空推送不得覆盖已有历史 K 线
-    await store.save_bars({"account_id": "acc-bars", "symbol": "XAUUSD", "timeframe": "M15", "bars": []})
-
-    all_bars = await store.get_bars("acc-bars", "XAUUSD", "M15")
-    assert [b["time"] for b in all_bars] == ["1735689600", "1735690500", "1735691400"]
-    assert all_bars[1]["close"] == 4019
-
-    recent_two = await store.get_bars("acc-bars", "XAUUSD", "M15", limit=2)
-    assert [b["time"] for b in recent_two] == ["1735690500", "1735691400"]
-    assert recent_two[1]["close"] == 4028
-
-
-async def test_save_bars_handles_synthetic_and_unix_timestamps(store: EaStore) -> None:
-    await store.save_bars(
-        {
-            "account_id": "acc-syn",
-            "symbol": "XAGUSD",
-            "timeframe": "H1",
-            "bars": [
-                {"time": "bar-9", "close": 61.0},
-                {"time": "bar-10", "close": 62.0},
-                {"time": "bar-100", "close": 63.0},
-            ],
-        }
-    )
-    bars = await store.get_bars("acc-syn", "XAGUSD", "H1")
-    assert [b["time"] for b in bars] == ["bar-9", "bar-10", "bar-100"]
-
-    await store.save_bars(
-        {
-            "account_id": "acc-syn",
-            "symbol": "XAUUSD",
-            "timeframe": "M30",
-            "bars": [
-                {"time": "2026.04.13 00:00", "close": 3300.0},
-                {"time": "2026.04.13 40:00", "close": 3340.0},
-            ],
-        }
-    )
-    overflow_bars = await store.get_bars("acc-syn", "XAUUSD", "M30", limit=1)
-    assert [b["time"] for b in overflow_bars] == ["2026.04.13 40:00"]

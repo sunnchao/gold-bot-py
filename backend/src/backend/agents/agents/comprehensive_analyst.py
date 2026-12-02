@@ -18,11 +18,8 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import os
 import re
-import time
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from typing import Any, TypeGuard
 
 from backend.agents.agents._support import (
@@ -63,7 +60,6 @@ from backend.agents.agents.trade_action_converter import (
     tool_use_to_trade_action,
     tool_use_to_trade_action_legacy,
 )
-from backend.agents.tools.breakout_confirmation import TRIGGER_BASES, BreakoutLevel, build_breakout_levels
 
 __all__ = [
     "ComprehensiveAnalystService",
@@ -116,18 +112,6 @@ def get_payload_bars(payload: JSONDict, timeframe: str) -> list[JSONDict]:
     matching_key = next((key for key in bars.keys() if str(key).upper() == timeframe), None)
     matched = bars.get(matching_key) if matching_key else None
     return matched if isinstance(matched, list) else []
-
-
-def payload_breakout_levels(payload: JSONDict, current_price: float) -> list[BreakoutLevel]:
-    levels = payload.get("breakout_levels")
-    if levels is not None:
-        return [
-            level
-            for level in levels
-            if not isinstance(level, dict) or str(level.get("timeframe") or "").upper() != "D1"
-        ]
-    bars = {tf: get_payload_bars(payload, tf) for tf in ("H4", "H1", "M30", "M15")}
-    return build_breakout_levels(bars, current_price, payload.get("smc_context"))
 
 
 def extract_preferred_bar_closes(
@@ -280,26 +264,29 @@ HARMONIC_VOLATILE_KEYS = {"score", "completion_pct", "reason"}
 
 
 def sanitize_harmonic_pattern_stable(pattern: Any) -> JSONDict | None:
-    """抽出谐波形态的决策必需字段。
-
-    只保留方向/区间/风控价位与质量指标:ratios(ab/bc/cd)与 X/A/B/C 原始点位属于
-    检测器的中间量,对下单决策无增量信息,却占了 HARMONIC_CTX 一半体积,故剔除。
-    """
     if not _is_record(pattern):
         return None
     stable_keys = [
         "type",
         "direction",
         "timeframe",
-        "status",
-        "invalidated",
+        "x_price",
+        "a_price",
+        "b_price",
+        "c_price",
+        "d_price",
+        "ab_ratio",
+        "bc_ratio",
+        "cd_ratio",
+        "xd_ratio",
         "prz_low",
         "prz_high",
         "stop_loss",
         "target_1",
         "target_2",
         "confidence",
-        "xd_ratio",
+        "invalidated",
+        "status",
     ]
     sanitized: JSONDict = {}
     for key in stable_keys:
@@ -322,43 +309,45 @@ def sanitize_harmonic_context_stable(payload: JSONDict) -> JSONDict | None:
     harmonic_context = payload.get("harmonic_context")
     if not _is_record(harmonic_context):
         return None
-
-    active_pattern = sanitize_harmonic_pattern_stable(harmonic_context.get("active_pattern"))
-
-    def _project(items: Any) -> list[JSONDict]:
-        patterns = [p for p in (sanitize_harmonic_pattern_stable(item) for item in (items or [])) if p]
-        # active_pattern 与列表项重复时只保留 active_pattern 一份,避免同一形态出现两次。
-        if active_pattern is not None:
-            patterns = [p for p in patterns if p != active_pattern]
-        return patterns
-
+    h4_patterns = harmonic_context.get("h4_patterns") or []
+    h1_patterns = harmonic_context.get("h1_patterns") or []
+    m30_patterns = harmonic_context.get("m30_patterns") or []
     return {
-        "h4_patterns": _project(harmonic_context.get("h4_patterns")),
-        "h1_patterns": _project(harmonic_context.get("h1_patterns")),
-        "m30_patterns": _project(harmonic_context.get("m30_patterns")),
-        "active_pattern": active_pattern,
+        "h4_patterns": [
+            p for p in (sanitize_harmonic_pattern_stable(item) for item in h4_patterns) if p
+        ],
+        "h1_patterns": [
+            p for p in (sanitize_harmonic_pattern_stable(item) for item in h1_patterns) if p
+        ],
+        "m30_patterns": [
+            p for p in (sanitize_harmonic_pattern_stable(item) for item in m30_patterns) if p
+        ],
+        "active_pattern": sanitize_harmonic_pattern_stable(harmonic_context.get("active_pattern")) or None,
         "direction_bias": harmonic_context.get("direction_bias"),
     }
 
 
 def sanitize_harmonic_context_volatile(payload: JSONDict) -> JSONDict | None:
-    """只保留随 tick 变化的谐波增量:active 形态的完成度 + 总体评分/摘要。
-
-    形态列表本身属半静态层(HARMONIC_CTX),这里不再重复 9 份 score/reason,
-    否则同一份信息在 stable 与 volatile 各出现一次。
-    """
     harmonic_context = payload.get("harmonic_context")
     if not _is_record(harmonic_context):
         return None
-    out: JSONDict = {}
-    active_volatile = sanitize_harmonic_pattern_volatile(harmonic_context.get("active_pattern"))
-    if active_volatile:
-        out["active"] = active_volatile
-    if harmonic_context.get("score") is not None:
-        out["score"] = harmonic_context["score"]
-    if harmonic_context.get("summary"):
-        out["summary"] = harmonic_context["summary"]
-    return out if out else None
+    h4_patterns = harmonic_context.get("h4_patterns") or []
+    h1_patterns = harmonic_context.get("h1_patterns") or []
+    m30_patterns = harmonic_context.get("m30_patterns") or []
+    return {
+        "h4_patterns": [
+            p for p in (sanitize_harmonic_pattern_volatile(item) for item in h4_patterns) if p
+        ],
+        "h1_patterns": [
+            p for p in (sanitize_harmonic_pattern_volatile(item) for item in h1_patterns) if p
+        ],
+        "m30_patterns": [
+            p for p in (sanitize_harmonic_pattern_volatile(item) for item in m30_patterns) if p
+        ],
+        "active_pattern": sanitize_harmonic_pattern_volatile(harmonic_context.get("active_pattern")) or None,
+        "score": harmonic_context.get("score"),
+        "summary": harmonic_context.get("summary"),
+    }
 
 
 @dataclass
@@ -647,23 +636,6 @@ ALL 5 sections are REQUIRED on every response. Do not omit any section.
 7. Support/Resistance levels use pipe-delimited format: price | type | strength | timeframe | touches
 8. All prices must fit the instrument's range described in SYMBOL CHARACTERISTICS.
 9. For bilingual text fields: Chinese first, English in parentheses.
-10. Quote the computed key-level states as given. Only closed_confirmed supports a breakout entry;
-    intrabar_broken and touched are not breakout confirmation. Never chase an intrabar break.
-11. Read the economic event window before recommending a trade. In blackout, do not propose new orders.
-    In the reduced window, no add-on or dual-direction trades; the execution engine scales size.
-
-## SL / TP — STRUCTURE ONLY (禁止套用公式)
-Never derive SL or TP from an ATR multiple, a fixed point/pip distance, a percentage, or a round
-number. Only the K-line structure delivered in the anchors may set a level; ATR is a sanity check
-on the result, never its source.
-- SL = the level that proves the setup wrong, first of: {{WAVE_STRUCT}}.swingPoints extreme →
-  {{CHANLUN_STRUCT}}.hubs edge → {{HARMONIC_CTX}}.active_pattern.stop_loss →
-  {{TESTED_KEY_LEVELS}} sweep/broken level. Put it just beyond that level; if the resulting stop is
-  too wide for the setup, drop the trade — never shrink the stop to fit.
-- TP1 = nearest opposing structure (prior swing, hub edge, touched/intrabar_broken level).
-  TP2 = next structural objective (major swing, measured move, confluence).
-- Mandatory evidence: `Trade SL Basis: <slot + level>` and `Trade TP Basis: <slot + level>`.
-  Naming an ATR multiple or a point distance as the basis is a failed response.
 
 ## DUAL-DIRECTION TRADING (双向下单)
 
@@ -763,13 +735,10 @@ Do NOT mix these up. Keep them separate.
 - Harmonic Confidence: <0-100>
 - Harmonic Rationale: <string>
 - Trade Direction: buy | sell | hold | dual
-- Trade Trigger Basis: pullback_limit | closed_breakout | intrabar_breakout | range_fade
 - Trade Entry Price: <number>
-- Trade Stop Loss: <absolute stop loss price level, taken from the structural invalidation described above>
-- Trade Take Profit 1: <absolute take profit price level, first opposing structure>
-- Trade Take Profit 2: <absolute take profit price level, next structural objective>
-- Trade SL Basis: <slot + exact level that invalidates the setup, e.g. WAVE_STRUCT swing low 3648.2>
-- Trade TP Basis: <slot + exact level targeted, e.g. H1 hub upper edge 3689.0>
+- Trade Stop Loss: <absolute stop loss price level>
+- Trade Take Profit 1: <absolute take profit price level>
+- Trade Take Profit 2: <absolute take profit price level>
 - Trade Risk Reward Ratio: <number>
 - Trade Position Size Lots: <string e.g. 0.05-0.1>
 - Trade Rationale: <string>
@@ -789,39 +758,27 @@ Do NOT mix these up. Keep them separate.
 - Priority: H1/M30 patterns are primary confirmation, M15 is timing signal
 
 
-## STRUCTURE EVIDENCE CONTRACT (Static Reference)
-Applies to the `evidence` object inside {{WAVE_STRUCT}} and {{CHANLUN_STRUCT}}:
-- `name`: engine name (elliott_wave | chanlun); `status`: observed | unavailable
-- `sourceTimeframe`: the closed-bar timeframe the engine ran on
-- `observedPoints`: how many points the engine actually saw
-- `reason`: why the structure is (or is not) usable — quote it, do not rewrite it
-- `occurredAt` / `confirmedAt` are intentionally absent: never invent confirmation timestamps
-- Invalidation rule (applies to every structure): recompute on each new closed bar, or when the
-  impulse/corrective labeling no longer satisfies Elliott rules. algorithmVersion: programmatic-structure-v2
+## ANCHOR REFERENCE SYSTEM (锚点引用)
+The following anchors will be provided in subsequent messages.
+You MUST reference them by their anchor ID without recalculating.
 
-## ANCHOR REFERENCE SYSTEM (锚点引用 / 槽位)
-Each anchor below arrives as a `### <SLOT>` section in a later message. Quote the slot; never
-recalculate its content and never re-derive it from raw bars.
-
-- {{STRATEGY_MAPPING}} — EA-side strategy contract (static)
-- {{ACCOUNT_STATIC}} — broker / leverage / currency / server (static)
-- {{WAVE_STRUCT}} — H1 tier: direction, validation, confidence, impulseWaves, correctiveWaves, swingPoints, evidence
-- {{CHANLUN_STRUCT}} — H1 tier: fractals, strokes, hubs, evidence
-- {{HARMONIC_CTX}} — H1 tier, semi-static: h4/h1/m30 patterns (type, direction, PRZ, SL, targets, confidence, xd_ratio) + active_pattern + direction_bias
-- {{HARMONIC_DELTA}} — realtime delta of the active pattern only: score, completion_pct, reason
-- {{PIVOT_LEVELS_<TF>}} — pp/r1/s1 per timeframe (H4, H1, M30, M15)
-- {{CANDLESTICK_PATTERNS_<TF>}} — detected pattern strings per timeframe
-- {{TESTED_KEY_LEVELS}} — computed levels with state (closed_confirmed | intrabar_broken | touched)
-- {{INDICATORS}} — live M15/M30/H1/H4 indicator snapshot (divergence fields hoisted to {{DIVERGENCE}})
-- {{DIVERGENCE}} — MACD/RSI divergence plus the confidence-impact rule
+- {{WAVE_STRUCT}}: Pre-computed Elliott Wave structure
+  - wave_count, wave_confirmation, extension_wave, corrective_type
+  - Use exactly as provided; do NOT re-analyze wave structure
+- {{CHANLUN_STRUCT}}: Pre-computed Chanlun (缠论) structure
+  - bi_direction, duan_direction, zhongshu_state, buy_sell_point
+  - Use exactly as provided; do NOT re-analyze chanlun structure
+- {{CANDLESTICK_PATTERNS}}: Detected candlestick patterns by timeframe
+  - Array of pattern strings per timeframe (e.g., {"H1": ["bullish_engulfing"]})
+- {{HARMONIC_CTX}}: Pre-computed harmonic pattern detection
+  - Programmatic detector output: detected_pattern, direction, confidence, PRZ, stop_loss, target levels
+  - Use exactly as provided without modification; harmonic analysis is injected by system, not LLM-generated
 
 ## INTEGRATION INSTRUCTIONS
-- The WAVE section MUST use {{WAVE_STRUCT}} without modification
-- The CHANLUN section MUST use {{CHANLUN_STRUCT}} without modification
-- Harmonic analysis is injected programmatically from {{HARMONIC_CTX}} + {{HARMONIC_DELTA}} — do NOT output a HARMONIC section
-- Mention aligned patterns from {{CANDLESTICK_PATTERNS_<TF>}} in technical.indicators_summary
-- Only `closed_confirmed` in {{TESTED_KEY_LEVELS}} permits a breakout entry; `intrabar_broken` / `touched` do not
-- Do not restate the slot contents verbatim; cite the levels and states you actually used"""  # noqa: E501
+- The WAVE section MUST use {{WAVE_STRUCT}} data without modification
+- The CHANLUN section MUST use {{CHANLUN_STRUCT}} data without modification
+- Harmonic pattern analysis is injected from {{HARMONIC_CTX}} programmatically — do NOT output a HARMONIC section
+- Mention aligned patterns from {{CANDLESTICK_PATTERNS}} in technical.indicators_summary"""  # noqa: E501
 
 
 def build_symbol_system_prompt(profile: JSONDict) -> str:
@@ -832,6 +789,8 @@ def build_symbol_system_prompt(profile: JSONDict) -> str:
 - Typical price range: {profile['price_range_hint']}
 - Volatility: {profile['volatility_level']}
 - 1 pip = {profile['pip_value']}
+- Suggested SL: {profile['sl_atr_multiplier']}x ATR from current price (MUST output as absolute price level)
+- Suggested TP: {profile['tp_atr_multiplier']}x ATR from current price (MUST output as absolute price level)
 - All prices must fit this instrument's range (~{profile['price_range_hint']}).
 
 ## ANALYSIS TASK
@@ -855,18 +814,23 @@ def _structure_evidence(
     reason: str,
     observed_points: int,
 ) -> JSONDict:
-    """Return an auditable evidence envelope without inventing confirmation times.
-
-    occurredAt/confirmedAt 恒为 null、invalidationCriteria 与 algorithmVersion 是静态样板,
-    原先逐条重复写在每个结构里(WAVE + CHANLUN × 每个 tier),纯属重复占位。这些静态契约
-    统一上移到 system prompt 的 STRUCTURE EVIDENCE CONTRACT 槽位,这里只留实例字段。
-    """
+    """Return an auditable evidence envelope without inventing confirmation times."""
     return {
         "name": name,
         "status": status,
         "sourceTimeframe": source_timeframe,
         "observedPoints": observed_points,
+        "occurredAt": None,
+        "confirmedAt": None,
+        "invalidationCriteria": (
+            "Invalidate on structure recompute (new closed bar) or when the "
+            "impulse/corrective labeling no longer satisfies Elliott rules."
+        ),
+        "algorithmVersion": STRUCTURE_EVIDENCE_VERSION,
         "reason": reason,
+        # Keep the first shipped spelling additive for consumers that already
+        # render it; new consumers should use the canonical `reason` field.
+        "statusReason": reason,
     }
 
 
@@ -1093,392 +1057,6 @@ def strip_hoisted_pivot_fields(indicator: JSONDict) -> JSONDict:
     return out
 
 
-# 这些字段已提升到 {{DIVERGENCE}} 槽位,指标快照里不再重复一份。
-HOISTED_DIVERGENCE_FIELDS = ("macd_divergence", "rsi_divergence")
-
-
-def strip_hoisted_indicator_fields(indicator: JSONDict) -> JSONDict:
-    out = strip_hoisted_pivot_fields(indicator)
-    for field in HOISTED_DIVERGENCE_FIELDS:
-        out.pop(field, None)
-    return out
-
-
-# 这些字段已由 {{PRICE_CONTEXT}} 行呈现,{{MARKET_SNAPSHOT}} 不再重复。
-HOISTED_MARKET_FIELDS = ("bid", "ask")
-
-
-def strip_hoisted_market_fields(market: JSONDict) -> JSONDict:
-    return {k: v for k, v in market.items() if k not in HOISTED_MARKET_FIELDS}
-
-
-def _intraday_h1_h4_direction(trend_ctx: JSONDict) -> str | None:
-    """从 H4 与 H1 趋势推导日内高周期方向，不引入 D1 日线方向。"""
-    h4 = _normalize_sop_direction(trend_ctx.get("h4_direction"))
-    h1 = _normalize_sop_direction(trend_ctx.get("h1_direction"))
-    if h4 and h1:
-        return h4 if h4 == h1 else None
-    return h4 or h1
-
-
-def _format_sop_realtime_section(
-    payload: JSONDict,
-    options: JSONDict | None = None,
-) -> str:
-    """按分析角色分离日内(1H/4H+M15)与收盘后复盘(D1)上下文，不注入日 ATR 预算限制。"""
-    opts = options or {}
-    conf = payload.get("confluence_levels") if isinstance(payload.get("confluence_levels"), list) else None
-    ledger = opts.get("previousLedger") if isinstance(opts.get("previousLedger"), dict) else payload.get("watch_ledger")
-    role = str(opts.get("analysisRole") or "")
-    patrol_ctx = opts.get("patrolContext") if isinstance(opts.get("patrolContext"), dict) else None
-    trend_ctx = payload.get("trend_context") if isinstance(payload.get("trend_context"), dict) else None
-
-    is_post_close = role in ("daily_close_review", "weekly_close_review")
-    ctx_daily = patrol_ctx.get("daily_structure") if patrol_ctx else None
-    payload_daily = payload.get("daily_structure")
-    daily = (
-        ctx_daily
-        if isinstance(ctx_daily, dict)
-        else (payload_daily if isinstance(payload_daily, dict) else None)
-    )
-
-    if not any([conf, ledger, role, patrol_ctx, trend_ctx, daily if is_post_close else None]):
-        return ""
-
-    blocks: list[str] = ["\n### Multi-Timeframe Structure & Review Context"]
-    if is_post_close:
-        if daily and daily.get("status") == "ok":
-            blocks.append(
-                f"- **D1 Structure:** macro_bias={daily.get('macro_bias')} | in_vacuum={daily.get('in_vacuum')} | "
-                f"vacuum_zone={stable_stringify(daily.get('vacuum_zone'))} | "
-                f"prior_high={daily.get('prior_major_high')} | prior_low={daily.get('prior_major_low')} | "
-                f"measured_targets={stable_stringify(daily.get('measured_targets'))}"
-            )
-        if role == "daily_close_review":
-            raw_daily_recap = patrol_ctx.get("daily_recap") if patrol_ctx else None
-            daily_recap = raw_daily_recap if isinstance(raw_daily_recap, dict) else None
-            if daily_recap is None:
-                from backend.agents.tools.market_structure_sop import summarize_daily_close_recap
-
-                bar_t = str(patrol_ctx.get("bar_time") or "") if patrol_ctx else None
-                computed = summarize_daily_close_recap(
-                    get_payload_bars(payload, "D1"),
-                    h4_bars=get_payload_bars(payload, "H4"),
-                    h1_bars=get_payload_bars(payload, "H1"),
-                    target_bar_time=bar_t or None,
-                )
-                if computed.get("status") == "ok":
-                    daily_recap = computed
-            if daily_recap and daily_recap.get("status") == "ok":
-                blocks.append(f"- **Daily Close Recap (Completed D1 Bar):** {stable_stringify(daily_recap)}")
-        elif role == "weekly_close_review":
-            raw_weekly_recap = patrol_ctx.get("weekly_recap") if patrol_ctx else None
-            weekly_recap = raw_weekly_recap if isinstance(raw_weekly_recap, dict) else None
-            if weekly_recap is None:
-                from backend.agents.tools.market_structure_sop import summarize_weekly_close_recap
-
-                bar_t = str(patrol_ctx.get("bar_time") or "") if patrol_ctx else None
-                computed = summarize_weekly_close_recap(
-                    get_payload_bars(payload, "D1"),
-                    reference_bar_time=bar_t or None,
-                )
-                if computed.get("status") == "ok":
-                    weekly_recap = computed
-            if weekly_recap and weekly_recap.get("status") == "ok":
-                blocks.append(f"- **Weekly Close Recap (Completed Week from D1):** {stable_stringify(weekly_recap)}")
-    elif trend_ctx:
-        blocks.append(
-            f"- **Higher-Timeframe (1H/4H) Trend Context:** "
-            f"H4={trend_ctx.get('h4_direction')} | H1={trend_ctx.get('h1_direction')}"
-        )
-
-    if conf:
-        if not is_post_close:
-            selected_conf = [
-                lv
-                for lv in conf
-                if isinstance(lv, dict)
-                and (
-                    not (lv.get("sources") or [])
-                    or any(not str(s).startswith("D1_") for s in (lv.get("sources") or []))
-                )
-            ]
-        else:
-            selected_conf = [lv for lv in conf if isinstance(lv, dict)]
-        top_levels = [
-            f"{lv.get('price')}({lv.get('role')}/{lv.get('tier')}/srcs="
-            f"{','.join(str(s) for s in (lv.get('sources') or []) if is_post_close or not str(s).startswith('D1_'))})"
-            for lv in selected_conf[:6]
-        ]
-        if top_levels:
-            blocks.append(f"- **Confluence Key Levels:** {' | '.join(top_levels)}")
-    if (isinstance(ledger, dict) or role) and not is_post_close:
-        from backend.services.sop.ledger import format_ledger_prompt_block
-
-        blocks.append(format_ledger_prompt_block(ledger if isinstance(ledger, dict) else None, role=role or "standard"))
-    if patrol_ctx:
-        compact_ctx = (
-            {k: v for k, v in patrol_ctx.items() if k not in ("daily_recap", "weekly_recap", "daily_structure")}
-            if is_post_close
-            else patrol_ctx
-        )
-        if compact_ctx:
-            blocks.append(f"- **Review Trigger Context:** {stable_stringify(compact_ctx)}")
-    return "\n".join(blocks) + "\n"
-
-
-def _normalize_sop_direction(value: Any) -> str | None:
-    if not isinstance(value, str):
-        return None
-    norm = value.strip().lower()
-    if norm in ("long", "buy", "bullish", "bull", "bullish_breakout"):
-        return "long"
-    if norm in ("short", "sell", "bearish", "bear", "bearish_breakout"):
-        return "short"
-    return None
-
-
-def _compact_sop_text(value: Any, *, max_len: int = 160) -> str:
-    if not isinstance(value, str):
-        return ""
-    collapsed = " ".join(value.split())
-    if len(collapsed) <= max_len:
-        return collapsed
-    return collapsed[: max(1, max_len - 3)].rstrip() + "..."
-
-
-def _is_protective_stop(price: float, direction: str, current_price: float | None) -> bool:
-    if price <= 0 or price != price:
-        return False
-    if current_price is not None and current_price > 0:
-        if direction == "long":
-            return price < current_price
-        if direction == "short":
-            return price > current_price
-    return True
-
-
-def _extract_level_prices(items: Any) -> list[float]:
-    prices: list[float] = []
-    if not isinstance(items, list):
-        return prices
-    for item in items:
-        raw = item.get("price") if isinstance(item, dict) else item
-        num = to_finite_number(raw)
-        if num is not None and num > 0:
-            prices.append(float(num))
-    return prices
-
-
-def _pick_protective_veto_level(
-    *,
-    direction: str,
-    current_price: float | None,
-    trade: JSONDict,
-    risk: JSONDict,
-    confluence: list[Any] | None,
-    tech: JSONDict,
-    daily: JSONDict | None,
-) -> tuple[float | None, str]:
-    del daily
-    sl = to_finite_number(trade.get("stop_loss"))
-    if sl is not None and _is_protective_stop(float(sl), direction, current_price):
-        return float(sl), "高周期(1H/4H)计划止损边界"
-
-    risk_sl = to_finite_number(risk.get("suggestedSL") if "suggestedSL" in risk else risk.get("suggested_sl"))
-    if risk_sl is not None and _is_protective_stop(float(risk_sl), direction, current_price):
-        return float(risk_sl), "高周期(1H/4H)风控止损边界"
-
-    if isinstance(confluence, list) and confluence:
-        all_candidates: list[float] = []
-        core_candidates: list[float] = []
-        for item in confluence:
-            if not isinstance(item, dict):
-                continue
-            p = to_finite_number(item.get("price"))
-            if p is None or not _is_protective_stop(float(p), direction, current_price):
-                continue
-            pf = float(p)
-            all_candidates.append(pf)
-            if str(item.get("tier") or "").lower() == "core":
-                core_candidates.append(pf)
-        pool = core_candidates or all_candidates
-        if pool:
-            chosen = max(pool) if direction == "long" else min(pool)
-            label = "高周期(1H/4H)共振支撑否决位" if direction == "long" else "高周期(1H/4H)共振阻力否决位"
-            return chosen, label
-
-    tech_items = tech.get("support_levels") if direction == "long" else tech.get("resistance_levels")
-    tech_pool = [p for p in _extract_level_prices(tech_items) if _is_protective_stop(p, direction, current_price)]
-    if tech_pool:
-        chosen = max(tech_pool) if direction == "long" else min(tech_pool)
-        return chosen, "高周期(1H/4H)技术结构否决位"
-
-    return None, ""
-
-
-def _pick_directional_short_targets(
-    *,
-    direction: str,
-    current_price: float | None,
-    confluence: list[Any] | None,
-    tech: JSONDict,
-) -> list[float]:
-    pool: list[float] = []
-    if isinstance(confluence, list):
-        for item in confluence:
-            if not isinstance(item, dict):
-                continue
-            p = to_finite_number(item.get("price"))
-            if p is None or p <= 0:
-                continue
-            pf = float(p)
-            if current_price is not None and current_price > 0:
-                if direction == "long" and pf > current_price:
-                    pool.append(pf)
-                elif direction == "short" and pf < current_price:
-                    pool.append(pf)
-            else:
-                role = str(item.get("role") or "").lower()
-                if (direction == "long" and role == "resistance") or (direction == "short" and role == "support"):
-                    pool.append(pf)
-
-    if not pool:
-        tech_items = tech.get("resistance_levels") if direction == "long" else tech.get("support_levels")
-        for pf in _extract_level_prices(tech_items):
-            if current_price is None or current_price <= 0:
-                pool.append(pf)
-            elif (direction == "long" and pf > current_price) or (direction == "short" and pf < current_price):
-                pool.append(pf)
-
-    deduped = sorted(set(pool), reverse=(direction == "short"))
-    return deduped[:2]
-
-
-def _build_sop_context(
-    *,
-    result: JSONDict,
-    payload: JSONDict,
-    options: JSONDict,
-) -> JSONDict:
-    """从分析结果与上下文中归纳多周期协同前提/靶位/否决边界。"""
-    raw_arb = result.get("arbitration")
-    arb: JSONDict = raw_arb if isinstance(raw_arb, dict) else {}
-    raw_trade = arb.get("trade_recommendation")
-    trade: JSONDict = raw_trade if isinstance(raw_trade, dict) else {}
-    raw_tech = result.get("technical")
-    tech: JSONDict = raw_tech if isinstance(raw_tech, dict) else {}
-    raw_risk = result.get("risk")
-    risk: JSONDict = raw_risk if isinstance(raw_risk, dict) else {}
-    raw_dow = arb.get("dow_theory")
-    dow: JSONDict = raw_dow if isinstance(raw_dow, dict) else {}
-    raw_tc = payload.get("trend_context")
-    trend_ctx: JSONDict = raw_tc if isinstance(raw_tc, dict) else {}
-    raw_daily = payload.get("daily_structure")
-    daily: JSONDict | None = raw_daily if isinstance(raw_daily, dict) else None
-    raw_conf = payload.get("confluence_levels")
-    confluence: list[Any] | None = raw_conf if isinstance(raw_conf, list) else None
-    raw_pl = options.get("previousLedger")
-    prev_ledger: JSONDict | None = raw_pl if isinstance(raw_pl, dict) else None
-    role = str(options.get("analysisRole") or "standard")
-    is_post_close = role in ("daily_close_review", "weekly_close_review")
-
-    px_val = current_price_from_payload(payload)
-    current_px: float | None = float(px_val) if px_val > 0 else None
-
-    if is_post_close:
-        inferred_dir = (
-            _normalize_sop_direction(arb.get("final_direction"))
-            or _normalize_sop_direction(tech.get("bias"))
-            or _normalize_sop_direction((daily or {}).get("macro_bias"))
-            or "wait"
-        )
-    else:
-        # 日内整体方向重点以 1H / 4H 数据及技术仲裁为准，不用 D1 日线方向覆盖日内判断
-        inferred_dir = (
-            _normalize_sop_direction(arb.get("final_direction"))
-            or _normalize_sop_direction(trade.get("direction"))
-            or _normalize_sop_direction(tech.get("bias"))
-            or _normalize_sop_direction(dow.get("primary_trend"))
-            or _intraday_h1_h4_direction(trend_ctx)
-            or "wait"
-        )
-
-    # 若处于 M15 切入层且既有高周期(1H/4H)锚定已确立方向, 优先保留既定前提作审计对照
-    htf_anchor = prev_ledger.get("htf_anchor") if isinstance(prev_ledger, dict) else None
-    existing_htf_dir = htf_anchor.get("intraday_direction") if isinstance(htf_anchor, dict) else None
-    htf_dir = (
-        str(existing_htf_dir)
-        if role == "m15_entry" and existing_htf_dir in ("long", "short")
-        else inferred_dir
-    )
-
-    short_targets: list[float] = []
-    for k in ("take_profit_1", "take_profit_2"):
-        val = trade.get(k)
-        if isinstance(val, (int, float)) and val > 0:
-            vf = float(val)
-            if current_px is not None and current_px > 0:
-                if htf_dir == "long" and vf <= current_px:
-                    continue
-                if htf_dir == "short" and vf >= current_px:
-                    continue
-            short_targets.append(vf)
-    if not short_targets and not is_post_close and htf_dir in ("long", "short"):
-        short_targets = _pick_directional_short_targets(
-            direction=htf_dir,
-            current_price=current_px,
-            confluence=confluence,
-            tech=tech,
-        )
-
-    long_targets: list[float] = []
-    if is_post_close and daily and isinstance(daily.get("measured_targets"), list):
-        for t in daily["measured_targets"][:3]:
-            if isinstance(t, dict) and isinstance(t.get("price"), (int, float)):
-                long_targets.append(float(t["price"]))
-
-    veto_boundary: JSONDict | None = None
-    if role == "m15_entry" and isinstance(htf_anchor, dict) and isinstance(htf_anchor.get("veto_boundary"), dict):
-        veto_boundary = dict(htf_anchor["veto_boundary"])
-    elif not is_post_close and htf_dir in ("long", "short"):
-        veto_price, veto_label = _pick_protective_veto_level(
-            direction=htf_dir,
-            current_price=current_px,
-            trade=trade,
-            risk=risk,
-            confluence=confluence,
-            tech=tech,
-            daily=None,
-        )
-        if veto_price is not None:
-            veto_boundary = {
-                "long_invalid_below": veto_price if htf_dir == "long" else None,
-                "short_invalid_above": veto_price if htf_dir == "short" else None,
-                "reason": _compact_sop_text(f"{veto_label} {veto_price}", max_len=160),
-            }
-
-    inferred_macro = (
-        "bullish" if htf_dir == "long" else ("bearish" if htf_dir == "short" else "neutral")
-    )
-    resolved_macro = (
-        ((daily or {}).get("macro_bias") or inferred_macro)
-        if is_post_close
-        else inferred_macro
-    )
-    htf_rationale = _compact_sop_text(arb.get("reasoning") or tech.get("rationale") or "", max_len=240)
-    return {
-        "analysis_role": role,
-        "macro_bias": resolved_macro,
-        "intraday_direction": htf_dir,
-        "short_term_targets": short_targets,
-        "long_term_targets": long_targets,
-        "veto_boundary": veto_boundary,
-        "htf_rationale": htf_rationale,
-        "daily_structure": daily if is_post_close else None,
-    }
-
-
 def build_realtime_data_prompt(
     payload: JSONDict,
     pending_signal: JSONDict | None,
@@ -1486,25 +1064,15 @@ def build_realtime_data_prompt(
     profile: JSONDict,
     harmonic_volatile: JSONDict | None,
     market_only: bool = False,
-    options: JSONDict | None = None,
 ) -> str:
     """镜像 buildRealtimeDataPrompt:每请求变化的实时层(不缓存)。"""
     market = payload.get("market") or {}
     indicators = payload.get("indicators") or {}
     current_price = market.get("bid") or market.get("ask") or 0
-    m15_indicator = select_indicator(indicators, "M15", "m15")
-    m30_indicator = select_indicator(indicators, "M30", "m30")
-    h1_indicator = select_indicator(indicators, "H1", "h1")
-    h4_indicator = select_indicator(indicators, "H4", "h4")
-    # 背离字段先取值(要进 {{DIVERGENCE}} 槽位),再从指标快照里剔除,避免同一数据出现两份。
-    divergence_m30 = m30_indicator.get("macd_divergence")
-    rsi_m30 = m30_indicator.get("rsi_divergence")
-    divergence_h1 = h1_indicator.get("macd_divergence")
-    rsi_h1 = h1_indicator.get("rsi_divergence")
-    m15 = strip_hoisted_indicator_fields(m15_indicator)
-    m30 = strip_hoisted_indicator_fields(m30_indicator)
-    h1 = strip_hoisted_indicator_fields(h1_indicator)
-    h4 = strip_hoisted_indicator_fields(h4_indicator)
+    m15 = strip_hoisted_pivot_fields(select_indicator(indicators, "M15", "m15"))
+    m30 = strip_hoisted_pivot_fields(select_indicator(indicators, "M30", "m30"))
+    h1 = strip_hoisted_pivot_fields(select_indicator(indicators, "H1", "h1"))
+    h4 = strip_hoisted_pivot_fields(select_indicator(indicators, "H4", "h4"))
 
     market_status = payload.get("market_status") or {}
     stable_market_status = {k: v for k, v in market_status.items() if k != "mt4_server_time"}
@@ -1526,6 +1094,9 @@ def build_realtime_data_prompt(
 {stable_stringify(pending_signal) if pending_signal else 'none'}"""
     )
 
+    divergence_m30 = m30.get("macd_divergence")
+    rsi_m30 = m30.get("rsi_divergence")
+
     reminder = (
         "Risk and arbitration must describe market structure only; do not infer account-specific actions."
         if market_only
@@ -1534,36 +1105,32 @@ def build_realtime_data_prompt(
 
     return f"""## REAL-TIME MARKET DATA (Dynamic — no caching)
 
-### PRICE_CONTEXT
+### Current Price & Market Context
 - **{symbol}: {current_price:.{profile['price_precision']}f}**
 - Market status: {stable_stringify(stable_market_status)}
-- Market filters and economic calendar: {stable_stringify(payload.get('market_filters') or {})}
 
-### TESTED_KEY_LEVELS (computed from bars and liquidity sweeps)
-{stable_stringify(payload_breakout_levels(payload, current_price))}
-
-### MARKET_SNAPSHOT
-{stable_stringify(strip_hoisted_market_fields(market))}
+### Market Data
+{stable_stringify(market)}
 
 {account_positions}
 
-### INDICATORS (live)
+### Multi-Timeframe Indicators (Live)
 - **M15:** {stable_stringify(m15)}
 - **M30:** {stable_stringify(m30)}
 - **H1:** {stable_stringify(h1)}
 - **H4:** {stable_stringify(h4)}
 
-### DIVERGENCE (MACD/RSI)
-- **MACD Divergence:** H1={divergence_h1 or 'none'}, M30={divergence_m30 or 'none'}
-- **RSI Divergence:** H1={rsi_h1 or 'none'}, M30={rsi_m30 or 'none'}
+### Divergence Signals (Technical Indicator Engine)
+- **MACD Divergence:** H1={h1.get('macd_divergence') or 'none'}, M30={divergence_m30 or 'none'}
+- **RSI Divergence:** H1={h1.get('rsi_divergence') or 'none'}, M30={rsi_m30 or 'none'}
 - **Impact:** Bullish divergence → increase BUY confidence, bearish divergence → increase SELL confidence
 - Strong divergence (price extreme + contra-trend RSI/MACD) must be mentioned in technical.rationale
 
-### HARMONIC_DELTA (volatile)
+### Harmonic Realtime (volatile)
 {stable_stringify(harmonic_volatile) if harmonic_volatile else 'none'}
 
 {pending_signal_text}
-{_format_sop_realtime_section(payload, options)}
+
 ### Final Reminders
 - Output MUST include all 5 top-level sections: TECHNICAL, WAVE, CHANLUN, RISK, ARBITRATION
 - {reminder}
@@ -1980,9 +1547,6 @@ def parse_markdown_response(
             "risk_reward_ratio": get_number_field(arb_fields, "trade_risk_reward_ratio", 0),
             "position_size_lots": get_string_field(arb_fields, "trade_position_size_lots", "0.01"),
             "rationale": get_string_field(arb_fields, "trade_rationale", ""),
-            # 结构依据必须落库:SL/TP 由哪一根 K 线的哪个结构位推出来,事后可审计。
-            "sl_basis": get_string_field(arb_fields, "trade_sl_basis", ""),
-            "tp_basis": get_string_field(arb_fields, "trade_tp_basis", ""),
         }
 
     arbitration = {
@@ -2003,9 +1567,6 @@ def parse_markdown_response(
         "harmonic_theory": harmonic_theory,
         "trade_recommendation": trade_recommendation,
     }
-    trigger_basis = get_enum_field(arb_fields, "trade_trigger_basis", TRIGGER_BASES, "")
-    if trigger_basis:
-        arbitration["trigger_basis"] = trigger_basis
 
     return {
         "technical": technical,
@@ -2308,16 +1869,6 @@ class ComprehensiveAnalystService:
         self.client = client
         self.app_config = app_config or {}
         self.trade_model = trade_model
-        self.last_run_meta: dict[str, JSONDict] = {}
-        self._has_dedicated_trade_client = trade_client is not None
-        raw_trade_timeout = (app_config or {}).get("trade_timeout_ms") or os.environ.get(
-            "LLM_TRADE_TIMEOUT", "35000"
-        )
-        try:
-            parsed_trade_timeout = int(raw_trade_timeout)
-        except (TypeError, ValueError):
-            parsed_trade_timeout = 35000
-        self._m15_timeout_ms = max(5000, min(120000, parsed_trade_timeout))
         self.structure_cache = StructureCache()
         # 当前 run() 计算出的程序化结构,供 normalize/重试路径共用,
         # 使 _neutralize_unsupported_theory 能按"结构是否真实可用"判断。
@@ -2335,21 +1886,11 @@ class ComprehensiveAnalystService:
         system_blocks: list[SystemBlock],
         user_layers: list[UserLayer],
         symbol: str,
-        *,
-        client: LlmClient | None = None,
-        extra_opts: dict[str, Any] | None = None,
     ) -> JSONDict | None:
         """镜像 retryWithStructuredOutput:强制 tool_use 结构化重试(Phase 4.2)。"""
         logger = get_logger()
-        active = client or self.client
-        retry_opts: dict[str, Any] = {
-            "tools": COMPREHENSIVE_ANALYSIS_TOOLS,
-            "toolChoice": {"type": "tool", "name": "submit_comprehensive_analysis"},
-        }
-        if extra_opts:
-            retry_opts.update(extra_opts)
         try:
-            result = await active.stream_layered(
+            result = await self.client.stream_layered(
                 system_blocks,
                 [
                     *user_layers,
@@ -2360,7 +1901,10 @@ class ComprehensiveAnalystService:
                         cacheable=False,
                     ),
                 ],
-                retry_opts,
+                {
+                    "tools": COMPREHENSIVE_ANALYSIS_TOOLS,
+                    "toolChoice": {"type": "tool", "name": "submit_comprehensive_analysis"},
+                },
             )
             tool_use = result.tool_use
             if tool_use is None:
@@ -2467,115 +2011,46 @@ class ComprehensiveAnalystService:
     ) -> JSONDict:
         """镜像 run:分层 prompt -> Markdown/JSON 双格式解析 -> 重试 -> 校验 -> 决策。"""
         logger = get_logger()
-        started_wall = datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
-        started_mono = time.monotonic()
         options = options or {}
         profile = get_symbol_profile(symbol)
-        sop_role = options.get("analysisRole")
-        use_fast_trade_client = sop_role == "m15_entry" and self._has_dedicated_trade_client
-        active_client = self.trade_client if use_fast_trade_client else self.client
-        call_opts: dict[str, Any] = {"timeoutMs": self._m15_timeout_ms} if use_fast_trade_client else {}
-        is_post_close_role = sop_role in ("daily_close_review", "weekly_close_review")
-        if is_post_close_role:
-            review_context = options.get("patrolContext") or {}
-            if sop_role == "daily_close_review":
-                review_price = (review_context.get("daily_recap") or {}).get("close")
-            else:
-                review_price = (review_context.get("weekly_recap") or {}).get("week_close")
-            payload = {"market": {"bid": review_price}, "daily_structure": review_context.get("daily_structure")}
-            all_current_prices = None
         market = payload.get("market") or {}
         current_price = market.get("bid") or market.get("ask") or 0
 
-        symbol_system_text = build_symbol_system_prompt(profile)
-        if sop_role == "htf_anchor":
-            symbol_system_text += (
-                "\n\n## ROLE: HIGHER-TIMEFRAME (1H / 4H) INTRADAY DIRECTION ANCHOR\n"
-                "- Primary mission: analyze **1-hour (1H) and 4-hour (4H)** market structure to establish "
-                "intraday overall trend direction, key structural levels, short-term targets, structural "
-                "veto boundary, and primary/backup playbooks with clear invalidation prices.\n"
-                "- Direction anchoring & playbook planning only: do NOT execute or publish live orders here "
-                "(order entry is delegated strictly to M15 entry timing). Still provide your directional bias, "
-                "reference structural stop/targets, and invalidation boundary so the WatchLedger can anchor "
-                "M15 entries.\n"
-                "- Keep M15 entry signals subordinate to the 1H/4H intraday direction.\n"
-                "- Do NOT use Daily (D1) bars as the intraday direction driver (D1 is reserved for "
-                "post-close daily/weekly reviews).\n"
-                "- Do NOT block or refuse new positions due to daily ATR budget or daily range exhaustion.\n"
-                "- Terminology rule: NEVER output the abbreviation 'HTF' or 'htf' anywhere in Chinese or "
-                "English text; always write full terms such as '高周期(1H/4H)' or '1小时/4小时高周期'."
-            )
-        elif sop_role == "m15_entry":
-            symbol_system_text += (
-                "\n\n## ROLE: M15 ENTRY TIMING ANALYSIS (15分钟入场切入)\n"
-                "- Primary mission: evaluate precise M15 entry timing, SL/TP refinement, and setup quality "
-                "strictly UNDER the persisted Higher-Timeframe (1H/4H) intraday direction premise.\n"
-                "- Do NOT overturn the 1H/4H intraday direction unless veto boundary breach is confirmed "
-                "with double evidence.\n"
-                "- Do NOT block or refuse new positions due to daily ATR budget or daily range exhaustion.\n"
-                "- Entry discipline: for `pullback_limit`, keep entry within 1.5x H1 ATR of current price "
-                "and before 60% of the distance to TP1 has elapsed.\n"
-                "- Stop/Target discipline: place stop_loss structurally within 0.6x–2.2x H1 ATR, keep "
-                "TP1 R:R >= 1.0 (never < 0.75) and TP2 R:R >= 1.5.\n"
-                "- Terminology rule: NEVER output the abbreviation 'HTF' or 'htf' anywhere in Chinese or "
-                "English text; always write full terms such as '高周期(1H/4H)' or '1小时/4小时高周期'."
-            )
-        elif sop_role == "daily_close_review":
-            symbol_system_text += (
-                "\n\n## ROLE: DAILY CLOSE INTRADAY TREND REVIEW (每日收盘后日内走势复盘)\n"
-                "- Primary mission: conduct a retrospective post-close review of the completed trading day "
-                "using the closed Daily (D1) bar together with 4-hour (4H) and 1-hour (1H) price action.\n"
-                "- Summarize intraday evolution (open/high/low/close rhythm, key level tests, closing "
-                "structure) and next-day key focus areas.\n"
-                "- Retrospective review only: set Action = hold, Final Direction = hold, Trade Direction = hold.\n"
-                "- NEVER mention daily ATR budget exhaustion and NEVER output the abbreviation 'HTF' or 'htf'."
-            )
-        elif sop_role == "weekly_close_review":
-            symbol_system_text += (
-                "\n\n## ROLE: WEEKLY CLOSE TREND REVIEW (每周收盘后周内走势复盘)\n"
-                "- Primary mission: conduct a retrospective post-weekly-close review of the completed trading "
-                "week using Daily (D1) weekly aggregation and macro structure.\n"
-                "- Summarize weekly open/high/low/close evolution, comparison against prior week range, "
-                "dominant weekly rhythm, and key zones for next week.\n"
-                "- Retrospective review only: set Action = hold, Final Direction = hold, Trade Direction = hold.\n"
-                "- NEVER mention daily ATR budget exhaustion and NEVER output the abbreviation 'HTF' or 'htf'."
-            )
-
         system_blocks = [
             SystemBlock(build_common_system_prompt(), cacheable=True),
-            SystemBlock(symbol_system_text, cacheable=True),
+            SystemBlock(build_symbol_system_prompt(profile), cacheable=True),
         ]
 
-        if is_post_close_role:
-            structure_result: JSONDict = {}
-            user_layers = [UserLayer(_format_sop_realtime_section(payload, options), cacheable=False)]
-        else:
-            structure_result = build_static_context_prompt(payload, symbol, self.structure_cache)
-            market_only = options.get("marketOnly") is True
-            user_layers = [
-                UserLayer(build_static_account_and_strategy_text(payload, market_only), cacheable=True),
-                *[UserLayer(text, cacheable=True) for text in structure_result["blockTexts"]],
-                UserLayer(
-                    build_realtime_data_prompt(
-                        payload, pending_signal, symbol, profile, structure_result["harmonicVolatile"],
-                        market_only, options=options,
-                    ),
-                    cacheable=False,
-                ),
-            ]
+        structure_result = build_static_context_prompt(payload, symbol, self.structure_cache)
         # 保存本次结构,供 normalize_comprehensive / 结构化重试路径判定理论可用性。
         self._wave_structure = structure_result.get("waveStructure")
         self._chanlun_structure = structure_result.get("chanlunStructure")
+        market_only = options.get("marketOnly") is True
+
+        static_account_strategy_text = build_static_account_and_strategy_text(payload, market_only)
+
+        user_layers = [
+            UserLayer(static_account_strategy_text, cacheable=True),
+            *[UserLayer(text, cacheable=True) for text in structure_result["blockTexts"]],
+            UserLayer(
+                build_realtime_data_prompt(
+                    payload,
+                    pending_signal,
+                    symbol,
+                    profile,
+                    structure_result["harmonicVolatile"],
+                    market_only,
+                ),
+                cacheable=False,
+            ),
+        ]
 
         async def invoke_non_streaming_fallback() -> str | None:
             try:
-                if call_opts:
-                    fallback_raw = await active_client.invoke_layered(system_blocks, user_layers, call_opts)
-                else:
-                    fallback_raw = await active_client.invoke_layered(system_blocks, user_layers)
+                fallback_raw = await self.client.invoke_layered(system_blocks, user_layers)
                 if fallback_raw.strip() == "":
                     logger.warn(
-                        {"symbol": symbol, "model": active_client.get_model()},
+                        {"symbol": symbol, "model": self.client.get_model()},
                         "comprehensiveAnalysis: non-streaming fallback also returned empty content",
                     )
                 return fallback_raw
@@ -2587,10 +2062,7 @@ class ComprehensiveAnalystService:
                 return None
 
         try:
-            if call_opts:
-                streamed = await active_client.stream_layered(system_blocks, user_layers, call_opts)
-            else:
-                streamed = await active_client.stream_layered(system_blocks, user_layers)
+            streamed = await self.client.stream_layered(system_blocks, user_layers)
             if streamed.content.strip():
                 raw = streamed.content
             else:
@@ -2627,13 +2099,7 @@ class ComprehensiveAnalystService:
                         {"symbol": symbol, "rawPrefix": raw[:200]},
                         "comprehensiveAnalysis: both Markdown and JSON parse failed",
                     )
-                    retried = await self.retry_with_structured_output(
-                        system_blocks,
-                        user_layers,
-                        symbol,
-                        client=active_client,
-                        extra_opts=call_opts,
-                    )
+                    retried = await self.retry_with_structured_output(system_blocks, user_layers, symbol)
                     if not retried:
                         return build_fallback(current_price)
                     result_data = retried
@@ -2652,13 +2118,7 @@ class ComprehensiveAnalystService:
                     {"symbol": symbol, "rawPrefix": raw[:200]},
                     "comprehensiveAnalysis: both Markdown and JSON parse failed",
                 )
-                retried = await self.retry_with_structured_output(
-                    system_blocks,
-                    user_layers,
-                    symbol,
-                    client=active_client,
-                    extra_opts=call_opts,
-                )
+                retried = await self.retry_with_structured_output(system_blocks, user_layers, symbol)
                 if not retried:
                     return build_fallback(current_price)
                 result_data = retried
@@ -2760,21 +2220,12 @@ class ComprehensiveAnalystService:
                     arbitration["action"] = "hold"
                     arbitration["confidence"] = min(arbitration.get("confidence", 0), 20)
 
-            arb_val = validate_arbitration_business(
-                arbitration, current_price, profile,
-                breakout_levels=payload_breakout_levels(payload, current_price),
-                technical_phase=(result.get("technical") or {}).get("phase", ""),
-            )
+            arb_val = validate_arbitration_business(arbitration, current_price, profile)
             if not arb_val.valid and arb_val.fixed_arbitration is not None:
                 logger.warn({"symbol": symbol}, "Arbitration result invalid — applying downgrade")
                 result["arbitration"] = arb_val.fixed_arbitration
 
-        if (
-            (result.get("arbitration") is not None)
-            and options.get("skipTradeAction") is not True
-            and sop_role != "htf_anchor"
-            and not is_post_close_role
-        ):
+        if (result.get("arbitration") is not None) and options.get("skipTradeAction") is not True:
             trade_action = await self.decide_trade_action(result["arbitration"], payload, profile)
             if trade_action:
                 result["tradeAction"] = trade_action
@@ -2783,19 +2234,6 @@ class ComprehensiveAnalystService:
                     "tradeAction decided",
                 )
 
-        if options.get("analysisRole") is not None or payload.get("daily_structure") is not None:
-            result["sop_context"] = _build_sop_context(
-                result=result,
-                payload=payload,
-                options=options,
-            )
-
-        self.last_run_meta[symbol] = {
-            "analysis_started_at": started_wall,
-            "analysis_start_price": float(current_price) if current_price else 0.0,
-            "inference_latency_ms": max(0, int((time.monotonic() - started_mono) * 1000)),
-            "model": active_client.get_model(),
-        }
         return result
 
     async def run_market_insight(

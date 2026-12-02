@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from typing import Protocol
 
-from backend.persistence.helpers import DEFAULT_MAX_BARS_PER_SERIES
 from backend.persistence.records import EaRecord, PersistenceStatus, StoredCommand
 
 persistence_status = PersistenceStatus()
@@ -24,14 +23,7 @@ class EaStore(Protocol):
     async def save_tick(self, payload: EaRecord) -> None: ...
     async def get_latest_tick(self, account_id: str, symbol: str) -> EaRecord | None: ...
     async def save_bars(self, payload: EaRecord) -> None: ...
-    async def get_bars(
-        self,
-        account_id: str,
-        symbol: str,
-        timeframe: str,
-        *,
-        limit: int | None = None,
-    ) -> list[EaRecord]: ...
+    async def get_bars(self, account_id: str, symbol: str, timeframe: str) -> list[EaRecord]: ...
     async def claim_bar_close_event(
         self, account_id: str, symbol: str, timeframe: str, bar_time: str
     ) -> bool: ...
@@ -66,9 +58,7 @@ class EaStore(Protocol):
         error_text: str = "",
         created_at: str | None = None,
     ) -> bool: ...
-    async def poll_commands(
-        self, account_id: str, *, now_iso: str | None = None, event_controls: bool = True,
-    ) -> list[EaRecord]: ...
+    async def poll_commands(self, account_id: str) -> list[EaRecord]: ...
 
     # ---- 影子校验
     async def record_shadow_comparison(self, payload: EaRecord) -> None: ...
@@ -108,39 +98,26 @@ class EaStore(Protocol):
     async def get_daily_start_equity(self, account_id: str, utc_date: str) -> float | None: ...
     async def save_daily_start_equity(self, account_id: str, utc_date: str, equity: float) -> None: ...
 
-    # ---- SOP 增量记忆账本 & 巡检日志
-    async def get_watch_ledger(self, account_id: str, symbol: str) -> EaRecord | None: ...
-    async def save_watch_ledger(self, account_id: str, symbol: str, ledger: EaRecord) -> EaRecord: ...
-    async def append_patrol_log(self, payload: EaRecord) -> EaRecord: ...
-    async def list_patrol_logs(
-        self,
-        account_id: str,
-        symbol: str | None = None,
-        *,
-        limit: int = 50,
-        since: str | None = None,
-    ) -> list[EaRecord]: ...
-
     async def close(self) -> None: ...
 
 
-def create_in_memory_store(*, max_bars_per_series: int = DEFAULT_MAX_BARS_PER_SERIES) -> EaStore:
+def create_in_memory_store() -> EaStore:
     from backend.persistence.inmemory import InMemoryEaStore
 
-    return InMemoryEaStore(max_bars_per_series=max_bars_per_series)
+    return InMemoryEaStore()
 
 
-def create_sqlite_store(path: str, *, max_bars_per_series: int = DEFAULT_MAX_BARS_PER_SERIES) -> EaStore:
+def create_sqlite_store(path: str) -> EaStore:
     """创建 SQLite store;初始化时先执行全部未应用 migration(与 TS 一致)。"""
     from backend.persistence.migrate import run_migrations_sync
     from backend.persistence.sqlite_store import SqliteEaStore
 
     run_migrations_sync(db_path=path)
-    return SqliteEaStore(path, max_bars_per_series=max_bars_per_series)
+    return SqliteEaStore(path)
 
 
-def create_postgres_store(dsn: str, *, max_bars_per_series: int = DEFAULT_MAX_BARS_PER_SERIES) -> EaStore:
+def create_postgres_store(dsn: str) -> EaStore:
     """创建 PostgreSQL store;生产 DSN 存在时优先使用。"""
     from backend.persistence.postgres_store import PostgresEaStore
 
-    return PostgresEaStore(dsn, max_bars_per_series=max_bars_per_series)
+    return PostgresEaStore(dsn)

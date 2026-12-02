@@ -22,42 +22,6 @@ class GoldBotEnv:
     GB_DISCORD_WEBHOOK_URL: str
     GB_FEISHU_WEBHOOK_URL: str
     GB_FEISHU_SECRET: str
-    GB_SOP_PATROL_ENABLED: bool = True
-    GB_SOP_EXECUTION_MODE: str = "advisory_only"
-    GB_SOP_PATROL_INTERVAL_SECONDS: int = 300
-    GB_SOP_HTF_REVIEW_MINUTES: int = 60
-    GB_SOP_MOVE_TRIGGER_PCT: float = 0.5
-    GB_SOP_M15_ALWAYS_RUN_ENTRY: bool = False
-    GB_SOP_ACTIVE_ACCOUNT_TTL_SECONDS: int = 900
-    GB_SOP_PATROL_NOTIFY_ON_NOOP: bool = True
-    GB_SOP_PATROL_REPORT_COOLDOWN_SECONDS: int = 0
-    GB_MAX_BARS_PER_SERIES: int = 10_000
-
-
-def _parse_int_default(raw: str | None, default: int, *, minimum: int) -> int:
-    if raw is None or not raw.strip():
-        return default
-    try:
-        val = int(raw.strip())
-    except ValueError:
-        return default
-    return max(minimum, val)
-
-
-def _parse_float_default(raw: str | None, default: float, *, minimum: float) -> float:
-    if raw is None or not raw.strip():
-        return default
-    try:
-        val = float(raw.strip())
-    except ValueError:
-        return default
-    return max(minimum, val)
-
-
-def _parse_sop_mode(raw: str | None) -> str:
-    if raw is not None and raw.strip().lower() == "integrated":
-        return "integrated"
-    return "advisory_only"
 
 
 def load_gold_bot_env(source: Mapping[str, str | None] | None = None) -> GoldBotEnv:
@@ -76,28 +40,6 @@ def load_gold_bot_env(source: Mapping[str, str | None] | None = None) -> GoldBot
         GB_DISCORD_WEBHOOK_URL=_string(env, "GB_DISCORD_WEBHOOK_URL", ""),
         GB_FEISHU_WEBHOOK_URL=_string(env, "GB_FEISHU_WEBHOOK_URL", ""),
         GB_FEISHU_SECRET=_string(env, "GB_FEISHU_SECRET", ""),
-        GB_SOP_PATROL_ENABLED=_parse_boolean(env.get("GB_SOP_PATROL_ENABLED"), True),
-        GB_SOP_EXECUTION_MODE=_parse_sop_mode(env.get("GB_SOP_EXECUTION_MODE")),
-        GB_SOP_PATROL_INTERVAL_SECONDS=_parse_int_default(
-            env.get("GB_SOP_PATROL_INTERVAL_SECONDS"), 300, minimum=15
-        ),
-        GB_SOP_HTF_REVIEW_MINUTES=_parse_int_default(
-            env.get("GB_SOP_HTF_REVIEW_MINUTES"), 60, minimum=5
-        ),
-        GB_SOP_MOVE_TRIGGER_PCT=_parse_float_default(
-            env.get("GB_SOP_MOVE_TRIGGER_PCT"), 0.5, minimum=0.05
-        ),
-        GB_SOP_M15_ALWAYS_RUN_ENTRY=_parse_boolean(env.get("GB_SOP_M15_ALWAYS_RUN_ENTRY"), False),
-        GB_SOP_ACTIVE_ACCOUNT_TTL_SECONDS=_parse_int_default(
-            env.get("GB_SOP_ACTIVE_ACCOUNT_TTL_SECONDS"), 900, minimum=60
-        ),
-        GB_SOP_PATROL_NOTIFY_ON_NOOP=_parse_boolean(env.get("GB_SOP_PATROL_NOTIFY_ON_NOOP"), True),
-        GB_SOP_PATROL_REPORT_COOLDOWN_SECONDS=_parse_int_default(
-            env.get("GB_SOP_PATROL_REPORT_COOLDOWN_SECONDS"), 0, minimum=0
-        ),
-        GB_MAX_BARS_PER_SERIES=_parse_int_default(
-            env.get("GB_MAX_BARS_PER_SERIES"), 10_000, minimum=50
-        ),
     )
 
 

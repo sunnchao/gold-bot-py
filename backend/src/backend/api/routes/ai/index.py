@@ -10,7 +10,6 @@ import re
 from datetime import UTC, datetime, timedelta, timezone
 from typing import Any
 
-from backend.agents.tools.breakout_confirmation import build_breakout_levels
 from backend.api.http.json import parse_strict_json_object
 from backend.api.http.response import JsonResponse, error
 from backend.api.middleware.auth import (
@@ -38,8 +37,7 @@ __all__ = [
 
 VALID_TRADE_PLAN_MODES = {"observe", "veto", "approve", "modify", "reduce", "close"}
 VALID_TRADE_PLAN_SIDES = {"buy", "sell", "none"}
-AI_RISK_EXIT_SUGGESTIONS = {"close_partial", "close_all", "close_short", "close", "partial_close"}
-_LEGACY_AI_RISK_EXIT_SUGGESTIONS = {"close_partial", "close_all", "close_short"}
+AI_RISK_EXIT_SUGGESTIONS = {"close_partial", "close_all", "close_short"}
 AI_APPROVE_QUEUE_MIN_CONFIDENCE = 50
 ALLOWED_STRATEGY_MAPPING_KEYS = [
     "20250231",
@@ -51,7 +49,6 @@ ALLOWED_STRATEGY_MAPPING_KEYS = [
     "20250238",
 ]
 ANALYSIS_PAYLOAD_BARS_LIMIT = 1000
-ANALYSIS_BARS_FETCH_LIMIT = 1200
 MARKET_STATUS_TICK_TTL_MS = 15 * 60 * 1000
 MARKET_STATUS_HEARTBEAT_TTL_MS = 15 * 60 * 1000
 TIME_ONLY_PATTERN = re.compile(r"^\d{1,2}:\d{2}(?::\d{2})?$")
@@ -221,7 +218,7 @@ def configured_max_spread(latest_tick: dict, heartbeat: dict) -> float | None:
 _MT4_SERVER_TZ = timezone(timedelta(hours=8))
 
 
-def _parse_wall_clock(value: str, tz: timezone = _MT4_SERVER_TZ) -> float | None:
+def _parse_wall_clock(value: str) -> float | None:
     """MT4 服务器墙钟(server_time / time-only tick 的 'YYYY.MM.DD HH:MM:SS')解析为绝对 ms。
 
     镜像 V8 Date.parse 对 '2026.07.07 02:52:52' 宽松格式的接受;Python 侧把墙钟解释为
@@ -236,7 +233,7 @@ def _parse_wall_clock(value: str, tz: timezone = _MT4_SERVER_TZ) -> float | None
     minute = int(match.group(5)) if match.group(5) is not None else 0
     second = int(match.group(6)) if match.group(6) is not None else 0
     try:
-        return datetime(year, month, day, hour, minute, second, tzinfo=tz).timestamp() * 1000
+        return datetime(year, month, day, hour, minute, second, tzinfo=_MT4_SERVER_TZ).timestamp() * 1000
     except ValueError:
         return None
 
@@ -754,34 +751,22 @@ def pnl_percent(profit: float, entry_price: float, lots: float) -> float:
     return _round4((profit / (entry_price * lots)) * 100)
 
 
-def hold_seconds_from_open_time(
-    open_time: float, timestamp: str, heartbeat: dict | None = None
-) -> int:
+def hold_seconds_from_open_time(open_time: float, timestamp: str) -> int:
     if open_time <= 0:
         return 0
     now_millis = _parse_date_millis(timestamp)
     if now_millis is None:
         return 0
-    raw = _math_floor(now_millis / 1000) - _math_floor(open_time)
-    if raw >= 0:
-        return raw
-    if heartbeat is not None:
-        server_time = _string_field(heartbeat, "server_time")
-        broker_ms = _parse_wall_clock(server_time, tz=UTC) if server_time else None
-        if broker_ms is not None:
-            return max(0, _math_floor(broker_ms / 1000) - _math_floor(open_time))
-    return 0
+    return _math_floor(now_millis / 1000) - _math_floor(open_time)
 
 
-def normalize_analysis_position(
-    position: dict, latest_tick: dict, timestamp: str, heartbeat: dict | None = None
-) -> dict:
+def normalize_analysis_position(position: dict, latest_tick: dict, timestamp: str) -> dict:
     type_text = _string_field(position, "type")
     current_price = number_field(latest_tick, "ask")
     entry_price = number_field(position, "entry_price") or number_field(position, "open_price")
     profit = number_field(position, "profit")
     lots = number_field(position, "lots")
-    hold_seconds = hold_seconds_from_open_time(number_field(position, "open_time"), timestamp, heartbeat)
+    hold_seconds = hold_seconds_from_open_time(number_field(position, "open_time"), timestamp)
     order_class = resolve_order_class_field(position)
     return {
         "comment": _string_field(position, "comment"),
@@ -829,10 +814,10 @@ async def analysis_payload(store: EaStore, account_id: str, symbol: str, timesta
     latest_tick = (await store.get_latest_tick(account_id, symbol)) or {}
     positions = await store.get_positions(account_id, symbol)
     bars_by_timeframe = {
-        "M15": flatten_bar_records(await store.get_bars(account_id, symbol, "M15", limit=ANALYSIS_BARS_FETCH_LIMIT)),
-        "M30": flatten_bar_records(await store.get_bars(account_id, symbol, "M30", limit=ANALYSIS_BARS_FETCH_LIMIT)),
-        "H1": flatten_bar_records(await store.get_bars(account_id, symbol, "H1", limit=ANALYSIS_BARS_FETCH_LIMIT)),
-        "H4": flatten_bar_records(await store.get_bars(account_id, symbol, "H4", limit=ANALYSIS_BARS_FETCH_LIMIT)),
+        "M15": flatten_bar_records(await store.get_bars(account_id, symbol, "M15")),
+        "M30": flatten_bar_records(await store.get_bars(account_id, symbol, "M30")),
+        "H1": flatten_bar_records(await store.get_bars(account_id, symbol, "H1")),
+        "H4": flatten_bar_records(await store.get_bars(account_id, symbol, "H4")),
     }
     enriched = {tf: enrich_analysis_bars(bars) for tf, bars in bars_by_timeframe.items()}
     payload_bars = {
@@ -840,9 +825,8 @@ async def analysis_payload(store: EaStore, account_id: str, symbol: str, timesta
         for tf, bars in enriched.items()
     }
     market_status = analysis_market_status(heartbeat, latest_tick, timestamp)
-    d1_bars = flatten_bar_records(await store.get_bars(account_id, symbol, "D1", limit=1000))
-    enriched_d1 = enrich_analysis_bars(d1_bars)
-    trend_bars = {**enriched, "D1": enriched_d1}
+    d1_bars = await store.get_bars(account_id, symbol, "D1")
+    trend_bars = {**enriched, "D1": enrich_analysis_bars(d1_bars)}
     harmonic_context = build_harmonic_context_payload(enriched)
     smc_context = build_smc_context_payload(enriched)
     candlestick_patterns = build_candlestick_patterns_payload(enriched)
@@ -850,31 +834,6 @@ async def analysis_payload(store: EaStore, account_id: str, symbol: str, timesta
     strategy_mapping = analysis_strategy_mapping(
         {**DEFAULT_STRATEGY_MAPPING, **(record_field(registration, "strategy_mapping") or {})}
     )
-    ref_price = number_field(latest_tick, "bid") or number_field(latest_tick, "ask")
-    trend_ctx = trend_context(trend_bars)
-    h1_bars = enriched.get("H1") or []
-    d1_atr_raw = enriched_d1[-1].get("atr") if enriched_d1 and isinstance(enriched_d1[-1], dict) else None
-    d1_atr = float(d1_atr_raw) if isinstance(d1_atr_raw, (int, float)) else None
-
-    from backend.agents.tools.market_structure_sop import (
-        analyze_daily_vacuum,
-        build_confluence_levels,
-    )
-
-    daily_structure = analyze_daily_vacuum(enriched_d1, ref_price, atr_d1=d1_atr)
-    # 日内关键位与方向锚定重点使用 4H 与 1H 数据; D1 专用于每日/每周收盘复盘, 不纳入日内振幅限制。
-    confluence_levels = build_confluence_levels(
-        symbol,
-        d1_bars=None,
-        h4_bars=enriched.get("H4"),
-        h1_bars=h1_bars,
-        m15_bars=enriched.get("M15"),
-        smc_data=smc_context,
-        trend_context=None,
-        daily_structure=None,
-        current_price=ref_price,
-    )
-    watch_ledger = await store.get_watch_ledger(account_id, symbol)
     return {
         "account": {
             "account_id": account_id,
@@ -891,7 +850,6 @@ async def analysis_payload(store: EaStore, account_id: str, symbol: str, timesta
         "bars": payload_bars,
         "harmonic_context": harmonic_context,
         "smc_context": smc_context,
-        "breakout_levels": build_breakout_levels(enriched, ref_price, smc_context),
         "candlestick_patterns": candlestick_patterns,
         "indicators": indicator_packs(enriched),
         "market": {
@@ -920,17 +878,11 @@ async def analysis_payload(store: EaStore, account_id: str, symbol: str, timesta
             "tick_age_ms": market_status["tickAgeMs"],
             "heartbeat_age_ms": market_status["heartbeatAgeMs"],
         },
-        "positions": [
-            normalize_analysis_position(position, latest_tick, timestamp, heartbeat) for position in positions
-        ],
+        "positions": [normalize_analysis_position(position, latest_tick, timestamp) for position in positions],
         "status": "OK",
         "strategy_mapping": strategy_mapping,
         "timestamp": shanghai_timestamp(timestamp),
-        "trend_context": trend_ctx,
-        "daily_structure": daily_structure,
-        "confluence_levels": confluence_levels,
-        "day_range": None,
-        "watch_ledger": watch_ledger,
+        "trend_context": trend_context(trend_bars),
     }
 
 
@@ -986,7 +938,7 @@ def validate_trade_plan(trade_plan: dict, expected_account_id: str, expected_sym
     symbol = _string_field(trade_plan, "symbol")
     if len(symbol) == 0:
         return "trade_plan.symbol is required"
-    if len(expected_symbol) > 0 and symbol.strip().upper() != expected_symbol.strip().upper():
+    if len(expected_symbol) > 0 and symbol.upper() != expected_symbol.upper():
         return f"trade_plan.symbol = {_js_json(symbol)}, want {_js_json(expected_symbol)}"
 
     mode = _string_field(trade_plan, "mode")
@@ -1037,7 +989,7 @@ def validate_trade_plan(trade_plan: dict, expected_account_id: str, expected_sym
         if decoded is not None:
             return decoded
 
-    if mode in ("observe", "veto", "close", "reduce"):
+    if mode in ("observe", "veto"):
         return None
 
     if side == "none":
@@ -1185,9 +1137,7 @@ def _decode_time_field_error(record: dict, field: str) -> str | None:
 # ------------------------------------------------ risk gate(app.ts)
 
 
-async def ai_trade_plan_risk_gate(
-    store: EaStore, account_id: str, symbol: str, trade_plan: dict, now: str, *, dual_direction: bool = False,
-) -> dict:
+async def ai_trade_plan_risk_gate(store: EaStore, account_id: str, symbol: str, trade_plan: dict, now: str) -> dict:
     from backend.trading_core.riskgate.riskgate import evaluate_risk_gate
 
     registration = (await store.get_registration(account_id)) or {}
@@ -1223,7 +1173,6 @@ async def ai_trade_plan_risk_gate(
                         "type": _string_field(position, "type"),
                         "lots": number_field(position, "lots"),
                         "strategy": _string_field(position, "strategy"),
-                        "order_class": resolve_order_class_field(position),
                     }
                     for position in positions
                 ],
@@ -1241,9 +1190,6 @@ async def ai_trade_plan_risk_gate(
                 "expiresAt": _string_field(trade_plan, "expires_at"),
             },
             "allowAdd": boolean_field(trade_plan, "add_on"),
-            "isAddOn": boolean_field(trade_plan, "add_on") or bool(trade_plan.get("add_on_type")),
-            "isPending": trade_plan.get("execution_type") == "limit",
-            "dualDirection": dual_direction,
             "sourceStrategy": "ai_signal",
         }
     )
@@ -1254,11 +1200,11 @@ async def ai_trade_plan_risk_gate(
         "symbol": result.get("symbol", ""),
         "status": result.get("status", ""),
         "reason_codes": result.get("reasonCodes", []),
+        "requested_lots": result.get("requestedLots", 0),
+        "allowed_lots": result.get("allowedLots", 0),
+        "max_risk_lots": result.get("maxRiskLots", 0),
+        "max_margin_lots": result.get("maxMarginLots", 0),
         "canProduceLiveCommands": result.get("canProduceLiveCommands", False),
-        **(
-            {"lot_scale": result["lotScale"], "event_cutoff": result["eventCutoff"]}
-            if "lotScale" in result else {}
-        ),
     }
 
 
@@ -1313,6 +1259,10 @@ async def record_ai_decision_timeline(
                 "symbol": _string_field(risk_gate, "symbol") or symbol,
                 "status": _string_field(risk_gate, "status"),
                 "audit_only": boolean_field(risk_gate, "audit_only"),
+                "requested_lots": number_field(risk_gate, "requested_lots"),
+                "allowed_lots": number_field(risk_gate, "allowed_lots"),
+                "max_risk_lots": number_field(risk_gate, "max_risk_lots"),
+                "max_margin_lots": number_field(risk_gate, "max_margin_lots"),
             },
             "related_command_id": "",
             "created_at": created_at,
@@ -1321,26 +1271,9 @@ async def record_ai_decision_timeline(
 
 
 async def record_ai_approve_pending_gate_event(
-    store: EaStore,
-    account_id: str,
-    symbol: str,
-    trade_plan: dict,
-    reason: str,
-    created_at: str,
-    telemetry: dict[str, Any] | None = None,
+    store: EaStore, account_id: str, symbol: str, trade_plan: dict, reason: str, created_at: str
 ) -> None:
     decision_id = _string_field(trade_plan, "decision_id")
-    summary: dict[str, Any] = {
-        "decision_id": decision_id,
-        "mode": _string_field(trade_plan, "mode"),
-        "symbol": _string_field(trade_plan, "symbol") or symbol,
-        "status": "rejected",
-        "pending_gate_reason": reason,
-    }
-    if telemetry:
-        for key, value in telemetry.items():
-            if value is not None:
-                summary[key] = value
     await store.record_decision_event(
         {
             "decision_id": decision_id,
@@ -1349,7 +1282,13 @@ async def record_ai_approve_pending_gate_event(
             "stage": "risk_gate",
             "status": "rejected",
             "reason_codes": [f"pending_gate.{reason}"],
-            "summary": summary,
+            "summary": {
+                "decision_id": decision_id,
+                "mode": _string_field(trade_plan, "mode"),
+                "symbol": _string_field(trade_plan, "symbol") or symbol,
+                "status": "rejected",
+                "pending_gate_reason": reason,
+            },
             "related_command_id": "",
             "created_at": created_at,
         }
@@ -1359,14 +1298,7 @@ async def record_ai_approve_pending_gate_event(
 def should_queue_ai_risk_command(payload: dict) -> bool:
     if payload.get("risk_alert") is not True:
         return False
-    exit_suggestion = _string_field(payload, "exit_suggestion").lower()
-    if exit_suggestion in _LEGACY_AI_RISK_EXIT_SUGGESTIONS:
-        return True
-    trade_plan = payload.get("trade_plan")
-    plan_mode = _string_field(trade_plan, "mode").lower() if isinstance(trade_plan, dict) else ""
-    if exit_suggestion in ("close", "partial_close") or plan_mode in ("close", "reduce"):
-        return number_field(payload, "confidence") >= AI_APPROVE_QUEUE_MIN_CONFIDENCE
-    return False
+    return _string_field(payload, "exit_suggestion").lower() in AI_RISK_EXIT_SUGGESTIONS
 
 
 def ai_risk_gate_allows_command(trade_plan: dict | None, risk_gate: dict | None) -> bool:
@@ -1427,7 +1359,7 @@ async def build_close_short_risk_commands(
         if ticket <= 0:
             continue
         position_symbol = _string_field(position, "symbol")
-        if len(position_symbol) > 0 and position_symbol.strip().upper() != symbol.strip().upper():
+        if len(position_symbol) > 0 and position_symbol.upper() != symbol.upper():
             continue
         if _string_field(position, "type").upper() != "SELL":
             continue
@@ -1437,85 +1369,10 @@ async def build_close_short_risk_commands(
             "action": "CLOSE",
             "source": "ai_risk_alert",
             "ticket": ticket,
-            "symbol": position_symbol or symbol,
+            "symbol": symbol,
             "reason": f"AI风险警报(平空): {alert_reason}",
             "confidence": confidence,
         }
-        _attach_ai_risk_trade_plan_metadata(candidate, trade_plan, risk_gate)
-        candidates.append(candidate)
-    return candidates
-
-
-AI_RISK_CLOSE_COOLDOWN_SECONDS = 240
-
-
-def _ticket_has_recent_or_active_close(
-    existing_commands: list[StoredCommand], ticket: float, now_ms: float | None
-) -> bool:
-    for cmd in existing_commands:
-        if _string_field(cmd, "action") != "CLOSE" or _string_field(cmd, "source") != "ai_risk_alert":
-            continue
-        if number_field(cmd, "ticket") != ticket:
-            continue
-        if _string_field(cmd, "status") in ("pending", "queued", "dispatched"):
-            return True
-        if now_ms is not None:
-            created_ms = _parse_date_millis(_string_field(cmd, "created_at"))
-            if created_ms is not None and 0 <= now_ms - created_ms < AI_RISK_CLOSE_COOLDOWN_SECONDS * 1000:
-                return True
-    return False
-
-
-async def build_symbol_market_close_commands(
-    store: EaStore,
-    account_id: str,
-    symbol: str,
-    timestamp: str,
-    alert_reason: str,
-    confidence: Any,
-    trade_plan: dict | None,
-    risk_gate: dict | None,
-    *,
-    partial: bool = False,
-    now_iso: str = "",
-) -> list[dict]:
-    """Build per-ticket symbol-scoped CLOSE commands for live market positions."""
-    positions = await store.get_positions(account_id, symbol)
-    existing_commands = await store.list_commands(account_id)
-    now_ms = _parse_date_millis(now_iso) if now_iso else None
-    candidates: list[dict] = []
-    target_symbol = symbol.strip().upper()
-    action_label = "减仓" if partial else "平仓"
-    for position in positions:
-        ticket = number_field(position, "ticket")
-        if ticket <= 0:
-            continue
-        position_symbol = _string_field(position, "symbol")
-        if len(position_symbol) > 0 and position_symbol.strip().upper() != target_symbol:
-            continue
-        if resolve_order_class_field(position) != "market":
-            continue
-        if _ticket_has_recent_or_active_close(existing_commands, ticket, now_ms):
-            continue
-        lots = number_field(position, "lots")
-        close_lots: float | None = None
-        if partial and lots >= 0.02:
-            half = _round2(lots * 0.5)
-            if 0 < half < lots:
-                close_lots = half
-        candidate: dict = {
-            "command_id": f"ai_close_{timestamp}_{_js_number_string(ticket)}",
-            "action": "CLOSE",
-            "source": "ai_risk_alert",
-            "ticket": ticket,
-            "symbol": position_symbol or symbol,
-            "reason": f"AI风险警报({action_label}): {alert_reason}",
-            "confidence": confidence,
-        }
-        if close_lots is not None:
-            candidate["lots"] = close_lots
-        elif lots > 0:
-            candidate["lots"] = lots
         _attach_ai_risk_trade_plan_metadata(candidate, trade_plan, risk_gate)
         candidates.append(candidate)
     return candidates
@@ -1531,7 +1388,6 @@ async def build_ai_risk_command_candidates(
     risk_gate: dict | None,
 ) -> list[dict]:
     exit_suggestion = _string_field(payload, "exit_suggestion").lower()
-    plan_mode = _string_field(trade_plan, "mode").lower() if isinstance(trade_plan, dict) else ""
     timestamp = ai_risk_command_timestamp(now_iso)
     timestamp_nanos = ai_risk_command_timestamp_nanos(now_iso)
     confidence = payload.get("confidence")
@@ -1539,24 +1395,6 @@ async def build_ai_risk_command_candidates(
     if exit_suggestion == "close_short":
         return await build_close_short_risk_commands(
             store, account_id, symbol, timestamp_nanos, alert_reason, confidence, trade_plan, risk_gate
-        )
-    if exit_suggestion in ("close", "partial_close") or (
-        exit_suggestion not in ("close_all", "close_partial") and plan_mode in ("close", "reduce")
-    ):
-        partial = exit_suggestion == "partial_close" or (
-            exit_suggestion != "close" and plan_mode == "reduce"
-        )
-        return await build_symbol_market_close_commands(
-            store,
-            account_id,
-            symbol,
-            timestamp_nanos,
-            alert_reason,
-            confidence,
-            trade_plan,
-            risk_gate,
-            partial=partial,
-            now_iso=now_iso,
         )
     action = "CLOSE_ALL" if exit_suggestion == "close_all" else "CLOSE_PARTIAL"
     candidate: dict = {
@@ -1692,7 +1530,7 @@ def _notify_ai_result(state: dict, account_id: str, symbol: str, trade_plan: dic
         if discord is not None:
             await discord.send({"content": summary})
         feishu = state.get("feishu")
-        if feishu is not None and not state.get("sop_patrol_enabled"):
+        if feishu is not None:
             await feishu.send({"title": "GOLD-BOT", "content": summary})
 
     try:
@@ -1818,30 +1656,8 @@ def dual_trade_plans(dual_trade_plan: dict) -> list[dict]:
     return [plan for plan in [dual_trade_plan.get("buy"), dual_trade_plan.get("sell")] if plan is not None]
 
 
-def _notify_indicator_unavailable(
-    state: dict, account_id: str, symbol: str, telemetry: dict[str, Any]
-) -> None:
-    feishu = state.get("feishu")
-    if feishu is None:
-        return
-    summary = (
-        f"[GOLD-BOT] 指标风控 Fail-Closed 降级告警: account={account_id} symbol={symbol} "
-        f"h1_atr={telemetry.get('h1_atr')} hasIndicatorContext=False，已拒绝开仓"
-    )
-    import asyncio
-
-    async def send() -> None:
-        await feishu.send({"title": "GOLD-BOT 风控降级告警", "content": summary})
-
-    try:
-        asyncio.get_running_loop().create_task(send())
-    except RuntimeError:
-        pass
-
-
 async def queue_ai_approve_pending_commands(
-    deps: dict, account_id: str, symbol: str, trade_plans: list[dict], risk_gate: dict, event_timestamp: str,
-    *, dual_direction: bool = False,
+    deps: dict, account_id: str, symbol: str, trade_plans: list[dict], risk_gate: dict, event_timestamp: str
 ) -> StoredCommand | None:
     from backend.services.ai_approve.command import build_ai_approve_command_candidate
     from backend.services.ai_approve.gate import evaluate_ai_approve_pending_gate
@@ -1851,23 +1667,12 @@ async def queue_ai_approve_pending_commands(
     positions = await store.get_positions(account_id, symbol)
     position_states = await store.load_position_states(account_id, symbol)
     for trade_plan in trade_plans:
-        plan_gate = (
-            await ai_trade_plan_risk_gate(store, account_id, symbol, trade_plan, event_timestamp, dual_direction=True)
-            if dual_direction else risk_gate
-        )
-        queue_skip_reason = ai_approve_queue_skip_reason(trade_plan, plan_gate)
+        queue_skip_reason = ai_approve_queue_skip_reason(trade_plan, risk_gate)
         if queue_skip_reason is not None:
-            if queue_skip_reason == "queue_skip.risk_rejected":
-                queue_skip_reason = next(
-                    (code for code in plan_gate.get("reason_codes", [])
-                     if code.startswith("event.") or code == "lots.below_min_after_scale"),
-                    queue_skip_reason,
-                )
             await record_ai_approve_pending_gate_event(
                 store, account_id, symbol, trade_plan, queue_skip_reason, event_timestamp
             )
             continue
-        telemetry: dict[str, Any] = {}
         pending_gate = await evaluate_ai_approve_pending_gate(
             {
                 "store": store,
@@ -1877,20 +1682,12 @@ async def queue_ai_approve_pending_commands(
                 "nowIso": event_timestamp,
                 "cooldown": deps["ai_approve_cooldown"],
                 "positionStates": position_states,
-                "enforceSopLedger": deps.get("sop_execution_mode") == "integrated",
-                "telemetryOut": telemetry,
             }
         )
         if not pending_gate.get("accepted", False):
-            reason = str(pending_gate.get("reason", ""))
             await record_ai_approve_pending_gate_event(
-                store, account_id, symbol, trade_plan, reason, event_timestamp, telemetry=telemetry
+                store, account_id, symbol, trade_plan, pending_gate.get("reason", ""), event_timestamp
             )
-            metrics = deps.get("metrics")
-            if metrics is not None:
-                metrics.risk_gate_rejections.labels(account_id, f"pending_gate.{reason}").inc()
-            if reason == "indicator.context_unavailable":
-                _notify_indicator_unavailable(deps, account_id, symbol, telemetry)
             continue
         # 命令投递给 EA 必须用账户真实注册品种名(tradableSymbol,gate 已按大小写折叠从
         # registration.ai_symbols 解析),而非外层分析名(可能大小写不一致,如 GOLDM# vs GOLDm#)。
@@ -1901,14 +1698,12 @@ async def queue_ai_approve_pending_commands(
                 "accountId": account_id,
                 "symbol": command_symbol,
                 "tradePlan": trade_plan,
-                "riskGate": plan_gate,
+                "riskGate": risk_gate,
                 "nowIso": event_timestamp,
                 "orderType": pending_gate.get("orderType", ""),
                 "positions": positions,
             }
         )
-        if telemetry:
-            candidate["execution_telemetry"] = telemetry
         command = await deps["command_lifecycle"].accept_candidate(account_id, candidate)
         if first_command is None:
             first_command = command
@@ -1923,31 +1718,11 @@ async def handle_ai_result_route(_method: str, account_id: str, symbol: str, raw
         return {"statusCode": 400, "body": {"status": "ERROR", "message": "invalid JSON"}}
 
     store: EaStore = deps["store"]
-    incoming_is_zero_fail = (
-        is_ai_analysis_failure(parsed_body) and number_field(parsed_body, "confidence") <= 0
-    )
-    skip_save = False
-    if incoming_is_zero_fail:
-        target_symbol = symbol.strip().upper()
-        prior = next(
-            (
-                res
-                for res in await store.get_ai_results(account_id)
-                if _string_field(res, "symbol").strip().upper() == target_symbol
-            ),
-            None,
-        )
-        if prior is not None and (
-            number_field(prior, "suggested_sl") > 0 or number_field(prior, "confidence") > 0
-        ):
-            skip_save = True
-    if not skip_save:
-        await store.save_ai_result(account_id, symbol, parsed_body)
+    await store.save_ai_result(account_id, symbol, parsed_body)
     event_timestamp = deps["now_iso"]()
     trade_plan_payload = parse_trade_plan_payload(parsed_body, account_id, symbol)
     trade_plan = trade_plan_payload.get("tradePlan")
     dual_trade_plan = parse_dual_trade_plan_payload(parsed_body, account_id, symbol)
-    dual_direction = dual_trade_plan is not None and dual_trade_plan.get("valid") is True
     if trade_plan is None:
         publish_ai_result_events(deps["events"], account_id, symbol, parsed_body, None, None, event_timestamp)
         risk_command_requested = should_queue_ai_risk_command(parsed_body)
@@ -1955,7 +1730,7 @@ async def handle_ai_result_route(_method: str, account_id: str, symbol: str, raw
             await queue_ai_risk_commands(store, account_id, symbol, parsed_body, event_timestamp)
         if not risk_command_requested and dual_trade_plan is not None and dual_trade_plan.get("valid") is True:
             await queue_ai_approve_pending_commands(
-                deps, account_id, symbol, dual_trade_plans(dual_trade_plan), {}, event_timestamp, dual_direction=True
+                deps, account_id, symbol, dual_trade_plans(dual_trade_plan), {}, event_timestamp
             )
         validation = trade_plan_payload.get("validation")
         no_trade_plan_body: dict[str, Any] = {"status": "OK", "received": True}
@@ -1963,9 +1738,7 @@ async def handle_ai_result_route(_method: str, account_id: str, symbol: str, raw
             no_trade_plan_body["trade_plan_validation"] = validation
         return {"statusCode": 200, "body": no_trade_plan_body}
 
-    risk_gate = await ai_trade_plan_risk_gate(
-        store, account_id, symbol, trade_plan, event_timestamp, dual_direction=dual_direction,
-    )
+    risk_gate = await ai_trade_plan_risk_gate(store, account_id, symbol, trade_plan, event_timestamp)
     decision_id = _string_field(trade_plan, "decision_id")
     mode = _string_field(trade_plan, "mode")
     trade_plan_side = _string_field(trade_plan, "side")
@@ -1987,7 +1760,6 @@ async def handle_ai_result_route(_method: str, account_id: str, symbol: str, raw
             else [trade_plan],
             risk_gate,
             event_timestamp,
-            dual_direction=dual_direction,
         )
     else:
         command = None

@@ -12,17 +12,9 @@ import re
 from datetime import UTC, datetime
 from typing import Any
 
-from backend.trading_core.riskgate.economic_calendar import (
-    EVENT_LOT_SCALE,
-    EventWindow,
-    event_window_for,
-)
-
 __all__ = [
     "evaluate_market_filters",
     "evaluate_risk_gate",
-    "friday_close_reminder_stage",
-    "is_monday_open_observation_window",
 ]
 
 # 风控常量(镜像 TS 模块级字面值)
@@ -129,16 +121,6 @@ _symbol_meta: dict[str, dict[str, Any]] = {
         "minSLDistance": 0.5,
         "maxSLDistance": 100,
     },
-    "XAGUSD": {
-        "symbol": "XAGUSD",
-        "contractSize": 5000,
-        "minLot": 0.01,
-        "maxLot": 50,
-        "lotStep": 0.01,
-        "maxSpread": 80,
-        "minSLDistance": 0.05,
-        "maxSLDistance": 15,
-    },
 }
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
@@ -156,15 +138,12 @@ def _nullish_or(value: Any, default: Any) -> Any:
     return default if value is None else value
 
 
-def _as_utc_dt(value: str | datetime | None) -> datetime:
+def _as_utc_dt(value: str | None) -> datetime:
     """解析 ISO 时间(镜像 new Date(...));缺省用 UTC now,naive 时间按 UTC。"""
     if value is None:
         return datetime.now(UTC)
-    if isinstance(value, datetime):
-        dt = value
-    else:
-        text = value[:-1] + "+00:00" if value.endswith("Z") else value
-        dt = datetime.fromisoformat(text)
+    text = value[:-1] + "+00:00" if value.endswith("Z") else value
+    dt = datetime.fromisoformat(text)
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=UTC)
     return dt.astimezone(UTC)
@@ -206,78 +185,9 @@ def base_symbol(symbol: str) -> str:
     return normalized
 
 
-def _event_symbol(symbol: str) -> str:
-    normalized = base_symbol(symbol.split(".", 1)[0].strip().upper().removesuffix("M"))
-    return "XAGUSD" if normalized in ("SILVER", "SILVERM") else normalized
-
-
-def market_event_window(symbol: str | None, now: str | datetime | None) -> EventWindow | None:
-    normalized = None if symbol is None else _event_symbol(symbol)
-    return event_window_for(normalized, now if isinstance(now, datetime) else _as_utc_dt(now))
-
-
-def apply_event_order_limits(candidate: dict[str, Any], cutoff: int) -> None:
-    """事件窗口缩量:不改写 lots(仓位由 EA 决定),只下发 lot_scale 让 EA 自行缩放。"""
-    expiration = candidate.get("expiration") or cutoff
-    candidate.update(
-        lot_scale=EVENT_LOT_SCALE, tp_split=False,
-        expiration=min(expiration, cutoff), event_cutoff=cutoff,
-    )
-
-
-def reduced_window_rejection(input_: dict[str, Any], symbol: str) -> str | None:
-    if input_.get("dualDirection") is True:
-        return "event.dual_pending_not_allowed"
-    if input_.get("isAddOn") is True or input_.get("sourceStrategy") == "scale_in":
-        return "event.add_on_not_allowed"
-
-    side = str(input_["plan"].get("side") or "").lower()
-    for position in _get(_get(input_, "state", {}), "positions", []):
-        if _get(position, "ticket", 0) <= 0 or _get(position, "lots", 0) <= 0:
-            continue
-        if _event_symbol(str(position.get("symbol") or symbol)) != symbol:
-            continue
-        order_type = str(position.get("type") or "").upper()
-        order_class = str(position.get("order_class") or "").lower()
-        if order_class == "pending" or order_type.endswith(("_LIMIT", "_STOP")):
-            if input_.get("isPending") is True:
-                return "event.dual_pending_not_allowed"
-        elif position_side(order_type) == side:
-            return "event.add_on_not_allowed"
-    return None
-
-
-def is_monday_open_observation_window(now: datetime, symbol: str = "XAUUSD") -> bool:
-    """周一早盘开盘观察窗口(UTC 周日 22:00-23:30 / 北京时间周一 06:00-07:30)。"""
-    del symbol
-    utc_now = now.astimezone(UTC) if now.tzinfo else now.replace(tzinfo=UTC)
-    if utc_now.weekday() != 6:
-        return False
-    mins = utc_now.hour * 60 + utc_now.minute
-    return 22 * 60 <= mins < 23 * 60 + 30
-
-
-def friday_close_reminder_stage(now: datetime, symbol: str = "XAUUSD") -> str | None:
-    """周五收盘清仓提醒阶段(20:00 UTC 禁开窗口之前): 18:00-19:15 reminder / 19:15-20:00 urgent。"""
-    if is_symbol_close_window(now, symbol):
-        return None
-    utc_now = now.astimezone(UTC) if now.tzinfo else now.replace(tzinfo=UTC)
-    if utc_now.weekday() != 4:
-        return None
-    mins = utc_now.hour * 60 + utc_now.minute
-    if 18 * 60 <= mins < 19 * 60 + 15:
-        return "flatten_reminder"
-    if 19 * 60 + 15 <= mins < 20 * 60:
-        return "flatten_urgent"
-    return None
-
-
 def metadata_for(symbol: str) -> dict[str, Any]:
     """镜像 metadataFor():按归一符号取元数据,未收录回退 XAUUSD。"""
-    base = base_symbol(symbol)
-    if base in {"XAGUSD", "SILVER", "SILVERM"}:
-        return _symbol_meta["XAGUSD"]
-    return _symbol_meta.get(base, _symbol_meta["XAUUSD"])
+    return _symbol_meta.get(base_symbol(symbol), _symbol_meta["XAUUSD"])
 
 
 def max_spread_for_market_filter(symbol: str) -> float:
@@ -476,12 +386,7 @@ def collect_tradeability_rejects(input_: dict[str, Any], now: datetime, meta: di
 
 
 def validate_expandable_risk(input_: dict[str, Any], meta: dict[str, Any]) -> dict[str, Any]:
-    """镜像 validateExpandableRisk():风险/保证金约束下的手数校验与收敛。
-
-    老板决策(2026-11-23):开单仓位完全由 EA 参数决定(FixedLots / SymbolLotsMap /
-    StrategyLotsMap / MaxRiskPercent),服务端只下发开单指令(lots=0),不再审计或拦截
-    手数。因此手数上限仅作为策略信号路径的参考值计算,不再计入 rejects。
-    """
+    """镜像 validateExpandableRisk():风险/保证金约束下的手数校验与收敛。"""
     plan = _get(input_, "plan", {})
     state = _get(input_, "state", {})
     tick = _get(state, "tick", {})
@@ -516,7 +421,11 @@ def validate_expandable_risk(input_: dict[str, Any], meta: dict[str, Any]) -> di
             (_nullish_or(runtime.get("equity"), 0) * default_max_risk_pct) / (distance * meta.get("contractSize", 0)),
             meta.get("lotStep", 0),
         )
+    if requested_lots <= 0:
+        rejects.append("lots.missing")
     free_margin = _nullish_or(runtime.get("freeMargin"), 0)
+    if free_margin <= 0:
+        rejects.append("margin.free_margin_missing")
     if entry > 0 and free_margin > 0:
         leverage_raw = _nullish_or(account.get("leverage"), 0)
         leverage = leverage_raw if leverage_raw > 0 else 1
@@ -547,12 +456,22 @@ def validate_expandable_risk(input_: dict[str, Any], meta: dict[str, Any]) -> di
             "rejects": rejects,
         }
 
-    if requested_lots > 0:
-        allowed_lots = round_down_lot(
-            min_positive(requested_lots, meta.get("maxLot", 0), max_risk_lots, max_margin_lots),
-            meta.get("lotStep", 0),
-        )
-    clamped = 0 < allowed_lots < requested_lots
+    allowed_lots = round_down_lot(
+        min_positive(requested_lots, meta.get("maxLot", 0), max_risk_lots, max_margin_lots),
+        meta.get("lotStep", 0),
+    )
+    if allowed_lots < meta.get("minLot", 0):
+        rejects.append("lots.below_min_after_clamp")
+        return {
+            "requestedLots": requested_lots,
+            "allowedLots": allowed_lots,
+            "maxRiskLots": max_risk_lots,
+            "maxMarginLots": max_margin_lots,
+            "clamped": clamped,
+            "rejects": rejects,
+        }
+
+    clamped = allowed_lots < requested_lots
     return {
         "requestedLots": requested_lots,
         "allowedLots": allowed_lots,
@@ -595,19 +514,6 @@ def evaluate_risk_gate(input_: dict[str, Any]) -> dict[str, Any]:
         result["reasonCodes"].append("action.non_executable")
         return result
 
-    raw_symbol = str(plan.get("symbol") or "")
-    window = market_event_window(raw_symbol, now) if mode in ("approve", "modify") else None
-    if window is not None and window.stage == "blackout":
-        result.update(status="rejected", reasonCodes=[window.code])
-        return result
-
-    if window is not None and window.stage == "reduced" and mode == "approve":
-        if reason := reduced_window_rejection(input_, _event_symbol(raw_symbol)):
-            result.update(status="rejected", reasonCodes=[reason])
-            return result
-        result.update(lotScale=EVENT_LOT_SCALE, eventCutoff=int(window.event.blackout_start.timestamp()))
-        result["reasonCodes"].append(window.code)
-
     meta = metadata_for(symbol)
     tradeability_rejects = collect_tradeability_rejects(input_, now, meta)
     if tradeability_rejects:
@@ -629,8 +535,12 @@ def evaluate_risk_gate(input_: dict[str, Any]) -> dict[str, Any]:
         result["status"] = "rejected"
         result["reasonCodes"].extend(validation["rejects"])
         return result
-    # 手数由 EA 决定:服务端不再收敛/拒绝;事件窗口缩量通过 lot_scale 下发给 EA 执行。
-    result["reasonCodes"].append("lots.ea_managed")
+    if validation["clamped"]:
+        result["status"] = "clamped"
+        result["reasonCodes"].append("lots.clamped")
+        return result
+
+    result["reasonCodes"].append("lots.accepted")
     return result
 
 
@@ -679,14 +589,6 @@ def evaluate_market_filters(input_: dict[str, Any]) -> dict[str, Any]:
         add("spread.too_wide", "blocking")
     if is_symbol_close_window(now, symbol):
         add("session.friday_close_window", "blocking")
-    elif _get(input_, "includeSopSessionWarnings", False) is True:
-        friday_stage = friday_close_reminder_stage(now, symbol)
-        if friday_stage == "flatten_reminder":
-            add("session.friday_flatten_reminder", "warning")
-        elif friday_stage == "flatten_urgent":
-            add("session.friday_flatten_urgent", "warning")
-    if _get(input_, "includeSopSessionWarnings", False) is True and is_monday_open_observation_window(now, symbol):
-        add("session.monday_open_observation", "warning")
     if is_symbol_rollover_window(now, symbol):
         add("session.rollover_window", "warning")
     if is_symbol_low_liquidity_session(now, symbol):
@@ -694,10 +596,5 @@ def evaluate_market_filters(input_: dict[str, Any]) -> dict[str, Any]:
     bars = _get(_get(state, "bars", {}), "M30", None)
     if has_atr_expansion(bars if isinstance(bars, list) else []):
         add("volatility.atr_expansion", "warning")
-
-    window = market_event_window(str(symbol_raw or ""), now)
-    if window is not None:
-        add(window.code, "blocking" if window.stage == "blackout" else "warning")
-        result["event_window"] = window.context()
 
     return result

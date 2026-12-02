@@ -20,20 +20,10 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
-from sqlalchemy.exc import IntegrityError
-
-from backend.persistence.helpers import (
-    DEFAULT_ACTIVE_ACCOUNT_TTL_SECONDS,
-    is_heartbeat_active,
-    normalize_symbol,
-    string_array_field,
-)
 from backend.persistence.records import EaRecord, StoredCommand
 from backend.persistence.store import EaStore
 from backend.trading_core.indicators import atr
 from backend.trading_core.riskgate import evaluate_market_filters, evaluate_risk_gate
-from backend.trading_core.riskgate.economic_calendar import EVENT_BLACKOUT
-from backend.trading_core.riskgate.riskgate import apply_event_order_limits, market_event_window
 
 __all__ = [
     "SchedulerService",
@@ -115,18 +105,12 @@ class SchedulerService:
         shadow: ShadowServiceProtocol | None = None,
         store: EaStore | None = None,
         now_iso: Callable[[], str] | None = None,
-        patrol: Any = None,
-        patrol_interval_seconds: int = 300,
-        active_account_ttl_seconds: int = DEFAULT_ACTIVE_ACCOUNT_TTL_SECONDS,
     ) -> None:
         self._analysis = analysis
         self._command_lifecycle = command_lifecycle
         self._shadow = shadow
         self._store = store
         self._now_iso = now_iso if now_iso is not None else _default_now_iso
-        self._patrol = patrol
-        self._patrol_interval_seconds = max(15, int(patrol_interval_seconds))
-        self._active_account_ttl_seconds = max(60, int(active_account_ttl_seconds))
         self._ai_stop_loss_queued_at_ms: dict[str, float] = {}
         self._started = False
         self._apscheduler: Any = None
@@ -162,7 +146,7 @@ class SchedulerService:
             await self._analysis.persist_position_states(account_id, symbol, position_states)
 
     # ------------------------------------------------------------------ 调度生命周期
-    async def start(self, *, position_review: bool = True, sop_patrol: bool = True) -> None:
+    async def start(self) -> None:
         """启动 APScheduler 周期任务 + taskiq 内存 broker(调度入口)。
 
         任务本体就是 enqueue_analysis / enqueue_position_review(与 TS 的 job 语义一致);
@@ -189,19 +173,7 @@ class SchedulerService:
             await self.enqueue_position_review(str(payload["account_id"]), str(payload["symbol"]))
 
         scheduler = AsyncIOScheduler(timezone=UTC)
-        if position_review:
-            scheduler.add_job(self._position_review_cycle, "interval", minutes=1, id="scheduler:position_review")
-        if self._patrol is not None and sop_patrol:
-            scheduler.add_job(
-                self._patrol_cycle,
-                "interval",
-                seconds=self._patrol_interval_seconds,
-                id="scheduler:sop_patrol",
-            )
-        scheduler.add_job(
-            self._event_cancellation_cycle, "interval", seconds=10,
-            id="scheduler:event_cancellation", next_run_time=datetime.now(UTC),
-        )
+        scheduler.add_job(self._position_review_cycle, "interval", minutes=1, id="scheduler:position_review")
         self._apscheduler = scheduler
         scheduler.start()
         self._started = True
@@ -212,74 +184,6 @@ class SchedulerService:
             self._apscheduler = None
         self._broker = None
         self._started = False
-
-    async def _patrol_cycle(self) -> None:
-        if self._patrol is None or self._store is None:
-            return
-        now_iso = self._now_iso()
-        for account_id in await self._store.list_account_ids():
-            hb = await self._get_heartbeat(account_id)
-            patrol_eligible = self._is_patrol_eligible_account(hb, now_iso)
-            post_close_eligible = self._is_post_close_eligible_account(hb, now_iso)
-            if not patrol_eligible and not post_close_eligible:
-                continue
-            reg = await self._get_registration(account_id)
-            seen_syms: set[str] = set()
-            symbols: list[str] = []
-            for raw_sym in [
-                *string_array_field(reg, "ai_symbols"),
-                *string_array_field(hb, "ai_symbols"),
-                *(await self._store.list_symbols(account_id)),
-            ]:
-                norm = normalize_symbol(raw_sym)
-                if norm and norm not in seen_syms:
-                    seen_syms.add(norm)
-                    symbols.append(raw_sym)
-            if not patrol_eligible:
-                post_fn = getattr(self._patrol, "check_post_close_reviews", None)
-                if callable(post_fn):
-                    for symbol in symbols:
-                        try:
-                            await post_fn(account_id, symbol)
-                        except Exception as exc:  # noqa: BLE001
-                            print(
-                                f"[SOP] post-close review error account={account_id} "
-                                f"symbol={symbol} err={exc}"
-                            )
-                continue
-            cycle_results: list[dict[str, Any]] = []
-            for symbol in symbols:
-                try:
-                    res = await self._patrol.run_patrol(account_id, symbol, trigger_type="patrol")
-                    if isinstance(res, dict):
-                        cycle_results.append(res)
-                except Exception as exc:  # noqa: BLE001
-                    print(f"[SOP] patrol cycle error account={account_id} symbol={symbol} err={exc}")
-                    cycle_results.append(
-                        {
-                            "status": "failure",
-                            "symbol": symbol.strip().upper(),
-                            "action_taken": "data_failure_alert",
-                            "alert_level": "urgent",
-                            "summary": str(exc),
-                        }
-                    )
-                post_fn = getattr(self._patrol, "check_post_close_reviews", None)
-                if callable(post_fn):
-                    try:
-                        await post_fn(account_id, symbol)
-                    except Exception as exc:  # noqa: BLE001
-                        print(
-                            f"[SOP] post-close review error account={account_id} "
-                            f"symbol={symbol} err={exc}"
-                        )
-            if cycle_results:
-                notify_fn = getattr(self._patrol, "notify_patrol_cycle", None)
-                if callable(notify_fn):
-                    try:
-                        await notify_fn(account_id, cycle_results)
-                    except Exception as exc:  # noqa: BLE001
-                        print(f"[SOP] patrol cycle notify error account={account_id} err={exc}")
 
     async def _analysis_cycle(self) -> None:
         store = self._store
@@ -297,93 +201,21 @@ class SchedulerService:
             for symbol in await store.list_symbols(account_id):
                 await self.enqueue_position_review(account_id, symbol)
 
-    async def _event_cancellation_cycle(self) -> None:
-        store = self._store
-        now = self._now_iso()
-        window = market_event_window(None, now)
-        if store is None or window is None or window.stage != "blackout":
-            return
-        for account_id in await store.list_account_ids():
-            heartbeat = await self._get_heartbeat(account_id)
-            if not is_heartbeat_active(
-                heartbeat,
-                now=now,
-                ttl_seconds=self._active_account_ttl_seconds,
-                require_timestamp=False,
-            ):
-                continue
-            symbols = {
-                symbol.upper(): symbol
-                for symbol in [*await store.list_ai_symbols(account_id), *await store.list_symbols(account_id)]
-            }
-            for symbol in symbols.values():
-                window = market_event_window(symbol, now)
-                if window is None or window.stage != "blackout":
-                    continue
-                event_time = int(window.event.time.timestamp())
-                key = hashlib.sha256(f"{account_id}|{symbol.upper()}|{event_time}".encode()).hexdigest()[:24]
-                command_id = f"event_cancel_{key}"
-                if await store.get_command(command_id) is not None:
-                    continue
-                try:
-                    command_symbol = await self._resolve_ea_symbol(account_id, symbol)
-                    await self._command_lifecycle.accept_candidate(account_id, {
-                        "command_id": command_id,
-                        "action": "CANCEL_PENDING",
-                        "source": "position_manager",
-                        "symbol": command_symbol,
-                        "ticket": 0,
-                        "reason": EVENT_BLACKOUT,
-                        "expiration": int(window.event.blackout_end.timestamp()),
-                    })
-                except IntegrityError:
-                    if await store.get_command(command_id) is None:
-                        raise
-
     # ------------------------------------------------------------------ 内部链路
-    def _is_patrol_eligible_account(self, heartbeat: EaRecord, now_iso: str) -> bool:
-        return (
-            _explicit_boolean(heartbeat, "market_open") is True
-            and _explicit_boolean(heartbeat, "is_trade_allowed") is True
-            and is_heartbeat_active(
-                heartbeat,
-                now=now_iso,
-                ttl_seconds=self._active_account_ttl_seconds,
-                require_timestamp=True,
-            )
-        )
-
-    def _is_post_close_eligible_account(self, heartbeat: EaRecord, now_iso: str) -> bool:
-        return is_heartbeat_active(
-            heartbeat,
-            now=now_iso,
-            ttl_seconds=max(self._active_account_ttl_seconds, 48 * 3600),
-            require_timestamp=True,
-        )
-
     async def _can_run_live_analysis(self, account_id: str) -> bool:
         heartbeat = await self._get_heartbeat(account_id)
-        if _explicit_boolean(heartbeat, "market_open") is not True or _explicit_boolean(
+        return _explicit_boolean(heartbeat, "market_open") is True and _explicit_boolean(
             heartbeat, "is_trade_allowed"
-        ) is not True:
-            return False
-        return is_heartbeat_active(
-            heartbeat,
-            now=self._now_iso(),
-            ttl_seconds=self._active_account_ttl_seconds,
-            require_timestamp=False,
-        )
+        ) is True
 
-    async def _risk_gate_for_signal(
+    async def _allowed_lots_for_signal(
         self,
         account_id: str,
         symbol: str,
         signal: EaRecord,
         heartbeat: EaRecord,
         latest_tick: EaRecord,
-        now_iso: str,
-        order_type: str,
-    ) -> dict[str, Any]:
+    ) -> float | None:
         """riskgate allowedLots(Phase 5.2):2% 权益风险 + 保证金约束下的手数上限。"""
         registration = await self._get_registration(account_id)
         positions = await self._get_positions(account_id, symbol)
@@ -391,11 +223,11 @@ class SchedulerService:
             _string_field(latest_tick, "received_at")
             or _string_field(latest_tick, "updated_at")
             or _string_field(latest_tick, "time")
-            or now_iso
+            or self._now_iso()
         )
-        return evaluate_risk_gate(
+        result = evaluate_risk_gate(
             {
-                "now": now_iso,
+                "now": self._now_iso(),
                 "account": {
                     "accountId": account_id,
                     "leverage": _number_field(registration, "leverage"),
@@ -423,7 +255,6 @@ class SchedulerService:
                             "type": _string_field(position, "type"),
                             "lots": _number_field(position, "lots"),
                             "strategy": _string_field(position, "strategy"),
-                            "order_class": "pending" if _is_pending_position_record(position) else "market",
                         }
                         for position in positions
                     ],
@@ -437,12 +268,20 @@ class SchedulerService:
                     "maxLots": _number_field(signal, "lots"),
                 },
                 "allowAdd": True,
-                "isAddOn": _number_field(signal, "scale_in_parent_ticket") > 0,
-                "isPending": order_type != "market",
                 "allowHedge": True,
                 "sourceStrategy": _string_field(signal, "strategy"),
             }
         )
+        allowed_lots = result.get("allowedLots")
+        if (
+            isinstance(allowed_lots, (int, float))
+            and not isinstance(allowed_lots, bool)
+            and math.isfinite(float(allowed_lots))
+            and allowed_lots > 0
+        ):
+            return float(allowed_lots)
+        return None
+
     async def _publish_replay_signal(self, account_id: str, symbol: str) -> None:
         result = await self._analysis.analyze_account_symbol(account_id, symbol)
         replay = result["replay"]
@@ -484,10 +323,7 @@ class SchedulerService:
             return
         bars = await self._bars_by_timeframe(account_id, symbol)
         latest_tick = await self._get_latest_tick(account_id, symbol)
-        now_iso = self._now_iso()
-        market_filters = await self._evaluate_signal_market_filters(
-            account_id, symbol, latest_tick, bars, heartbeat, now_iso,
-        )
+        market_filters = await self._evaluate_signal_market_filters(account_id, symbol, latest_tick, bars, heartbeat)
         if market_filters.get("blocked") is True:
             return
         trigger_key = _live_decision_key(strategy, bars)
@@ -504,17 +340,11 @@ class SchedulerService:
         should_split_tp = tp2_value > 0 and abs(tp2_value - tp1_value) > 0
         signal_lots = _number_field(signal_record, "lots")
         command_lots = signal_lots
-        reduced_window = market_filters.get("event_window", {}).get("stage") == "reduced"
-        risk_gate: dict[str, Any] = {}
-        if signal_lots > 0 or reduced_window:
-            risk_gate = await self._risk_gate_for_signal(
-                account_id, symbol, signal_record, heartbeat, latest_tick, now_iso, order_type,
+        if signal_lots > 0:
+            allowed_lots = await self._allowed_lots_for_signal(
+                account_id, symbol, signal_record, heartbeat, latest_tick
             )
-            if reduced_window and risk_gate.get("status") == "rejected":
-                print(f"[SCHED] event_signal_rejected {account_id} {symbol} {risk_gate['reasonCodes']}")
-                return
-            allowed_lots = risk_gate.get("allowedLots", 0)
-            if 0 < allowed_lots < signal_lots:
+            if allowed_lots is not None and signal_lots > allowed_lots:
                 command_lots = allowed_lots
                 payload = _json(
                     {
@@ -529,14 +359,13 @@ class SchedulerService:
                 print(
                     f"[SCHED] signal_lots_clamped {payload}",
                 )
-        command_symbol = await self._resolve_ea_symbol(account_id, symbol)
         candidate: dict[str, Any] = {
             "command_id": command_id,
             "decision_id": command_id,
             "action": "SIGNAL",
             "source": "live_strategy",
             "strategy": _string_field(signal_record, "strategy"),
-            "symbol": command_symbol,
+            "symbol": symbol,
             "type": _string_field(signal_record, "side"),
             "entry": _number_field(signal_record, "entry"),
             "sl": _number_field(signal_record, "stop_loss"),
@@ -558,15 +387,10 @@ class SchedulerService:
         if _boolean_field(signal_record, "fib_enhanced"):
             candidate["fib_enhanced"] = True
         if order_type != "market":
-            candidate["expiration"] = _unix_seconds(now_iso) + 24 * 60 * 60
-        if reduced_window:
-            apply_event_order_limits(candidate, risk_gate["eventCutoff"])
+            candidate["expiration"] = _unix_seconds(self._now_iso()) + 24 * 60 * 60
         await self._command_lifecycle.accept_candidate(account_id, candidate)
 
     async def _queue_ai_stop_loss_adjust(self, account_id: str, symbol: str) -> None:
-        window = market_event_window(symbol, self._now_iso())
-        if window is not None and window.stage == "blackout":
-            return
         # 对 EA 上报持仓的全部品种生效(不再有 GB_AI_TRAIL_SYMBOLS 白名单):
         # 分析按 EA 端 /positions、/tick、/bars 载荷里的 symbol 字段执行。
         positions = await self._get_positions(account_id, symbol)
@@ -598,7 +422,6 @@ class SchedulerService:
             )
             return
         decision_id = _ai_decision_id(ai_result)
-        command_symbol = await self._resolve_ea_symbol(account_id, symbol)
         position_states = await self._load_position_states(account_id, symbol)
         states_by_ticket = {state.get("ticket"): state for state in position_states}
         for position in positions:
@@ -615,7 +438,7 @@ class SchedulerService:
                 )
                 continue
             candidate = self._ai_stop_loss_command_candidate(
-                account_id, symbol, position, ai_sl, atr_value, current_price, decision_id, command_symbol
+                account_id, symbol, position, ai_sl, atr_value, current_price, decision_id
             )
             if candidate is None:
                 self._log_ai_stop_loss_skip(
@@ -653,16 +476,12 @@ class SchedulerService:
         if commands is None or len(commands) == 0:
             return
         now_iso = self._now_iso()
-        window = market_event_window(symbol, now_iso)
         positions = await self._get_positions(account_id, symbol)
         bars = await self._bars_by_timeframe(account_id, symbol)
         current_price = _live_current_price(await self._get_latest_tick(account_id, symbol), bars)
-        command_symbol = await self._resolve_ea_symbol(account_id, symbol)
         for command in commands:
-            if window is not None and window.stage == "blackout" and command.get("action") == "MODIFY":
-                continue
             candidate = self._position_manager_command_candidate(
-                account_id, symbol, command, positions, now_iso, current_price, command_symbol
+                account_id, symbol, command, positions, now_iso, current_price
             )
             if candidate is None or await self._get_command(candidate["command_id"]) is not None:
                 continue
@@ -676,9 +495,7 @@ class SchedulerService:
         positions: list[EaRecord],
         now_iso: str,
         current_price: float,
-        command_symbol: str | None = None,
     ) -> dict[str, Any] | None:
-        resolved_symbol = command_symbol or symbol
         ticket = command.get("ticket")
         if (
             isinstance(ticket, bool)
@@ -723,7 +540,7 @@ class SchedulerService:
                 "command_id": command_id,
                 "action": "MODIFY",
                 "source": "position_manager",
-                "symbol": resolved_symbol,
+                "symbol": symbol,
                 "ticket": ticket,
                 "new_sl": new_sl,
                 "sl": new_sl,
@@ -747,7 +564,7 @@ class SchedulerService:
                 "command_id": command_id,
                 "action": "CLOSE",
                 "source": "position_manager",
-                "symbol": resolved_symbol,
+                "symbol": symbol,
                 "ticket": ticket,
                 "lots": command.get("lots"),
                 "reason": command.get("reason"),
@@ -759,7 +576,7 @@ class SchedulerService:
                 "command_id": command_id,
                 "action": "CANCEL_PENDING",
                 "source": "position_manager",
-                "symbol": resolved_symbol,
+                "symbol": symbol,
                 "ticket": ticket,
                 "reason": command.get("reason"),
                 "trigger_time": now_iso,
@@ -802,7 +619,6 @@ class SchedulerService:
         atr_value: float,
         current_price: float,
         decision_id: str,
-        command_symbol: str | None = None,
     ) -> dict[str, Any] | None:
         ticket = _number_field(position, "ticket")
         old_sl = _number_field(position, "sl")
@@ -831,7 +647,7 @@ class SchedulerService:
             "command_id": _ai_stop_loss_command_id(account_id, symbol, ticket, trigger_time),
             "action": "MODIFY",
             "source": "ai_stop_loss",
-            "symbol": command_symbol or symbol,
+            "symbol": symbol,
             "ticket": ticket,
             "new_sl": new_sl,
             "sl": new_sl,
@@ -863,12 +679,12 @@ class SchedulerService:
         if store is None:
             return {}
         return {
-            "H1": await store.get_bars(account_id, symbol, "H1", limit=500),
-            "H4": await store.get_bars(account_id, symbol, "H4", limit=500),
-            "M30": await store.get_bars(account_id, symbol, "M30", limit=500),
-            "M15": await store.get_bars(account_id, symbol, "M15", limit=500),
-            "M5": await store.get_bars(account_id, symbol, "M5", limit=500),
-            "M1": await store.get_bars(account_id, symbol, "M1", limit=500),
+            "H1": await store.get_bars(account_id, symbol, "H1"),
+            "H4": await store.get_bars(account_id, symbol, "H4"),
+            "M30": await store.get_bars(account_id, symbol, "M30"),
+            "M15": await store.get_bars(account_id, symbol, "M15"),
+            "M5": await store.get_bars(account_id, symbol, "M5"),
+            "M1": await store.get_bars(account_id, symbol, "M1"),
         }
 
     async def _evaluate_signal_market_filters(
@@ -878,17 +694,16 @@ class SchedulerService:
         latest_tick: EaRecord,
         bars: dict[str, list[EaRecord]],
         heartbeat: EaRecord,
-        now_iso: str,
     ) -> dict[str, Any]:
         last_tick_at = (
             _string_field(latest_tick, "received_at")
             or _string_field(latest_tick, "updated_at")
             or _string_field(latest_tick, "time")
-            or now_iso
+            or self._now_iso()
         )
         result = evaluate_market_filters(
             {
-                "now": now_iso,
+                "now": self._now_iso(),
                 "symbol": symbol,
                 "runtime": {
                     "marketOpen": _explicit_boolean(heartbeat, "market_open") is not False,
@@ -967,29 +782,6 @@ class SchedulerService:
             return {}
         return (await store.get_registration(account_id)) or {}
 
-    async def _resolve_ea_symbol(self, account_id: str, symbol: str) -> str:
-        """解析账户真实注册/上报的 broker 品种名(如 GOLDm#),避免大写命令触发 EA symbol_mismatch。"""
-        store = self._store
-        target = normalize_symbol(symbol)
-        if store is None or not target:
-            return symbol
-        registration = await store.get_registration(account_id)
-        heartbeat = await store.get_heartbeat(account_id)
-        candidates: list[str] = [
-            *string_array_field(registration, "ai_symbols"),
-            *string_array_field(heartbeat, "ai_symbols"),
-        ]
-        latest_tick = await store.get_latest_tick(account_id, symbol)
-        if latest_tick is not None:
-            tick_symbol = _string_field(latest_tick, "symbol")
-            if tick_symbol:
-                candidates.append(tick_symbol)
-        candidates.extend(await store.list_symbols(account_id))
-        for candidate in candidates:
-            if normalize_symbol(candidate) == target:
-                return candidate.strip()
-        return symbol
-
 
 def create_scheduler_service(options: dict[str, Any]) -> SchedulerService:
     """工厂:coordinator 在 main.py 组装依赖时通过 options 注入。"""
@@ -999,9 +791,6 @@ def create_scheduler_service(options: dict[str, Any]) -> SchedulerService:
         shadow=options.get("shadow"),
         store=options.get("store"),
         now_iso=options.get("now_iso"),
-        patrol=options.get("patrol"),
-        patrol_interval_seconds=int(options.get("patrol_interval_seconds") or 300),
-        active_account_ttl_seconds=int(options.get("active_account_ttl_seconds") or DEFAULT_ACTIVE_ACCOUNT_TTL_SECONDS),
     )
 
 

@@ -31,8 +31,6 @@ import re
 from collections.abc import Awaitable, Callable
 from typing import Any, Protocol, TypeGuard
 
-from backend.agents.tools.breakout_confirmation import TRIGGER_BASES, BreakoutLevel, breakout_entry_rejection
-
 __all__ = [
     "CacheStats",
     "DEFAULT_MAX_LOTS",
@@ -594,7 +592,7 @@ _PROFILES: dict[str, dict[str, Any]] = {
         "sl_atr_multiplier": 1.5,
         "tp_atr_multiplier": 3.0,
         "volatility_level": "high",
-        "price_range_hint": "typically 20–120 USD/oz",
+        "price_range_hint": "typically 20–40 USD/oz",
         "price_range": [15, 50],
         "asset_class": "metal",
         "volume_reliable": True,
@@ -675,7 +673,7 @@ def _has_micro_contract_suffix(raw_symbol: str) -> bool:
     normalized = raw_symbol.strip()
     if "#" in normalized:
         return True
-    return bool(re.search(r"m$", re.sub(r"[^A-Za-z0-9]", "", normalized), re.IGNORECASE))
+    return bool(re.match(r"m$", re.sub(r"[^A-Z0-9]", "", normalized), re.IGNORECASE))
 
 
 def _with_lot_bounds(profile: dict[str, Any], raw_symbol: str) -> dict[str, Any]:
@@ -695,7 +693,7 @@ def get_symbol_profile(raw_symbol: str) -> dict[str, Any]:
     if raw_symbol in _PROFILES:
         return _with_lot_bounds(_PROFILES[raw_symbol], raw_symbol)
 
-    base = re.sub(r"[^A-Za-z0-9]", "", raw_symbol).upper()
+    base = re.sub(r"[^A-Z0-9]", "", raw_symbol).upper()
     alias = _MICRO_BASE_ALIASES.get(base)
     if alias and alias in _PROFILES:
         return _with_lot_bounds(_PROFILES[alias], raw_symbol)
@@ -741,7 +739,7 @@ def detect_cross_instrument_price(
         return None
     target_profile = get_symbol_profile(target_symbol)
     for other_symbol, other_price in all_current_prices.items():
-        if other_symbol.strip().upper() == target_symbol.strip().upper():
+        if other_symbol == target_symbol:
             continue
         if not math.isfinite(other_price) or other_price <= 0:
             continue
@@ -1506,8 +1504,6 @@ def validate_arbitration_result(data: Any) -> dict[str, Any] | None:
         "action": action,
         "united_front_analysis": united_front_analysis,
     }
-    if data.get("trigger_basis") in TRIGGER_BASES:
-        result["trigger_basis"] = data["trigger_basis"]
     optional_fields: dict[str, Any] = {
         "dow_theory": validate_dow_theory,
         "wave_theory": validate_wave_theory,
@@ -1698,9 +1694,6 @@ def validate_arbitration_business(
     arb: dict[str, Any],
     current_price: float,
     profile: dict[str, Any],
-    *,
-    breakout_levels: list[BreakoutLevel] | None = None,
-    technical_phase: str = "",
 ) -> TradeValidation:
     """镜像 validateArbitrationResult:嵌入 trade_recommendation 的业务校验。"""
     trade = arb.get("trade_recommendation")
@@ -1709,25 +1702,6 @@ def validate_arbitration_business(
 
     if trade.get("direction") == "hold" and trade.get("entry_price", 0) <= 0:
         return TradeValidation(valid=True, warnings=[], fixed_arbitration=arb)
-
-    if breakout_levels is not None and arb.get("action") == "open":
-        reason = breakout_entry_rejection(
-            breakout_levels, trade.get("direction", ""), current_price, trade.get("entry_price", 0),
-            phase=technical_phase, basis=arb.get("trigger_basis") or "",
-        )
-        if reason:
-            fixed_trade = {**trade, "direction": "hold", "rationale": reason}
-            return TradeValidation(
-                valid=False,
-                warnings=[reason],
-                fixed_trade=fixed_trade,
-                fixed_arbitration={
-                    **arb, "final_direction": "hold", "action": "hold",
-                    "confidence": min(arb.get("confidence", 0), 20),
-                    "reasoning": f"{arb.get('reasoning', '')} | {reason}",
-                    "trade_recommendation": fixed_trade,
-                },
-            )
 
     trade_result = validate_trade_recommendation_business(trade, current_price, profile)
 

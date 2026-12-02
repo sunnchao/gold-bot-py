@@ -1,13 +1,13 @@
-"""Workflow state definition (mirror of apps/app-agent/src/graph/state.ts).
+"""LangGraph state definition (mirror of apps/app-agent/src/graph/state.ts).
 
-Uses a TypedDict schema with list reducers for the accumulated ``logs`` and
-``errors`` channels, matching the Annotation.Root reducer semantics.
+Uses a TypedDict schema with Annotated list reducers for the accumulated
+``logs`` / ``errors`` channels, matching the Annotation.Root reducer semantics.
 Field values use the shared dataclass types from ``backend.agents.types``.
 """
 
 from __future__ import annotations
 
-from typing import Annotated, Any, NotRequired, TypedDict
+from typing import Annotated, NotRequired, TypedDict
 
 from backend.agents.types.agent import AISignalResult, AnalysisLog
 from backend.agents.types.analysis import (
@@ -72,11 +72,7 @@ class AnalysisGraphState(TypedDict, total=False):
     duration: NotRequired[int | None]
     durations: NotRequired[dict[str, int] | None]
     skipFeishu: NotRequired[bool | None]
-    skipPublish: NotRequired[bool | None]
     forceAnalyze: NotRequired[bool | None]
-    analysisRole: NotRequired[str | None]
-    previousLedger: NotRequired[dict[str, Any] | None]
-    patrolContext: NotRequired[dict[str, Any] | None]
 
 
 AnalysisGraphStateType = AnalysisGraphState

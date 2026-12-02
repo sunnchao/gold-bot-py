@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import math
-import re
 from collections.abc import Iterable
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any
 
 from backend.persistence.records import (
@@ -28,60 +27,6 @@ def account_id(payload: EaRecord) -> str:
 def symbol_default(payload: EaRecord) -> str:
     value = payload.get("symbol")
     return value if isinstance(value, str) and len(value) > 0 else DEFAULT_SYMBOL
-
-
-def normalize_symbol(symbol: str | None) -> str:
-    """统一品种键大小写。
-
-    EA 上报的 broker 原始名是混合大小写(如 XM 微合约 GOLDM#/SILVERm#),而部分
-    上报路径(/bars)与服务端内部映射用小写别名。若按原样写库,同一品种会分裂成
-    GOLDM# / GOLDm# 两行快照,读侧只能拿到其中一行(可能是三个月前的陈旧数据),
-    导致分析引擎拿到与实时价脱节的价格后降级为不可用。
-
-    因此所有以 symbol 为键的写入/查询统一走 upper()+strip(),只保留一套记录。
-    """
-    return symbol.strip().upper() if isinstance(symbol, str) else ""
-
-
-def normalize_timeframe(timeframe: str | None) -> str:
-    """统一周期键大小写(trim + upper)。"""
-    return timeframe.strip().upper() if isinstance(timeframe, str) else ""
-
-
-def resolve_display_symbols(entries: Iterable[tuple[str, str, str, str, int]]) -> list[str]:
-    """按归一化 symbol 分组并保留首次出现顺序,从快照载荷还原 EA 原始大小写展示名。
-
-    entries 元素为 (kind, key_symbol, payload_symbol, updated_at, order_seq)。
-    优先级: tick/positions 载荷中的 symbol(取最新) > bars 载荷中的 symbol(取最新) > 键本身。
-    """
-    groups: dict[str, dict[str, Any]] = {}
-    for kind, key_symbol, payload_symbol, updated_at, order_seq in entries:
-        canonical = normalize_symbol(key_symbol)
-        if not canonical:
-            continue
-        group = groups.get(canonical)
-        if group is None:
-            group = {
-                "fallback": key_symbol.strip(),
-                "tp_score": None,
-                "tp_symbol": "",
-                "bars_score": None,
-                "bars_symbol": "",
-            }
-            groups[canonical] = group
-        candidate = payload_symbol.strip() if isinstance(payload_symbol, str) else ""
-        if not candidate:
-            continue
-        score = (updated_at or "", order_seq)
-        if kind in ("tick", "positions"):
-            if group["tp_score"] is None or score >= group["tp_score"]:
-                group["tp_score"] = score
-                group["tp_symbol"] = candidate
-        elif kind == "bars":
-            if group["bars_score"] is None or score >= group["bars_score"]:
-                group["bars_score"] = score
-                group["bars_symbol"] = candidate
-    return [group["tp_symbol"] or group["bars_symbol"] or group["fallback"] for group in groups.values()]
 
 
 def string_field(payload: EaRecord, field: str) -> str:
@@ -282,39 +227,6 @@ def is_runtime_command_expired(command: StoredCommand, now_iso: str) -> bool:
     return False
 
 
-def command_delivery_rejection(
-    command: StoredCommand, now_iso: str, event_controls: bool,
-) -> tuple[str, str] | None:
-    from backend.trading_core.riskgate.economic_calendar import EVENT_LOT_SCALE
-    from backend.trading_core.riskgate.riskgate import market_event_window
-
-    if is_runtime_command_expired(command, now_iso):
-        return "expired", "command expired before delivery"
-
-    action = command.get("action")
-    if action not in ("SIGNAL", "PENDING", "OPEN", "ADD", "MODIFY"):
-        return None
-    window = market_event_window(symbol_default(command), now_iso)
-    if window is not None and window.stage == "blackout":
-        return "rejected", window.code
-    if action != "MODIFY" and window is not None and window.stage == "reduced":
-        cutoff = int(window.event.blackout_start.timestamp())
-        expiration = numeric_field(command, "expiration")
-        if (
-            action not in ("SIGNAL", "PENDING") or command.get("lot_scale") != EVENT_LOT_SCALE
-            or command.get("event_cutoff") != cutoff or command.get("tp_split") is not False
-            or not 0 < expiration <= cutoff
-        ):
-            return "rejected", window.code
-    if command.get("event_cutoff") and not event_controls:
-        return "rejected", "event.ea_upgrade_required"
-    return None
-
-
-def requires_batch_cancel(command: StoredCommand) -> bool:
-    return command.get("action") == "CANCEL_PENDING" and command.get("ticket") == 0
-
-
 def is_active_ai_approve_pending(command: StoredCommand, account: str, symbol: str, side: str, now_iso: str) -> bool:
     if (
         command.get("account_id") != account
@@ -482,7 +394,7 @@ def filter_decision_events(events: list[EaRecord], filter_: EaRecord) -> list[Ea
         e
         for e in events
         if e.get("account_id") == account
-        and (len(symbol) == 0 or equals_fold(str(e.get("symbol", "")), symbol))
+        and (len(symbol) == 0 or str(e.get("symbol", "")).upper() == symbol.upper())
         and (len(status) == 0 or e.get("status") == status)
     ]
     filtered.sort(key=lambda e: (e.get("created_at", ""), e.get("id", 0)), reverse=True)
@@ -496,7 +408,7 @@ def filter_shadow_comparisons(comparisons: list[EaRecord], filter_: EaRecord | N
     for c in comparisons:
         if "account_id" in filter_ and c.get("account_id") != filter_["account_id"]:
             continue
-        if "symbol" in filter_ and not equals_fold(str(c.get("symbol", "")), str(filter_["symbol"])):
+        if "symbol" in filter_ and c.get("symbol") != filter_["symbol"]:
             continue
         if "source" in filter_ and c.get("source") != filter_["source"]:
             continue
@@ -596,171 +508,3 @@ def build_runtime_command(command_id: str, row: EaRecord) -> tuple[StoredCommand
         command["error_text"] = string_field(row, "error_text")
     payload_source_visible = "source" in payload
     return command, payload_source_visible
-
-
-# ---------------------------------------------------------------- K 线标准化 & 排序时间
-
-
-DEFAULT_MAX_BARS_PER_SERIES = 10_000
-
-_NUMERIC_TIME_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
-_DATE_BAR_TIME_RE = re.compile(
-    r"^(\d{4})[-.](\d{1,2})[-.](\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?)?"
-)
-_TRAILING_INT_RE = re.compile(r"(\d+)$")
-
-
-def parse_bar_time_ms(bar_time: str) -> int:
-    """将各类 K 线时间字符串解析为单调可比的毫秒整数。
-
-    支持：
-    1) Unix 秒/毫秒数值字符串（如 "1735689600"、"1"、"2"）；
-    2) ISO/MT4 日期时间（含单测中的溢出合成时间如 "2026.04.13 40:00" 或 "2026-04-40T00:00:00Z"）；
-    3) 尾缀编号（如 "bar-0".."bar-1000"）；
-    4) 其他标签回退 0。
-    """
-    text_val = bar_time.strip()
-    if not text_val:
-        return 0
-    if _NUMERIC_TIME_RE.match(text_val):
-        num = float(text_val)
-        if not math.isfinite(num):
-            return 0
-        if abs(num) < 10**11:
-            return int(num * 1000)
-        return int(num)
-
-    date_match = _DATE_BAR_TIME_RE.match(text_val)
-    if date_match is not None:
-        year = int(date_match.group(1))
-        month = int(date_match.group(2))
-        day = int(date_match.group(3))
-        hour = int(date_match.group(4) or 0)
-        minute = int(date_match.group(5) or 0)
-        second = int(date_match.group(6) or 0)
-        try:
-            dt = datetime(year, month, day, hour, minute, second, tzinfo=UTC)
-            return int(dt.timestamp() * 1000)
-        except ValueError:
-            try:
-                base_month = max(1, min(month, 12))
-                dt = datetime(year, base_month, 1, tzinfo=UTC) + timedelta(
-                    days=day - 1, hours=hour, minutes=minute, seconds=second
-                )
-                return int(dt.timestamp() * 1000)
-            except (ValueError, OverflowError):
-                return 0
-
-    suffix_match = _TRAILING_INT_RE.search(text_val)
-    if suffix_match is not None:
-        return int(suffix_match.group(1))
-    return 0
-
-
-def prepare_bar_rows(bars: list[EaRecord]) -> list[tuple[str, int, EaRecord]]:
-    """标准化 K 线序列并按 bar_time 批内去重（后者覆盖前者）, 保留原有相对顺序。"""
-    deduped: dict[str, tuple[str, int, EaRecord]] = {}
-    for idx, bar in enumerate(bars):
-        if not isinstance(bar, dict):
-            continue
-        cloned = dict(bar)
-        raw_time = cloned.get("time")
-        if isinstance(raw_time, str) and raw_time.strip():
-            bar_time = raw_time.strip()
-        elif isinstance(raw_time, (int, float)) and not isinstance(raw_time, bool) and math.isfinite(raw_time):
-            bar_time = str(int(raw_time)) if float(raw_time).is_integer() else str(raw_time)
-            cloned["time"] = bar_time
-        else:
-            bar_time = f"bar-idx-{idx}"
-        bar_time_ms = parse_bar_time_ms(bar_time)
-        if bar_time in deduped:
-            del deduped[bar_time]
-        deduped[bar_time] = (bar_time, bar_time_ms, cloned)
-    return list(deduped.values())
-
-
-# ---------------------------------------------------------------- 活跃账户心跳判定
-
-
-DEFAULT_ACTIVE_ACCOUNT_TTL_SECONDS = 900
-_MT4_HEARTBEAT_WALL_CLOCK_RE = re.compile(
-    r"^(\d{4})\.(\d{2})\.(\d{2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?$"
-)
-
-
-def _parse_iso_or_mt4_ms(value: Any, *, allow_mt4_wall_clock: bool = False) -> float | None:
-    if not isinstance(value, str):
-        return None
-    text = value.strip()
-    if not text:
-        return None
-    try:
-        dt = datetime.fromisoformat(text[:-1] + "+00:00" if text.endswith("Z") else text)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=UTC)
-        ms = dt.timestamp() * 1000.0
-        if math.isfinite(ms):
-            return ms
-    except ValueError:
-        pass
-    if allow_mt4_wall_clock:
-        match = _MT4_HEARTBEAT_WALL_CLOCK_RE.match(text)
-        if match is not None:
-            try:
-                dt = datetime(
-                    int(match.group(1)),
-                    int(match.group(2)),
-                    int(match.group(3)),
-                    int(match.group(4) or 0),
-                    int(match.group(5) or 0),
-                    int(match.group(6) or 0),
-                    tzinfo=UTC,
-                )
-                ms = dt.timestamp() * 1000.0
-                if math.isfinite(ms):
-                    return ms
-            except ValueError:
-                return None
-    return None
-
-
-def heartbeat_freshness_ms(heartbeat: EaRecord | None) -> float | None:
-    """提取心跳载荷中最近一次上报的 UTC 毫秒时间戳。"""
-    if not isinstance(heartbeat, dict) or len(heartbeat) == 0:
-        return None
-    for field in ("last_heartbeat_at", "updated_at", "received_at"):
-        ms = _parse_iso_or_mt4_ms(heartbeat.get(field), allow_mt4_wall_clock=False)
-        if ms is not None:
-            return ms
-    for field in ("server_time", "mt4_server_time"):
-        ms = _parse_iso_or_mt4_ms(heartbeat.get(field), allow_mt4_wall_clock=True)
-        if ms is not None:
-            return ms
-    return None
-
-
-def is_heartbeat_active(
-    heartbeat: EaRecord | None,
-    *,
-    now: datetime | str | None = None,
-    ttl_seconds: int = DEFAULT_ACTIVE_ACCOUNT_TTL_SECONDS,
-    require_timestamp: bool = True,
-) -> bool:
-    """判断账户心跳是否处于活跃在线窗口内。"""
-    if not isinstance(heartbeat, dict) or len(heartbeat) == 0:
-        return False
-    if heartbeat.get("connected") is False:
-        return False
-    hb_ms = heartbeat_freshness_ms(heartbeat)
-    if hb_ms is None:
-        return not require_timestamp
-    if now is None:
-        now_ms = datetime.now(UTC).timestamp() * 1000.0
-    elif isinstance(now, datetime):
-        now_dt = now if now.tzinfo is not None else now.replace(tzinfo=UTC)
-        now_ms = now_dt.timestamp() * 1000.0
-    else:
-        parsed_now = _parse_iso_or_mt4_ms(now, allow_mt4_wall_clock=False)
-        now_ms = parsed_now if parsed_now is not None else datetime.now(UTC).timestamp() * 1000.0
-    ttl_ms = max(60, int(ttl_seconds)) * 1000.0
-    return (now_ms - hb_ms) <= ttl_ms

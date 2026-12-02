@@ -72,23 +72,6 @@ def make_service(client, trade_client=None):
     return ca.ComprehensiveAnalystService(client, trade_client=trade_client)
 
 
-async def test_close_reviews_use_only_the_target_session_snapshot():
-    for role, key, recap in (
-        ("daily_close_review", "daily_recap", {"close": 2330, "h1_close": 2330}),
-        ("weekly_close_review", "weekly_recap", {"week_close": 2330}),
-    ):
-        client = FakeLlmClient(stream_results=[sr(MARKDOWN_RESPONSE)])
-        live = payload_with_last_bar_close(99999)
-        live["daily_structure"] = {"status": "ok", "macro_bias": "future_only"}
-        options = {"analysisRole": role, "patrolContext": {
-            key: {"status": "ok", **recap}, "daily_structure": {"status": "ok", "macro_bias": "at_close"},
-        }}
-        await make_service(client).run(live, "XAUUSD", {"reason": "future_only"}, options=options)
-        text = "\n".join(layer.text for layer in client.stream_calls[0][1])
-        assert "2330" in text and "at_close" in text
-        assert "future_only" not in text and "99999" not in text and "REAL-TIME MARKET DATA" not in text
-
-
 def test_minimal_wave_and_chanlun_evidence_cannot_claim_confirmation():
     wave = ca.summarize_wave_structure(
         {
@@ -105,10 +88,8 @@ def test_minimal_wave_and_chanlun_evidence_cannot_claim_confirmation():
     assert wave["evidence"]["status"] == "unavailable"
     assert wave["direction"] is None
     assert wave["confidence"] == 0
-    # 静态契约上移到 system prompt,evidence 里只保留实例字段(不再重复 confirmedAt/statusReason)。
-    assert "confirmedAt" not in wave["evidence"]
-    assert "statusReason" not in wave["evidence"]
-    assert wave["evidence"]["reason"]
+    assert wave["evidence"]["confirmedAt"] is None
+    assert wave["evidence"]["statusReason"]
     wave_with_source = ca.summarize_wave_structure({**wave, "sourceTimeframe": "M30"})
     assert wave_with_source["evidence"]["sourceTimeframe"] == "M30"
     assert chanlun["evidence"]["status"] == "unavailable"
@@ -372,9 +353,7 @@ def test_summarize_wave_structure_exposes_real_labels():
     assert summary["confidence"] == 75
     assert len(summary["impulseWaves"]) == 5
     assert len(summary["correctiveWaves"]) == 3
-    # 静态契约(algorithmVersion/invalidationCriteria)已上移到 system prompt 槽位说明。
-    assert "algorithmVersion" not in summary["evidence"]
-    assert summary["evidence"]["reason"]
+    assert summary["evidence"]["algorithmVersion"] == ca.STRUCTURE_EVIDENCE_VERSION
 
 
 def test_summarize_wave_structure_stays_unavailable_for_local_swings_only():
@@ -998,9 +977,7 @@ async def test_keeps_harmonic_volatile_fields_out_of_semi_static_layer():
 
     assert '"type":"bat"' in first_user_layers[h1_tier].text
     assert '"direction":"bullish"' in first_user_layers[h1_tier].text
-    # X/A/B/C 原始点位与 ab/bc/cd ratio 属检测器中间量,已从台账层剔除。
-    assert '"x_price":2300' not in first_user_layers[h1_tier].text
-    assert '"xd_ratio":0.886' in first_user_layers[h1_tier].text
+    assert '"x_price":2300' in first_user_layers[h1_tier].text
     assert '"prz_low":2313' in first_user_layers[h1_tier].text
     assert '"stop_loss":2308' in first_user_layers[h1_tier].text
     assert '"target_1":2325' in first_user_layers[h1_tier].text
@@ -1149,141 +1126,3 @@ async def test_preserves_explicit_neutral_theory_sections_and_a_hold_recommendat
     assert theory["harmonic_theory"]["confidence"] == 0
     assert theory["trade_recommendation"]["direction"] == "hold"
     assert "观望" in theory["trade_recommendation"]["rationale"]
-
-
-async def test_realtime_prompt_quotes_computed_breakout_and_blocks_second_phase():
-    response = BUY_SETUP_MARKDOWN.replace("- Trade Entry Price: 4145", "- Trade Entry Price: 4174")
-    response += "\n- Trade Trigger Basis: closed_breakout\n"
-    client = FakeLlmClient(stream_results=[sr(response)])
-    trade_client = FakeLlmClient()
-    payload = payload_with_last_bar_close(4174)
-    payload["breakout_levels"] = [
-        {"price": 4173, "side": "resistance", "timeframe": "H1", "state": "intrabar_broken"}
-    ]
-
-    result = await make_service(client, trade_client).run(payload, "XAUUSD")
-
-    assert "intrabar_broken" in client.stream_calls[0][1][-1].text
-    assert result["arbitration"]["trigger_basis"] == "closed_breakout"
-    assert result["arbitration"]["action"] == "hold"
-    assert result["arbitration"]["confidence"] == 20
-    assert result["tradeAction"]["type"] == "do_nothing"
-    assert not trade_client.stream_calls
-
-
-async def test_intraday_ignores_d1_breakout_levels_in_prompt_and_validation():
-    response = BUY_SETUP_MARKDOWN.replace("- Trade Entry Price: 4145", "- Trade Entry Price: 4174")
-    client = FakeLlmClient(stream_results=[sr(response)])
-    trade_client = FakeLlmClient(
-        stream_results=[
-            sr_tool(
-                "place_market_order",
-                {
-                    "side": "buy",
-                    "lots": 0.05,
-                    "stop_loss": 4125,
-                    "take_profit_1": 4188,
-                    "reason": "顺日内多头突破入场 (Buy intraday breakout)",
-                },
-            )
-        ]
-    )
-    payload = payload_with_last_bar_close(4174)
-    payload["breakout_levels"] = [
-        {"price": 4173, "side": "resistance", "timeframe": "D1", "state": "intrabar_broken"}
-    ]
-
-    assert ca.payload_breakout_levels(payload, 4174) == []
-    result = await make_service(client, trade_client).run(payload, "XAUUSD")
-
-    realtime_prompt = client.stream_calls[0][1][-1].text
-    assert "intrabar_broken" not in realtime_prompt
-    assert result["arbitration"]["action"] == "open"
-    assert result["tradeAction"]["type"] == "place_market_order"
-
-    # When an H1 closed_confirmed level exists, a closer D1 intrabar_broken level cannot shadow it
-    breakout_response = response + "\n- Trade Trigger Basis: closed_breakout\n"
-    client2 = FakeLlmClient(stream_results=[sr(breakout_response)])
-    trade_client2 = FakeLlmClient(
-        stream_results=[
-            sr_tool(
-                "place_market_order",
-                {
-                    "side": "buy",
-                    "lots": 0.05,
-                    "stop_loss": 4125,
-                    "take_profit_1": 4188,
-                    "reason": "H1 收盘确认突破入场 (H1 closed breakout)",
-                },
-            )
-        ]
-    )
-    payload["breakout_levels"] = [
-        {"price": 4173, "side": "resistance", "timeframe": "D1", "state": "intrabar_broken"},
-        {"price": 4170, "side": "resistance", "timeframe": "H1", "state": "closed_confirmed"},
-    ]
-    result2 = await make_service(client2, trade_client2).run(payload, "XAUUSD")
-    realtime_prompt2 = client2.stream_calls[0][1][-1].text
-    assert "intrabar_broken" not in realtime_prompt2
-    assert "closed_confirmed" in realtime_prompt2
-    assert result2["arbitration"]["action"] == "open"
-    assert result2["tradeAction"]["type"] == "place_market_order"
-
-
-async def test_htf_anchor_skips_trade_action_and_builds_sop_context():
-    client = FakeLlmClient(stream_results=[sr(BUY_SETUP_MARKDOWN)])
-    trade_client = FakeLlmClient()
-    payload = payload_with_last_bar_close(4150)
-
-    result = await make_service(client, trade_client).run(
-        payload,
-        "XAUUSD",
-        options={"analysisRole": "htf_anchor"},
-    )
-
-    assert trade_client.stream_calls == []
-    assert "tradeAction" not in result
-    assert "order entry is delegated strictly to M15 entry timing" in client.stream_calls[0][0][1].text
-    sop_ctx = result["sop_context"]
-    assert sop_ctx["intraday_direction"] == "long"
-    assert sop_ctx["short_term_targets"] == [4188.0, 4205.0]
-    assert sop_ctx["veto_boundary"]["long_invalid_below"] == 4125.0
-
-
-async def test_m15_entry_routes_through_trade_client_with_timeout_and_stamps_meta():
-    client = FakeLlmClient(stream_results=[])
-    trade_client = FakeLlmClient(
-        stream_results=[
-            sr(BUY_SETUP_MARKDOWN),
-            sr_tool("do_nothing", {"reasoning": "wait"}),
-        ]
-    )
-    payload = payload_with_last_bar_close(4150)
-
-    service = make_service(client, trade_client)
-    result = await service.run(
-        payload,
-        "XAUUSD",
-        options={
-            "analysisRole": "m15_entry",
-            "previousLedger": {
-                "htf_anchor": {
-                    "intraday_direction": "long",
-                    "macro_bias": "bullish",
-                    "short_term_targets": [4188.0],
-                    "veto_boundary": {"long_invalid_below": 4125.0},
-                },
-                "playbooks": [],
-            },
-        },
-    )
-
-    assert client.stream_calls == []
-    assert len(trade_client.stream_calls) == 2
-    assert trade_client.stream_calls[0][2] == {"timeoutMs": 35000}
-    assert "pullback_limit" in trade_client.stream_calls[0][0][1].text
-    assert "_meta" not in result
-    meta = service.last_run_meta["XAUUSD"]
-    assert isinstance(meta["analysis_started_at"], str) and meta["analysis_started_at"].endswith("Z")
-    assert meta["analysis_start_price"] == 4150
-    assert isinstance(meta["inference_latency_ms"], int) and meta["inference_latency_ms"] >= 0
