@@ -1203,6 +1203,9 @@ class SqliteEaStore:
                 }
                 for sec, record in records.items()
             ]
+            # 单连接完成 insert + prune + commit：每次 /bars 都新开连接在生产
+            # (Tailscale ~74ms/往返) 要额外付 0.2~1.1s，两个连接直接吃掉 EA 的
+            # WebRequest 超时预算，EA 侧表现为 err=5203 上送失败。
             async with self._connect() as conn:
                 await conn.execute(
                     text(
@@ -1220,19 +1223,19 @@ class SqliteEaStore:
                     ),
                     params,
                 )
-                await self._prune_market_bars(conn, account_id_, sym, tf, int(_time.time()))
+                # 保留策略不需要每次上送都跑：两条 DELETE 带子查询，每 5 分钟一次足够。
+                now_sec = int(_time.time())
+                prune_seen = getattr(self, "_market_bars_prune_at", None)
+                if prune_seen is None:
+                    prune_seen = {}
+                    self._market_bars_prune_at = prune_seen
+                prune_key = (account_id_, sym, tf)
+                if now_sec - prune_seen.get(prune_key, 0) >= 300:
+                    prune_seen[prune_key] = now_sec
+                    await self._prune_market_bars(conn, account_id_, sym, tf, now_sec)
                 await conn.commit()
-        count_row = None
-        async with self._connect() as conn:
-            result = await conn.execute(
-                text(
-                    "SELECT COUNT(*) FROM market_bars "
-                    "WHERE account_id = :account AND symbol = :symbol AND timeframe = :tf"
-                ),
-                {"account": account_id_, "symbol": sym, "tf": tf},
-            )
-            count_row = result.fetchone()
-        return int(count_row[0]) if count_row else 0
+        # 返回值仅用于日志/调试；避免再开一次连接做 COUNT(*)。
+        return len(params)
 
     async def _prune_market_bars(
         self, conn: AsyncConnection, account: str, symbol: str, tf: str, now_sec: int

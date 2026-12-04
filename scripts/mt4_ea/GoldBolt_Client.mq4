@@ -12,8 +12,8 @@
 #include <StdLib.mqh>
 
 // ============ 版本信息 ============
-#define EA_VERSION  "2.9.9"
-#define EA_BUILD    19
+#define EA_VERSION  "2.9.10"
+#define EA_BUILD    20
 
 enum StrategicTimeframeOption
 {
@@ -90,6 +90,7 @@ extern int      ScaleInMagic        = 20250239; // 浮亏加仓 Magic
 extern int      PollInterval    = 5;        // 轮询间隔（秒）
 extern int      BarInterval     = 60;       // K 线发送间隔（秒）
 extern int      BarCount        = 50;  // K 线数量      // K 线数量
+input int      HttpTimeoutMs   = 15000;  // 单次 HTTP 超时（毫秒）：K线上送是大 payload，2 秒会超时
 input StrategicTimeframeOption StrategicTimeframe = Strategic_H1;
 input PatrolTimeframeOption    PatrolTimeframe = Patrol_M15;
 input string   BarCloseTriggerTimeframes = "M1,M5,M15,M30,H1,H4,D1";
@@ -121,7 +122,7 @@ datetime lastPollTime    = 0;
 datetime lastBarTime     = 0;
 datetime lastHistoryTime = 0;   // 上次上报已平仓成交的时间戳（服务端 /api/trade_history）
 double   dailyStartEquity = 0;
-int      httpTimeout    = 2000;
+int      httpTimeout    = 15000;
 
 // ========== 初始化分批发送（避免 OnInit 同步阻塞图表线程）==========
 // OnInit 只做 RegisterAccount；心跳 / K线 / 持仓 拆分到 OnTick 首批 tick 内逐项发送
@@ -754,6 +755,7 @@ double NormalizeCloseVolume(string sym, double lots)
 //+------------------------------------------------------------------+
 int OnInit()
 {
+   httpTimeout = HttpTimeoutMs > 0 ? HttpTimeoutMs : 15000;
    Print("=== Gold Bolt Client v", EA_VERSION, " (Build ", EA_BUILD, ") ===");
    Print("服务器：", ServerURL);
    Print("账户 ID: ", AccountID);

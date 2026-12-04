@@ -1,5 +1,5 @@
 {
-  "version": "2.9.9",
-  "build": 19,
-  "changelog": "收线判定诊断：/bars 回传 diag（enabled/baseline/pending/closeCandidate/exactClose/terminal_connected/historyDue/prev/closedBarTime），保存于 ea_snapshots.payload_json.diag，可在服务端直接定位“为什么没有 bar_close_event”。"
+  "version": "2.9.10",
+  "build": 20,
+  "changelog": "HTTP 超时可配置（默认 15000ms）：服务端 /bars 处理 1000 根 K 线约 2.6s，旧的 2s 超时导致低周期连续 err=5203 上送失败并触发 gbConnected 掉线；保留 diag 诊断回传。"
 }
