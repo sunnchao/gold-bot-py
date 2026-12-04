@@ -1,7 +1,7 @@
 """Phase 1 验收：market_bars 三层去重 + 滚动留存（Spec §3.2）
 
 验收标准：
-- migration 0014 创建 market_bars 表（联合主键、查询索引）
+- migration 0019 将 market_bars 重建为整数主键表（联合主键、查询索引）
 - upsert_market_bars 执行三层时间戳去重
   层1：bar.time 格式统一折算为 UTC 整秒时间戳
   层2：批内同 bar_time 后者覆盖前者
@@ -10,7 +10,7 @@
 - get_market_bars(limit=N) 返回按 bar_time DESC 的最新 N 条
 
 当前状态：EaStore 尚无 upsert_market_bars / get_market_bars 方法，
-migration 0014 尚不存在 — 所有测试均 FAIL，直到 Phase 1 实现完成。
+migration 0019 尚不存在 — 所有测试均 FAIL，直到 Phase 1 实现完成。
 """
 
 from __future__ import annotations
@@ -53,20 +53,22 @@ NOW_SEC = int(time.time())
 SEVEN_DAYS = 7 * 86400
 
 
-# ── migration 0014 存在性（SQLite 专项） ───────────────────────────────────────
+# ── migration 0019 存在性（SQLite 专项） ───────────────────────────────────────
 
-def test_migration_0014_creates_market_bars_table(tmp_path) -> None:
-    """migration 0014 必须创建 market_bars 表（Spec §3.2）。"""
-    path = str(tmp_path / "m14.db")
+def test_migration_0019_creates_market_bars_table(tmp_path) -> None:
+    """migration 0019 必须创建整数 bar_time 的 market_bars 表（Spec §3.2）。"""
+    path = str(tmp_path / "m19.db")
     create_sqlite_store(path)
     conn = sqlite3.connect(path)
     try:
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        assert "market_bars" in tables, "migration 0014 未创建 market_bars 表"
-        cols = {r[1] for r in conn.execute("PRAGMA table_info(market_bars)")}
+        assert "market_bars" in tables, "migration 0019 未创建 market_bars 表"
+        cols = {r[1]: r[2] for r in conn.execute("PRAGMA table_info(market_bars)")}
         for expected in ("account_id", "symbol", "timeframe", "bar_time",
                          "open", "high", "low", "close", "volume", "payload_json", "updated_at"):
             assert expected in cols, f"market_bars 缺少字段 {expected}"
+        assert cols["bar_time"].upper() == "INTEGER", "bar_time 必须是整数时间戳"
+        assert "bar_time_ms" not in cols, "旧版 bar_time_ms 列必须被清理"
     finally:
         conn.close()
 

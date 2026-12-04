@@ -91,8 +91,8 @@ def _sqlalchemy_asyncpg_url(dsn: str) -> str:
 
 def _postgres_migration_statements(migration: Migration) -> list[str]:
     sql = migration.sql
-    # AUTOINCREMENT → BIGSERIAL (strategy_memory_logs id column is version 16)
-    if migration.version in {5, 11, 16}:
+    # AUTOINCREMENT → BIGSERIAL (strategy_memory_logs id column is version 18)
+    if migration.version in {5, 11, 18}:
         sql = sql.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "BIGSERIAL PRIMARY KEY")
     if migration.version in {8, 9, 10}:
         sql = sql.replace("ADD COLUMN ", "ADD COLUMN IF NOT EXISTS ")
