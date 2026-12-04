@@ -12,8 +12,8 @@
 #include <StdLib.mqh>
 
 // ============ 版本信息 ============
-#define EA_VERSION  "2.9.8"
-#define EA_BUILD    18
+#define EA_VERSION  "2.9.9"
+#define EA_BUILD    19
 
 enum StrategicTimeframeOption
 {
@@ -1230,6 +1230,17 @@ void SendBars(int symbolIndex, int timeframeIndex, bool historyDue)
       json += ",\"bar_close_event\":true,\"closed_bar_time\":" + IntegerToString((long)closedBarTime);
    else
       json += ",\"bar_close_event\":false";
+   // 诊断：把收线判定的各个闸门状态回传服务端（保存于 ea_snapshots.payload_json.diag），
+   // 便于在不开终端日志的情况下定位“为什么没有 bar_close_event”。
+   json += ",\"diag\":{\"en\":" + IntegerToString(g_barCloseEnabled[timeframeIndex] ? 1 : 0) +
+           ",\"bl\":" + IntegerToString(g_barCloseStates[stateIndex].hasBaseline ? 1 : 0) +
+           ",\"pend\":" + IntegerToString(g_barBaselinePending ? 1 : 0) +
+           ",\"cc\":" + IntegerToString(closeCandidate ? 1 : 0) +
+           ",\"ec\":" + IntegerToString(exactClose ? 1 : 0) +
+           ",\"tc\":" + IntegerToString(TerminalInfoInteger(TERMINAL_CONNECTED)) +
+           ",\"hd\":" + IntegerToString(historyDue ? 1 : 0) +
+           ",\"prev\":" + IntegerToString((long)previous) +
+           ",\"cbt\":" + IntegerToString((long)closedBarTime) + "}";
    json += ",\"bars\":[" + bars + "]}";
 
    string postResult = HttpPost("/bars", json, !barCloseEvent);
