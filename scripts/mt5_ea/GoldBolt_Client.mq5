@@ -12,8 +12,8 @@
 #include <Trade/Trade.mqh>
 
 // ============ 版本信息 ============
-#define EA_VERSION  "2.9.5"
-#define EA_BUILD    15
+#define EA_VERSION  "2.9.6"
+#define EA_BUILD    16
 
 enum StrategicTimeframeOption
 {
@@ -351,6 +351,30 @@ bool InitBarCloseTracking()
             g_barCloseEnabled[t] = true;
       }
    }
+
+   // 输入为空或解析失败时退回全周期，避免静默关闭所有收线事件。
+   int enabledCount = 0;
+   for(int t = 0; t < BAR_TIMEFRAME_COUNT; t++)
+      if(g_barCloseEnabled[t])
+         enabledCount++;
+   if(enabledCount == 0)
+      for(int t = 0; t < BAR_TIMEFRAME_COUNT; t++)
+         g_barCloseEnabled[t] = true;
+
+   // 战略层/巡检层周期必须上报收线，即使 BarCloseTriggerTimeframes 漏写。
+   for(int t = 0; t < BAR_TIMEFRAME_COUNT; t++)
+   {
+      if((int)g_barPeriods[t] == (int)StrategicTimeframe)
+         g_barCloseEnabled[t] = true;
+      if((int)g_barPeriods[t] == (int)PatrolTimeframe)
+         g_barCloseEnabled[t] = true;
+   }
+
+   string enabledNames = "";
+   for(int t = 0; t < BAR_TIMEFRAME_COUNT; t++)
+      if(g_barCloseEnabled[t])
+         enabledNames += (enabledNames == "" ? "" : ",") + g_barTimeframeNames[t];
+   Print("K线收线事件已启用: ", enabledNames, " | 战略=", StrategicTimeframeName(), " 巡检=", PatrolTimeframeName());
    return true;
 }
 
@@ -1496,19 +1520,17 @@ void SendBars(int symbolIndex, int timeframeIndex, bool historyDue)
 
    bool exactClose = closedBarTime > 0 && copied >= 2 && rates[copied - 2].time == closedBarTime &&
                      rates[copied - 1].time > closedBarTime;
-   // A series may catch up after reconnect; never emit for a bar already closed at rebaselining.
-   bool barCloseEvent = closeCandidate && exactClose && rates[copied - 1].time > g_barBaselineTime;
+   // 收线事件只取决于“上一根已收盘 K 线是否推进”。旧实现额外要求
+   // rates[copied-1].time > g_barBaselineTime（形成中 K 线起点晚于重基线时刻），
+   // 一旦重基线发生在周期边界之后，整根周期的收线事件会被永久吞掉（H1/M15 从不触发）。
+   bool barCloseEvent = closeCandidate && exactClose;
    if(barCloseEvent && !TerminalInfoInteger(TERMINAL_CONNECTED))
    {
       g_barBaselinePending = true;
       barCloseEvent = false;
    }
-   if(exactClose && closedBarTime >= previous)
-   {
-      // Consume the observation before posting: failed/ambiguous event requests are not replayed.
-      g_barCloseStates[stateIndex].lastClosedBarTime = closedBarTime;
-      g_barCloseStates[stateIndex].hasBaseline = true;
-   }
+   // 水位推进延后到上送成功之后，失败可下个 tick 重发（服务端按 bar_time 幂等）。
+   bool advanceWatermark = exactClose && closedBarTime >= previous;
    if(!historyDue && !exactClose)
       return;
 
@@ -1538,7 +1560,12 @@ void SendBars(int symbolIndex, int timeframeIndex, bool historyDue)
       json += ",\"bar_close_event\":false";
    json += ",\"bars\":[" + bars + "]}";
 
-   HttpPost("/bars", json, !barCloseEvent);
+   string postResult = HttpPost("/bars", json, !barCloseEvent);
+   if(advanceWatermark && (!barCloseEvent || postResult != ""))
+   {
+      g_barCloseStates[stateIndex].lastClosedBarTime = closedBarTime;
+      g_barCloseStates[stateIndex].hasBaseline = true;
+   }
 }
 
 void SendBarUpdates(datetime now, bool initialBatch)
