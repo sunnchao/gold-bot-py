@@ -17,6 +17,12 @@ def make_app(**options) -> tuple[TestClient, EaStore]:
     return TestClient(app), store
 
 
+def make_legacy_app(**options) -> tuple[TestClient, EaStore]:
+    options.setdefault("ai_architecture_mode", "legacy_single_layer")
+    options.setdefault("bar_close_compatibility", True)
+    return make_app(**options)
+
+
 async def test_rejects_register_scalar_type_mismatches_like_go_decoder() -> None:
     client, store = make_app()
     for body in [
@@ -78,6 +84,38 @@ async def test_stores_go_heartbeat_runtime_defaults_and_rejects_boolean_mismatch
     assert rejected.status_code == 400
     assert rejected.json() == {"status": "ERROR", "message": "invalid JSON"}
     assert await store.get_heartbeat("90022000") is None
+
+
+async def test_register_and_heartbeat_preserve_timeframe_configuration() -> None:
+    client, store = make_app()
+    registered = client.post(
+        "/register",
+        json={"account_id": "90011087", "strategic_timeframe": " h4 ", "patrol_timeframe": "m5"},
+    )
+    heartbeat = client.post("/heartbeat", json={"account_id": "90011087", "balance": 1000})
+    updated = client.post("/heartbeat", json={"account_id": "90011087", "strategic_timeframe": "D1"})
+
+    assert registered.status_code == heartbeat.status_code == updated.status_code == 200
+    registration = await store.get_registration("90011087")
+    saved_heartbeat = await store.get_heartbeat("90011087")
+    assert registration is not None
+    assert registration["strategic_timeframe"] == "D1"
+    assert registration["patrol_timeframe"] == "M5"
+    assert saved_heartbeat is not None
+    assert saved_heartbeat["strategic_timeframe"] == "D1"
+    assert saved_heartbeat["patrol_timeframe"] == "M5"
+
+
+async def test_register_rejects_unknown_timeframe_values() -> None:
+    client, store = make_app()
+    response = client.post(
+        "/register",
+        json={"account_id": "90011087", "strategic_timeframe": "M15"},
+    )
+
+    assert response.status_code == 400
+    assert response.json() == {"status": "ERROR", "message": "invalid JSON"}
+    assert await store.get_registration("90011087") is None
 
 
 async def test_writes_default_tick_symbol_and_rejects_numeric_mismatches() -> None:
@@ -234,7 +272,7 @@ async def test_bars_and_positions_persist_with_defaults() -> None:
 async def test_routes_m15_to_llm_and_ignores_m30_once_per_bar() -> None:
     llm_calls: list[tuple[str, str, str, str]] = []
     technical_calls: list[tuple[str, str, str, str]] = []
-    client, _store = make_app(
+    client, _store = make_legacy_app(
         llm_analysis_trigger=lambda *args: llm_calls.append(args),
         technical_analysis_trigger=lambda *args: technical_calls.append(args),
     )
@@ -271,7 +309,7 @@ async def test_routes_m15_to_llm_and_ignores_m30_once_per_bar() -> None:
 
 async def test_normalizes_m15_bar_before_triggering_llm_analysis() -> None:
     llm_calls: list[tuple[str, str, str, str]] = []
-    client, store = make_app(llm_analysis_trigger=lambda *args: llm_calls.append(args))
+    client, store = make_legacy_app(llm_analysis_trigger=lambda *args: llm_calls.append(args))
 
     response = client.post(
         "/bars",
@@ -293,7 +331,7 @@ async def test_normalizes_m15_bar_before_triggering_llm_analysis() -> None:
 
 async def test_trigger_bar_close_uses_penultimate_bar_from_oldest_to_newest_payload() -> None:
     llm_calls: list[tuple[str, str, str, str]] = []
-    client, _store = make_app(llm_analysis_trigger=lambda *args: llm_calls.append(args))
+    client, _store = make_legacy_app(llm_analysis_trigger=lambda *args: llm_calls.append(args))
 
     response = client.post(
         "/bars",
@@ -316,7 +354,7 @@ async def test_trigger_bar_close_uses_penultimate_bar_from_oldest_to_newest_payl
 
 async def test_m30_single_open_bar_does_not_trigger_bar_close_analysis() -> None:
     llm_calls: list[tuple[str, str, str, str]] = []
-    client, _store = make_app(llm_analysis_trigger=lambda *args: llm_calls.append(args))
+    client, _store = make_legacy_app(llm_analysis_trigger=lambda *args: llm_calls.append(args))
 
     response = client.post(
         "/bars",
@@ -334,7 +372,7 @@ async def test_m30_single_open_bar_does_not_trigger_bar_close_analysis() -> None
 
 async def test_trigger_bar_close_does_not_retrigger_when_open_bar_changes() -> None:
     llm_calls: list[tuple[str, str, str, str]] = []
-    client, _store = make_app(llm_analysis_trigger=lambda *args: llm_calls.append(args))
+    client, _store = make_legacy_app(llm_analysis_trigger=lambda *args: llm_calls.append(args))
 
     def upload(open_close: float) -> None:
         response = client.post(
@@ -359,7 +397,7 @@ async def test_trigger_bar_close_does_not_retrigger_when_open_bar_changes() -> N
 
 async def test_trigger_bar_close_triggers_when_a_new_bar_opens() -> None:
     llm_calls: list[tuple[str, str, str, str]] = []
-    client, _store = make_app(llm_analysis_trigger=lambda *args: llm_calls.append(args))
+    client, _store = make_legacy_app(llm_analysis_trigger=lambda *args: llm_calls.append(args))
 
     def upload(bars: list[dict[str, float | int]]) -> None:
         response = client.post(
@@ -407,6 +445,118 @@ async def test_does_not_dispatch_bar_close_analysis_without_a_bar_time() -> None
 
     assert response.status_code == 200
     assert calls == []
+
+
+async def test_dual_layer_default_does_not_route_legacy_llm_trigger() -> None:
+    calls: list[tuple] = []
+    client, _store = make_app(llm_analysis_trigger=lambda *args: calls.append(args))
+    response = client.post(
+        "/bars",
+        json={
+            "account_id": "90011087",
+            "symbol": "XAUUSD",
+            "timeframe": "M15",
+            "bars": [
+                {"time": 1735689600, "open": 1, "high": 2, "low": 0, "close": 1},
+                {"time": 1735690500, "open": 1, "high": 2, "low": 0, "close": 1},
+            ],
+        },
+    )
+
+    assert response.status_code == 200
+    assert calls == []
+
+
+async def test_explicit_close_dispatches_after_market_bars_are_saved() -> None:
+    callback_rows: list[list[dict]] = []
+    store = create_in_memory_store()
+
+    async def on_bar_closed(account: str, symbol: str, timeframe: str, bar_time: str) -> None:
+        assert (account, symbol, timeframe, bar_time) == ("90011087", "XAUUSD", "H1", "1735689600")
+        callback_rows.extend(await store.get_market_bars(account, symbol, timeframe))
+
+    client, _ = make_app(store=store, on_bar_closed=on_bar_closed)
+    bars = [
+        {"time": 1735689600, "open": 1, "high": 2, "low": 0, "close": 1},
+        {"time": 1735693200, "open": 1, "high": 2, "low": 0, "close": 1},
+    ]
+    response = client.post(
+        "/bars",
+        json={
+            "account_id": "90011087",
+            "symbol": "XAUUSD",
+            "timeframe": "H1",
+            "bar_close_event": True,
+            "closed_bar_time": 1735689600,
+            "bars": bars,
+        },
+    )
+
+    assert response.status_code == 200
+    assert callback_rows and next(row for row in callback_rows if row["bar_time"] == 1735689600)
+    assert await store.get_bars("90011087", "XAUUSD", "H1")
+
+
+async def test_bars_without_explicit_close_event_only_persist() -> None:
+    calls: list[tuple] = []
+    client, store = make_app(on_bar_closed=lambda *args: calls.append(args))
+    response = client.post(
+        "/bars",
+        json={
+            "account_id": "90011087",
+            "symbol": "XAUUSD",
+            "timeframe": "H1",
+            "bars": [
+                {"time": 1735689600, "open": 1, "high": 2, "low": 0, "close": 1},
+                {"time": 1735693200, "open": 1, "high": 2, "low": 0, "close": 1},
+            ],
+        },
+    )
+
+    assert response.status_code == 200
+    assert calls == []
+    assert await store.get_bars("90011087", "XAUUSD", "H1")
+
+
+async def test_bars_rejects_mismatched_reported_close_for_dispatch() -> None:
+    calls: list[tuple] = []
+    client, store = make_app(on_bar_closed=lambda *args: calls.append(args))
+    response = client.post(
+        "/bars",
+        json={
+            "account_id": "90011087",
+            "symbol": "XAUUSD",
+            "timeframe": "H1",
+            "bar_close_event": True,
+            "closed_bar_time": 1735689601,
+            "bars": [
+                {"time": 1735689600, "open": 1, "high": 2, "low": 0, "close": 1},
+                {"time": 1735693200, "open": 1, "high": 2, "low": 0, "close": 1},
+            ],
+        },
+    )
+
+    assert response.status_code == 200
+    assert calls == []
+    assert len(await store.get_bars("90011087", "XAUUSD", "H1")) == 2
+
+
+async def test_bars_rejects_non_integer_close_metadata() -> None:
+    client, _store = make_app()
+    response = client.post(
+        "/bars",
+        json={
+            "account_id": "90011087",
+            "symbol": "XAUUSD",
+            "timeframe": "H1",
+            "bar_close_event": True,
+            "closed_bar_time": 1735689600.5,
+            "bars": [],
+        },
+    )
+
+    assert response.status_code == 400
+    assert response.json() == {"status": "ERROR", "message": "invalid JSON"}
 
 
 async def test_poll_returns_queued_commands() -> None:

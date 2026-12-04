@@ -13,6 +13,7 @@ dependencies = [
     "sqlalchemy>=2.0",
     "aiosqlite>=0.20",
     "asyncpg>=0.30",
+    "greenlet>=3.5.5",
     # M0 配置层:pydantic-settings 替代 gold-bot 的 packages/config
     "pydantic-settings>=2.6",
     # M2 观测与 SSE
@@ -22,11 +23,7 @@ dependencies = [
     "taskiq>=0.12",
     "apscheduler>=3.11",
     "redis>=5.2",
-    # M7 AI 管线:LangGraph + OpenAI 兼容客户端(wochirou 网关)
-    "langgraph>=0.2",
-    "langchain-core>=0.3",
-    "langchain-openai>=0.3",
-    "greenlet>=3.5.5",
+    # M7 AI 管线:pi-runtime HTTP 客户端(wochirou 网关，纯 httpx，无 LangChain)
 ]
 
 [project.scripts]

@@ -15,6 +15,20 @@
 #define EA_VERSION  "2.9.5"
 #define EA_BUILD    15
 
+enum StrategicTimeframeOption
+{
+   Strategic_H1 = PERIOD_H1, // H1
+   Strategic_H4 = PERIOD_H4, // H4
+   Strategic_D1 = PERIOD_D1 // D1
+};
+
+enum PatrolTimeframeOption
+{
+   Patrol_M5  = PERIOD_M5, // M5
+   Patrol_M15 = PERIOD_M15, // M15
+   Patrol_M30 = PERIOD_M30 // M30
+};
+
 CTrade trade;
 
 //+------------------------------------------------------------------+
@@ -88,6 +102,9 @@ input double   SpreadLots          = 0.05;     // 每腿交易手数
 input int      PollInterval        = 5;        // 轮询间隔（秒）
 input int      BarInterval         = 60;       // K 线发送间隔（秒）
 input int      BarCount            = 50;       // K 线数量
+input StrategicTimeframeOption StrategicTimeframe = Strategic_H1;
+input PatrolTimeframeOption    PatrolTimeframe = Patrol_M15;
+input string   BarCloseTriggerTimeframes = "M1,M5,M15,M30,H1,H4,D1";
 input string   Symbol_             = "XAUUSD"; // 主交易品种
 input string   Symbols             = "XAUUSD"; // 交易品种（逗号分隔多个）
 input string   AISymbols           = "";       // AI 分析品种（逗号分隔，留空=与交易品种相同）
@@ -118,6 +135,20 @@ string   g_symbols[];                 // 解析后的品种列表（基础名，
 int      g_symbolCount = 0;
 string   g_ai_symbols[];              // AI 分析品种列表
 int      g_ai_symbol_count = 0;
+
+#define BAR_TIMEFRAME_COUNT 7
+const ENUM_TIMEFRAMES g_barPeriods[BAR_TIMEFRAME_COUNT] = {PERIOD_M1,PERIOD_M5,PERIOD_M15,PERIOD_M30,PERIOD_H1,PERIOD_H4,PERIOD_D1};
+const string g_barTimeframeNames[BAR_TIMEFRAME_COUNT] = {"M1","M5","M15","M30","H1","H4","D1"};
+bool g_barCloseEnabled[BAR_TIMEFRAME_COUNT];
+
+struct BarCloseState
+{
+   datetime lastClosedBarTime;
+   bool hasBaseline;
+};
+BarCloseState g_barCloseStates[]; // symbol index * BAR_TIMEFRAME_COUNT + timeframe index
+bool g_barBaselinePending = true;
+datetime g_barBaselineTime = 0;
 
 // ========== 可视化桥接 ==========
 datetime g_lastVisualBridgePollTime = 0;
@@ -266,6 +297,61 @@ string BuildAISymbolsJson()
    }
    json = json + "]";
    return json;
+}
+
+string StrategicTimeframeName()
+{
+   if(StrategicTimeframe == Strategic_H4) return "H4";
+   if(StrategicTimeframe == Strategic_D1) return "D1";
+   return "H1";
+}
+
+string PatrolTimeframeName()
+{
+   if(PatrolTimeframe == Patrol_M5) return "M5";
+   if(PatrolTimeframe == Patrol_M30) return "M30";
+   return "M15";
+}
+
+string BuildAITimeframesJson()
+{
+   return "\"strategic_timeframe\":\"" + StrategicTimeframeName() +
+          "\",\"patrol_timeframe\":\"" + PatrolTimeframeName() + "\"";
+}
+
+bool InitBarCloseTracking()
+{
+   int stateCount = g_symbolCount * BAR_TIMEFRAME_COUNT;
+   if(ArrayResize(g_barCloseStates, stateCount) != stateCount)
+   {
+      Print("无法初始化 K 线收线状态");
+      return false;
+   }
+   for(int i = 0; i < stateCount; i++)
+   {
+      g_barCloseStates[i].lastClosedBarTime = 0;
+      g_barCloseStates[i].hasBaseline = false;
+   }
+   g_barBaselinePending = true;
+
+   for(int t = 0; t < BAR_TIMEFRAME_COUNT; t++)
+      g_barCloseEnabled[t] = false;
+
+   string tokens[];
+   int count = StringSplit(BarCloseTriggerTimeframes, ',', tokens);
+   for(int i = 0; i < count; i++)
+   {
+      string name = tokens[i];
+      StringTrimLeft(name);
+      StringTrimRight(name);
+      StringToUpper(name);
+      for(int t = 0; t < BAR_TIMEFRAME_COUNT; t++)
+      {
+         if(name == g_barTimeframeNames[t])
+            g_barCloseEnabled[t] = true;
+      }
+   }
+   return true;
 }
 
 // 获取经纪商品种名称（加后缀）
@@ -927,6 +1013,9 @@ int OnInit()
       return INIT_FAILED;
    }
 
+   if(!InitBarCloseTracking())
+      return INIT_FAILED;
+
    Print("交易品种(", g_symbolCount, "):");
    for(int s = 0; s < g_symbolCount; s++)
    {
@@ -1052,7 +1141,27 @@ int OnInit()
       Print("✅ 注册成功，初始数据(心跳/持仓/K线)将由 OnTick 分批发送...");
    }
 
+   if(!EventSetTimer(1))
+      Print("无法启动 K 线连接状态计时器: ", GetLastError());
    return INIT_SUCCEEDED;
+}
+
+//+------------------------------------------------------------------+
+void OnDeinit(const int reason)
+{
+   EventKillTimer();
+}
+
+// OnTick stops during broker outages; keep the reconnect baseline latched.
+void OnTimer()
+{
+   if(!TerminalInfoInteger(TERMINAL_CONNECTED))
+   {
+      g_barBaselinePending = true;
+      return;
+   }
+   if(gbRegistered && gbConnected && g_initBatchStep == 4)
+      SendBarUpdates(TimeCurrent(), false);
 }
 
 //+------------------------------------------------------------------+
@@ -1068,8 +1177,7 @@ void OnTick()
    }
 
    // ========== 初始化分批发送：每个 tick 推进一步 ==========
-   // step 1 → SendHeartbeat；step 2 → SendPositions；step 3 → SendAllBars；step 4 → 完成
-   // 任意一步失败会在下一个 tick 重试（因为 g_initBatchStep 不会推进到 4）
+   // step 1 → SendHeartbeat；step 2 → SendPositions；step 3 → 历史 K 线和收线基线；step 4 → 完成
    if(gbRegistered && g_initBatchStep > 0 && g_initBatchStep < 4)
    {
       if(g_initBatchStep == 1)
@@ -1084,10 +1192,8 @@ void OnTick()
       }
       else if(g_initBatchStep == 3)
       {
-         SendAllBars();
+         SendBarUpdates(now, true);
          g_initBatchStep = 4;
-         lastBarTime = now;
-         Print("✅ 初始数据发送完成");
       }
       return;
    }
@@ -1117,11 +1223,8 @@ void OnTick()
    if(gbRegistered)
       PollVisualBridge();
 
-   if(gbRegistered && now - lastBarTime >= BarInterval)
-   {
-      SendAllBars();
-      lastBarTime = now;
-   }
+   if(gbRegistered && g_initBatchStep == 4)
+      SendBarUpdates(now, false);
 
    // 每 5 分钟上报一次已平仓成交（绩效追踪）
    if(gbRegistered && now - lastHistoryTime >= 300)
@@ -1183,10 +1286,10 @@ bool RegisterAccount()
       "\"range\":\"range\","
       "\"momentum_scalp\":\"momentum_scalp\""
       "},"
-      "\"ai_symbols\":%s"
+      "\"ai_symbols\":%s,%s"
       "}",
       AccountID, g_symbols[0], PullbackMagic, broker, server, name, type, currency, leverage,
-      MaxDailyLoss, (EnableSpread ? "true" : "false"), aiSymbolsJson
+      MaxDailyLoss, (EnableSpread ? "true" : "false"), aiSymbolsJson, BuildAITimeframesJson()
    );
 
    string resp = HttpPost("/register", json);
@@ -1215,7 +1318,7 @@ void SendHeartbeat()
    string aiSymbolsJson = BuildAISymbolsJson();
 
    int pullbackPos = 0, breakoutPos = 0, divergencePos = 0;
-   int pyramidPos = 0, counterPos = 0, rangePos = 0, momentumScalpPos = 0, scaleInPos = 0;
+   int pyramidPos = 0, counterPos = 0, rangePos = 0, momentumScalpPos = 0;
 
    for(int i = 0; i < PositionsTotal(); i++)
    {
@@ -1233,7 +1336,6 @@ void SendHeartbeat()
       else if(m == CounterMagic) counterPos++;
       else if(m == RangeMagic) rangePos++;
       else if(m == MomentumScalpMagic) momentumScalpPos++;
-      else if(m == ScaleInMagic) scaleInPos++;
    }
 
    string json = StringFormat(
@@ -1260,7 +1362,7 @@ void SendHeartbeat()
       "\"range\":{\"enabled\":%s,\"magic\":%d,\"positions\":%d},"
       "\"momentum_scalp\":{\"enabled\":%s,\"magic\":%d,\"positions\":%d}"
       "},"
-      "\"ai_symbols\":%s"
+      "\"ai_symbols\":%s,%s"
       "}",
       AccountID, g_symbols[0], PullbackMagic,
       AccountInfoDouble(ACCOUNT_BALANCE),
@@ -1280,8 +1382,7 @@ void SendHeartbeat()
       (EnableCounter ? "true" : "false"), CounterMagic, counterPos,
       (EnableRange ? "true" : "false"), RangeMagic, rangePos,
       (EnableMomentumScalp ? "true" : "false"), MomentumScalpMagic, momentumScalpPos,
-      aiSymbolsJson,
-      (EnableScaleIn ? "true" : "false"), ScaleInMagic, scaleInPos
+      aiSymbolsJson, BuildAITimeframesJson()
    );
 
    HttpPost("/heartbeat", json);
@@ -1366,53 +1467,116 @@ void SendTick()
 }
 
 //+------------------------------------------------------------------+
-// 发送所有 K 线数据
+// K 线历史上传；仅在稳定的实时序列检测到新收线时附带事件。
 //+------------------------------------------------------------------+
-void SendAllBars()
+void SendBars(int symbolIndex, int timeframeIndex, bool historyDue)
 {
-   string tf_names[] = {"M1","M5","M15","M30","H1","H4","D1"};
-   ENUM_TIMEFRAMES tf_periods[] = {PERIOD_M1,PERIOD_M5,PERIOD_M15,PERIOD_M30,PERIOD_H1,PERIOD_H4,PERIOD_D1};
-
-   for(int s = 0; s < g_symbolCount; s++)
-   {
-      for(int t = 0; t < 7; t++)
-      {
-         SendBars(g_symbols[s], tf_names[t], tf_periods[t]);
-      }
-   }
-}
-
-//+------------------------------------------------------------------+
-void SendBars(string baseSymbol, string tf_str, ENUM_TIMEFRAMES tf_period)
-{
+   string baseSymbol = g_symbols[symbolIndex];
    string brokerSym = GetBrokerSymbol(baseSymbol);
-   string bars = "";
-   for(int i = BarCount - 1; i >= 0; i--)
+   ENUM_TIMEFRAMES tf = g_barPeriods[timeframeIndex];
+   int stateIndex = symbolIndex * BAR_TIMEFRAME_COUNT + timeframeIndex;
+   datetime previous = g_barCloseStates[stateIndex].lastClosedBarTime;
+   datetime closedBarTime = iTime(brokerSym, tf, 1);
+
+   // Missing or backwards history must re-establish a baseline, without lowering the watermark.
+   if(closedBarTime <= 0 || closedBarTime < previous)
+      g_barCloseStates[stateIndex].hasBaseline = false;
+   bool seed = !g_barCloseStates[stateIndex].hasBaseline && closedBarTime > 0 && closedBarTime >= previous;
+   bool closeCandidate = g_barCloseEnabled[timeframeIndex] && !g_barBaselinePending &&
+                         g_barCloseStates[stateIndex].hasBaseline && closedBarTime > previous;
+   if(!historyDue && !seed && !closeCandidate)
+      return;
+
+   // Copy one oldest-first snapshot. Even BarCount=1 needs two bars to verify a close event.
+   MqlRates rates[];
+   int count = BarCount < 2 ? 2 : BarCount;
+   int copied = CopyRates(brokerSym, tf, 0, count, rates);
+   if(copied <= 0)
+      return;
+
+   bool exactClose = closedBarTime > 0 && copied >= 2 && rates[copied - 2].time == closedBarTime &&
+                     rates[copied - 1].time > closedBarTime;
+   // A series may catch up after reconnect; never emit for a bar already closed at rebaselining.
+   bool barCloseEvent = closeCandidate && exactClose && rates[copied - 1].time > g_barBaselineTime;
+   if(barCloseEvent && !TerminalInfoInteger(TERMINAL_CONNECTED))
    {
-      datetime t = iTime(brokerSym, tf_period, i);
-      if(t == 0)
+      g_barBaselinePending = true;
+      barCloseEvent = false;
+   }
+   if(exactClose && closedBarTime >= previous)
+   {
+      // Consume the observation before posting: failed/ambiguous event requests are not replayed.
+      g_barCloseStates[stateIndex].lastClosedBarTime = closedBarTime;
+      g_barCloseStates[stateIndex].hasBaseline = true;
+   }
+   if(!historyDue && !exactClose)
+      return;
+
+   int uploadCount = barCloseEvent ? count : BarCount;
+   if(uploadCount <= 0)
+      return;
+   string bars = "";
+   for(int i = (copied > uploadCount ? copied - uploadCount : 0); i < copied; i++)
+   {
+      if(rates[i].time <= 0)
          continue;
-
-      double o = iOpen(brokerSym, tf_period, i);
-      double h = iHigh(brokerSym, tf_period, i);
-      double l = iLow(brokerSym, tf_period, i);
-      double c = iClose(brokerSym, tf_period, i);
-      long   v = iVolume(brokerSym, tf_period, i);
-
       if(bars != "") bars += ",";
+      // Keep the legacy broker-clock iTime value, not a UTC conversion with today's offset.
       bars += StringFormat(
-         "{\"time\":%d,\"open\":%.5f,\"high\":%.5f,\"low\":%.5f,\"close\":%.5f,\"volume\":%d}",
-         (int)t, o, h, l, c, (int)v
+         "{\"time\":%I64d,\"open\":%.5f,\"high\":%.5f,\"low\":%.5f,\"close\":%.5f,\"volume\":%I64d}",
+         (long)rates[i].time, rates[i].open, rates[i].high, rates[i].low, rates[i].close, rates[i].tick_volume
       );
    }
 
-   string json = "{\"account_id\":\"" + AccountID +
-                 "\",\"symbol\":\"" + baseSymbol +
+   string json = "{\"account_id\":\"" + JsonSafeText(AccountID) +
+                 "\",\"symbol\":\"" + JsonSafeText(baseSymbol) +
                  "\",\"magic\":" + IntegerToString(PullbackMagic) +
-                 ",\"timeframe\":\"" + tf_str +
-                 "\",\"bars\":[" + bars + "]}";
+                 ",\"timeframe\":\"" + g_barTimeframeNames[timeframeIndex] + "\"," + BuildAITimeframesJson();
+   if(barCloseEvent)
+      json += ",\"bar_close_event\":true,\"closed_bar_time\":" + IntegerToString((long)closedBarTime);
+   else
+      json += ",\"bar_close_event\":false";
+   json += ",\"bars\":[" + bars + "]}";
 
-   HttpPost("/bars", json);
+   HttpPost("/bars", json, !barCloseEvent);
+}
+
+void SendBarUpdates(datetime now, bool initialBatch)
+{
+   if(!gbConnected || !TerminalInfoInteger(TERMINAL_CONNECTED))
+   {
+      g_barBaselinePending = true;
+      return;
+   }
+
+   bool rebaseline = initialBatch || g_barBaselinePending;
+   bool historyDue = rebaseline || now < lastBarTime || now - lastBarTime >= BarInterval;
+   if(rebaseline)
+   {
+      g_barBaselinePending = false;
+      g_barBaselineTime = now;
+      for(int i = 0; i < ArraySize(g_barCloseStates); i++)
+         g_barCloseStates[i].hasBaseline = false;
+   }
+   if(historyDue)
+      lastBarTime = now;
+
+   for(int s = 0; s < g_symbolCount && gbConnected; s++)
+   {
+      // Only one bar stream per configured base symbol, even if listed twice.
+      bool duplicate = false;
+      for(int prior = 0; prior < s && !duplicate; prior++)
+         duplicate = (g_symbols[prior] == g_symbols[s]);
+      if(duplicate)
+         continue;
+
+      // Report higher-timeframe closes first when periods close on the same tick.
+      for(int t = BAR_TIMEFRAME_COUNT - 1; t >= 0 && gbConnected; t--)
+      {
+         if(historyDue || g_barCloseEnabled[t])
+            SendBars(s, t, historyDue);
+      }
+   }
 }
 
 //+------------------------------------------------------------------+
@@ -3052,7 +3216,7 @@ void ReportResult(string cmd_id, string result, long ticket, string error)
 // ============================================================
 // HTTP POST 请求
 // ============================================================
-string HttpPost(string path, string data)
+string HttpPost(string path, string data, bool allowRetry = true)
 {
    string url = ServerURL + path;
 
@@ -3068,17 +3232,15 @@ string HttpPost(string path, string data)
    int timeout = httpTimeout;
 
    int code = WebRequest("POST", url, headers, timeout, post_data, result_data, result_headers);
-   if(code >= 200 && code < 300)
+   bool interrupted = code < 0 || code >= 500;
+   if(allowRetry && (code < 200 || code >= 300))
    {
-      gbConnected = true;
-      lastSuccessTime = TimeCurrent();
-      failCount = 0;
-      return CharArrayToString(result_data);
+      result_headers = "";
+      code = WebRequest("POST", url, headers, timeout, post_data, result_data, result_headers);
+      interrupted = interrupted || code < 0 || code >= 500;
    }
-
-   // 第一次失败，立即重试一次（不再 Sleep，避免阻塞图表线程；若仍失败由调用方下一 tick 再试）
-   result_headers = "";
-   code = WebRequest("POST", url, headers, timeout, post_data, result_data, result_headers);
+   if(interrupted)
+      g_barBaselinePending = true;
 
    if(code >= 200 && code < 300)
    {
@@ -3092,9 +3254,9 @@ string HttpPost(string path, string data)
    if(failCount >= 3 && gbConnected)
    {
       gbConnected = false;
+      g_barBaselinePending = true;
       Print("⚠️ GB Server 断连 | 失败次数：", failCount, " | 路径：", path);
    }
-
    return "";
 }
 

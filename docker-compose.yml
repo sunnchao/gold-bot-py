@@ -1,8 +1,8 @@
 # 默认拉取 GHCR 发布镜像。本地构建使用：
 # docker compose -f docker-compose.yml -f docker-compose.build.yml up --build
 #
-# 日常更新只拉取自家镜像（backend/frontend 常变，infra 镜像固定版本）：
-#   docker compose pull backend frontend && docker compose up -d
+# 日常更新只拉取自家镜像（backend/frontend/pi-runtime 常变，infra 镜像固定版本）：
+#   docker compose pull backend frontend pi-runtime && docker compose up -d
 # 不要用裸 `docker compose pull`，它会把 redis/prometheus/grafana 也全拉一遍。
 services:
   backend:
@@ -23,12 +23,23 @@ services:
       GB_REDIS_URL: redis://gold-bot-redis:6379
       REDIS_URL: redis://gold-bot-redis:6379
       GOLDBOT_API_URL: http://gold-bot-backend:8000
-      LLM_API_KEY: sk-d38DUi1xUI4UMtfMDkV6kKeUgsYANNMoNxcIIBStDf3NL7k4
-      LLM_MODEL: kimi-k3.1-pro
+      PI_RUNTIME_URL: http://pi-runtime:3000
+      PI_RUNTIME_SHARED_SECRET: ${PI_RUNTIME_SHARED_SECRET:-}
+      GB_AI_ARCHITECTURE_MODE: ${GB_AI_ARCHITECTURE_MODE:-dual_layer}
+      GB_DEFAULT_STRATEGIC_TIMEFRAME: ${GB_DEFAULT_STRATEGIC_TIMEFRAME:-H1}
+      GB_DEFAULT_PATROL_TIMEFRAME: ${GB_DEFAULT_PATROL_TIMEFRAME:-M15}
+      GB_BAR_CLOSE_STRICT: ${GB_BAR_CLOSE_STRICT:-true}
+      GB_PATROL_PREFILTER_ENABLED: ${GB_PATROL_PREFILTER_ENABLED:-true}
+      GB_PATROL_ZONE_BUFFER: ${GB_PATROL_ZONE_BUFFER:-20.0}
     ports:
       - "127.0.0.1:8881:8000"
     volumes:
       - ./data:/code/data
+    depends_on:
+      redis:
+        condition: service_healthy
+      pi-runtime:
+        condition: service_healthy
     healthcheck:
       test:
         [
@@ -43,7 +54,46 @@ services:
       retries: 3
     restart: unless-stopped
     networks:
-      - 1panel-network
+      1panel-network: {}
+      pi-runtime-net:
+        aliases:
+          - backend
+
+  pi-runtime:
+    image: ${GOLDBOT_PI_RUNTIME_IMAGE:-ghcr.io/sunnchao/gold-bot-py-pi-runtime:latest}
+    pull_policy: always
+    container_name: gold-bot-pi-runtime
+    env_file:
+      - .env
+    environment:
+      TZ: Asia/Shanghai
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://api-eo.wochirou.com/v1}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-kimi-k3.1-pro}
+      LLM_SPECIALIST_MODEL: ${LLM_SPECIALIST_MODEL:-deepseek-v4.1-flash}
+      LLM_FALLBACK_MODEL: ${LLM_FALLBACK_MODEL:-kimi-k3.1-pro}
+      PI_CALLBACK_BASE_URL: http://backend:8000
+      PI_RUNTIME_SHARED_SECRET: ${PI_RUNTIME_SHARED_SECRET:-}
+      PI_RUNTIME_HOST: 0.0.0.0
+      PI_RUNTIME_PORT: 3000
+      LLM_ENABLE_PROMPT_CACHING: ${LLM_ENABLE_PROMPT_CACHING:-false}
+    expose:
+      - "3000"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3000/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+    restart: unless-stopped
+    networks:
+      - pi-runtime-net
 
   frontend:
     image: ${GOLDBOT_FRONTEND_IMAGE:-ghcr.io/sunnchao/gold-bot-py-frontend:latest}
@@ -125,3 +175,5 @@ volumes:
 networks:
   1panel-network:
     external: true
+  pi-runtime-net:
+    driver: bridge

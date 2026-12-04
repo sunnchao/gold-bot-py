@@ -91,9 +91,12 @@ def _sqlalchemy_asyncpg_url(dsn: str) -> str:
 
 def _postgres_migration_statements(migration: Migration) -> list[str]:
     sql = migration.sql
-    if migration.version in {5, 11}:
+    # AUTOINCREMENT → BIGSERIAL (strategy_memory_logs id column is version 16)
+    if migration.version in {5, 11, 16}:
         sql = sql.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "BIGSERIAL PRIMARY KEY")
     if migration.version in {8, 9, 10}:
         sql = sql.replace("ADD COLUMN ", "ADD COLUMN IF NOT EXISTS ")
+    # SQLite partial-index WHERE clause is PG-compatible; no rewrite needed.
+    # SQLite REAL → PG DOUBLE PRECISION is semantically equivalent; no rewrite needed.
     uncommented = "\n".join(line for line in sql.splitlines() if not line.lstrip().startswith("--"))
     return [statement.strip() for statement in uncommented.split(";") if statement.strip()]

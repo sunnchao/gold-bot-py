@@ -1066,6 +1066,39 @@ class SqliteEaStore:
             )
             await conn.commit()
 
+    async def list_closed_trades(self, account_id_: str, limit: int = 50) -> list[EaRecord]:
+        async with self._connect() as conn:
+            result = await conn.execute(
+                text(
+                    """
+                    SELECT account_id, ticket, magic, symbol, strategy, side,
+                           open_price, close_price, lots, profit, open_time, close_time, duration_min
+                    FROM closed_trades
+                    WHERE account_id = :account
+                    ORDER BY close_time DESC, ticket DESC
+                    LIMIT :lim
+                    """
+                ),
+                {"account": account_id_, "lim": max(1, int(limit))},
+            )
+            rows = result.fetchall()
+        keys = (
+            "account_id",
+            "ticket",
+            "magic",
+            "symbol",
+            "strategy",
+            "side",
+            "open_price",
+            "close_price",
+            "lots",
+            "profit",
+            "open_time",
+            "close_time",
+            "duration_min",
+        )
+        return [dict(zip(keys, row, strict=False)) for row in rows]
+
     async def get_closed_trade_stats(self, account_id_: str) -> list[EaRecord]:
         async with self._connect() as conn:
             rows = await self._rows(
@@ -1133,6 +1166,455 @@ class SqliteEaStore:
                 {"account": account_id_, "utc_date": utc_date, "equity": equity},
             )
             await conn.commit()
+
+    # ------------------------------------------------------- market_bars(Spec §3.2)
+    async def upsert_market_bars(
+        self, account_id_: str, symbol: str, timeframe: str, bars: list[EaRecord]
+    ) -> int:
+        import time as _time
+
+        from backend.persistence.strategy_support import normalize_market_bars
+
+        sym = symbol.strip().upper()
+        tf = timeframe.strip().upper()
+        async with self._connect() as conn:
+            for sec, record in normalize_market_bars(bars or []).items():
+                payload = record.get("payload_json", "{}")
+                await conn.execute(
+                    text(
+                        """
+                        INSERT INTO market_bars
+                          (account_id, symbol, timeframe, bar_time, open, high, low, close,
+                           volume, payload_json, updated_at)
+                        VALUES (:account, :symbol, :tf, :bar_time, :open, :high, :low,
+                                :close, :volume, :payload_json, :updated_at)
+                        ON CONFLICT(account_id, symbol, timeframe, bar_time) DO UPDATE SET
+                          open = excluded.open, high = excluded.high, low = excluded.low,
+                          close = excluded.close, volume = excluded.volume,
+                          payload_json = excluded.payload_json, updated_at = excluded.updated_at
+                        """
+                    ),
+                    {
+                        "account": account_id_,
+                        "symbol": sym,
+                        "tf": tf,
+                        "bar_time": sec,
+                        "open": record["open"],
+                        "high": record["high"],
+                        "low": record["low"],
+                        "close": record["close"],
+                        "volume": record["volume"],
+                        "payload_json": payload if isinstance(payload, str) else "{}",
+                        "updated_at": current_timestamp(),
+                    },
+                )
+            await self._prune_market_bars(conn, account_id_, sym, tf, int(_time.time()))
+            await conn.commit()
+        count_row = None
+        async with self._connect() as conn:
+            result = await conn.execute(
+                text(
+                    "SELECT COUNT(*) FROM market_bars "
+                    "WHERE account_id = :account AND symbol = :symbol AND timeframe = :tf"
+                ),
+                {"account": account_id_, "symbol": sym, "tf": tf},
+            )
+            count_row = result.fetchone()
+        return int(count_row[0]) if count_row else 0
+
+    async def _prune_market_bars(
+        self, conn: AsyncConnection, account: str, symbol: str, tf: str, now_sec: int
+    ) -> None:
+        """滚动留存:早于 7 天 且 不在最新 1000 根内的记录删除;超 10080 硬上限裁最旧。"""
+        floor_7d = now_sec - 7 * 86400
+        # 超绝对上限:保留最新 10080 根
+        await conn.execute(
+            text(
+                """
+                DELETE FROM market_bars
+                WHERE account_id = :account AND symbol = :symbol AND timeframe = :tf
+                  AND bar_time <= (
+                    SELECT MIN(bar_time) FROM (
+                      SELECT bar_time FROM market_bars
+                      WHERE account_id = :account AND symbol = :symbol AND timeframe = :tf
+                      ORDER BY bar_time DESC LIMIT 10080 OFFSET 10079
+                    )
+                  )
+                """
+            ),
+            {"account": account, "symbol": symbol, "tf": tf},
+        )
+        # 7 天 + 保底 1000 根
+        await conn.execute(
+            text(
+                """
+                DELETE FROM market_bars
+                WHERE account_id = :account AND symbol = :symbol AND timeframe = :tf
+                  AND bar_time < :floor
+                  AND bar_time NOT IN (
+                    SELECT bar_time FROM market_bars
+                    WHERE account_id = :account AND symbol = :symbol AND timeframe = :tf
+                    ORDER BY bar_time DESC LIMIT 1000
+                  )
+                """
+            ),
+            {"account": account, "symbol": symbol, "tf": tf, "floor": floor_7d},
+        )
+
+    async def get_market_bars(
+        self, account_id_: str, symbol: str, timeframe: str, limit: int | None = None
+    ) -> list[EaRecord]:
+        sym = symbol.strip().upper()
+        tf = timeframe.strip().upper()
+        query = (
+            "SELECT bar_time, open, high, low, close, volume, payload_json "
+            "FROM market_bars WHERE account_id = :account AND symbol = :symbol "
+            "AND timeframe = :tf ORDER BY bar_time DESC"
+        )
+        if limit is not None:
+            query += " LIMIT :lim"
+        async with self._connect() as conn:
+            result = await conn.execute(
+                text(query),
+                {"account": account_id_, "symbol": sym, "tf": tf, "lim": limit},
+            )
+            rows = result.fetchall()
+        out: list[EaRecord] = []
+        for row in rows:
+            out.append(
+                {
+                    "bar_time": int(row[0]),
+                    "open": float(row[1]),
+                    "high": float(row[2]),
+                    "low": float(row[3]),
+                    "close": float(row[4]),
+                    "volume": int(row[5]),
+                    "payload_json": row[6] if row[6] else "{}",
+                }
+            )
+        return out
+
+    # ------------------------------------------------------- strategy_plans(Spec §5.1)
+    _PLAN_FIELDS = (
+        "plan_id", "account_id", "symbol", "timeframe", "bar_time", "status", "bias",
+        "confidence", "entry_zone_low", "entry_zone_high", "allowed_order_types",
+        "stop_loss", "take_profit_1", "take_profit_2", "invalidation_price",
+        "sl_basis", "tp_basis", "max_orders", "orders_placed", "active_tickets",
+        "expires_at", "plan_payload_json", "created_at", "updated_at",
+    )
+
+    _UPSERT_PLAN_SQL = """
+        INSERT INTO strategy_plans
+          (plan_id, account_id, symbol, timeframe, bar_time, status, bias,
+           confidence, entry_zone_low, entry_zone_high, allowed_order_types,
+           stop_loss, take_profit_1, take_profit_2, invalidation_price,
+           sl_basis, tp_basis, max_orders, orders_placed, active_tickets,
+           expires_at, plan_payload_json, created_at, updated_at)
+        VALUES (:plan_id, :account, :symbol, :timeframe, :bar_time, :status, :bias,
+                :confidence, :zone_low, :zone_high, :allowed, :stop_loss, :tp1, :tp2,
+                :invalidation, :sl_basis, :tp_basis, :max_orders, :orders_placed,
+                :active_tickets, :expires_at, :payload_json, :created_at, :updated_at)
+        ON CONFLICT(plan_id) DO UPDATE SET
+          status = excluded.status,
+          bias = excluded.bias,
+          confidence = excluded.confidence,
+          entry_zone_low = excluded.entry_zone_low,
+          entry_zone_high = excluded.entry_zone_high,
+          allowed_order_types = excluded.allowed_order_types,
+          stop_loss = excluded.stop_loss,
+          take_profit_1 = excluded.take_profit_1,
+          take_profit_2 = excluded.take_profit_2,
+          invalidation_price = excluded.invalidation_price,
+          sl_basis = excluded.sl_basis,
+          tp_basis = excluded.tp_basis,
+          orders_placed = excluded.orders_placed,
+          active_tickets = excluded.active_tickets,
+          expires_at = excluded.expires_at,
+          plan_payload_json = excluded.plan_payload_json,
+          updated_at = excluded.updated_at
+    """
+
+    @staticmethod
+    def _strategy_plan_params(plan: EaRecord) -> dict[str, Any]:
+        import json as _json
+
+        from backend.persistence.strategy_support import compute_plan_expires_at
+
+        stored = dict(plan)
+        account = str(stored.get("account_id", "")).strip().upper()
+        symbol = str(stored.get("symbol", "")).strip().upper()
+        status = str(stored.get("status", "active")).strip().lower()
+        timeframe = str(stored.get("timeframe", "H1")).strip().upper() or "H1"
+        bar_time = int(stored.get("bar_time", 0) or 0)
+        expires = stored.get("expires_at")
+        if not expires:
+            expires_val = compute_plan_expires_at(timeframe, bar_time)
+        else:
+            try:
+                expires_val = int(expires)
+            except (TypeError, ValueError):
+                expires_val = compute_plan_expires_at(timeframe, bar_time)
+
+        serialized: dict[str, str] = {}
+        for field in ("allowed_order_types", "active_tickets"):
+            value = stored.get(field, [])
+            serialized[field] = _json.dumps(value) if isinstance(value, list) else str(value or "[]")
+        raw_payload = stored.get("plan_payload_json", "{}")
+        payload_json = (
+            _json.dumps(raw_payload, ensure_ascii=False)
+            if isinstance(raw_payload, dict)
+            else str(raw_payload or "{}")
+        )
+        now_ts = current_timestamp()
+        return {
+            "plan_id": stored.get("plan_id"),
+            "account": account,
+            "symbol": symbol,
+            "timeframe": timeframe,
+            "bar_time": bar_time,
+            "status": status,
+            "bias": str(stored.get("bias", "hold")).strip().lower(),
+            "confidence": int(stored.get("confidence", 0) or 0),
+            "zone_low": float(stored.get("entry_zone_low", 0) or 0),
+            "zone_high": float(stored.get("entry_zone_high", 0) or 0),
+            "allowed": serialized["allowed_order_types"],
+            "stop_loss": stored.get("stop_loss"),
+            "tp1": stored.get("take_profit_1"),
+            "tp2": stored.get("take_profit_2"),
+            "invalidation": stored.get("invalidation_price"),
+            "sl_basis": str(stored.get("sl_basis", "") or ""),
+            "tp_basis": str(stored.get("tp_basis", "") or ""),
+            "max_orders": int(stored.get("max_orders", 1) or 1),
+            "orders_placed": int(stored.get("orders_placed", 0) or 0),
+            "active_tickets": serialized["active_tickets"],
+            "expires_at": expires_val,
+            "payload_json": payload_json,
+            "created_at": str(stored.get("created_at") or now_ts),
+            "updated_at": now_ts,
+        }
+
+    async def save_strategy_plan(self, plan: EaRecord) -> None:
+        params = self._strategy_plan_params(plan)
+        async with self._connect() as conn:
+            await conn.execute(text(self._UPSERT_PLAN_SQL), params)
+            await conn.commit()
+
+    async def supersede_and_save_strategy_plan(self, plan: EaRecord) -> list[EaRecord]:
+        """同一事务内将同 (account_id, symbol) 旧非终态剧本置 superseded 并写入新剧本。"""
+        params = self._strategy_plan_params(plan)
+        params["status"] = str(plan.get("status", "active") or "active").strip().lower()
+        async with self._connect() as conn:
+            existing = await conn.execute(
+                text(
+                    "SELECT * FROM strategy_plans WHERE account_id = :account AND symbol = :symbol "
+                    "AND status IN ('active', 'refreshing') AND plan_id != :plan_id"
+                ),
+                {
+                    "account": params["account"],
+                    "symbol": params["symbol"],
+                    "plan_id": params["plan_id"],
+                },
+            )
+            superseded_rows = [self._plan_from_row(row) for row in existing.fetchall()]
+            if superseded_rows:
+                await conn.execute(
+                    text(
+                        "UPDATE strategy_plans SET status = 'superseded', updated_at = :updated "
+                        "WHERE account_id = :account AND symbol = :symbol "
+                        "AND status IN ('active', 'refreshing') AND plan_id != :plan_id"
+                    ),
+                    {
+                        "updated": params["updated_at"],
+                        "account": params["account"],
+                        "symbol": params["symbol"],
+                        "plan_id": params["plan_id"],
+                    },
+                )
+            await conn.execute(text(self._UPSERT_PLAN_SQL), params)
+            await conn.commit()
+        return superseded_rows
+
+    async def get_active_plan(self, account_id_: str, symbol: str) -> EaRecord | None:
+        import time as _time
+
+        async with self._connect() as conn:
+            result = await conn.execute(
+                text(
+                    "SELECT * FROM strategy_plans WHERE account_id = :account AND symbol = :symbol "
+                    "AND status IN ('active', 'refreshing') AND expires_at > :now "
+                    "ORDER BY bar_time DESC LIMIT 1"
+                ),
+                {
+                    "account": account_id_.strip().upper(),
+                    "symbol": symbol.strip().upper(),
+                    "now": int(_time.time()),
+                },
+            )
+            row = result.fetchone()
+        return self._plan_from_row(row) if row is not None else None
+
+    async def get_strategy_plan(self, plan_id: str) -> EaRecord | None:
+        async with self._connect() as conn:
+            result = await conn.execute(
+                text("SELECT * FROM strategy_plans WHERE plan_id = :plan_id"),
+                {"plan_id": plan_id},
+            )
+            row = result.fetchone()
+        return self._plan_from_row(row) if row is not None else None
+
+    @staticmethod
+    def _plan_from_row(row: Any) -> EaRecord:
+        import json as _json
+
+        if row is None:
+            return {}
+        cols = row._mapping.keys() if hasattr(row, "_mapping") else range(len(row))
+        if not isinstance(cols, (list, tuple)) and not hasattr(row, "_mapping"):
+            cols = [c[0] for c in row.cursor_description]  # pragma: no cover
+        mapping = row._mapping if hasattr(row, "_mapping") else dict(zip(cols, row, strict=False))
+        plan: EaRecord = {}
+        for key, value in dict(mapping).items():
+            if key in ("allowed_order_types", "active_tickets"):
+                try:
+                    parsed = _json.loads(value) if value else []
+                    plan[key] = parsed if isinstance(parsed, list) else []
+                except (TypeError, ValueError):
+                    plan[key] = []
+            elif key == "plan_payload_json":
+                try:
+                    parsed = _json.loads(value) if value else {}
+                    plan[key] = parsed if isinstance(parsed, dict) else {}
+                except (TypeError, ValueError):
+                    plan[key] = {}
+            else:
+                plan[key] = value
+        return plan
+
+    async def update_strategy_plan_status(self, plan_id: str, status: str) -> None:
+        async with self._connect() as conn:
+            await conn.execute(
+                text(
+                    "UPDATE strategy_plans SET status = :status, updated_at = :updated "
+                    "WHERE plan_id = :plan_id"
+                ),
+                {"status": status.strip().lower(), "updated": current_timestamp(), "plan_id": plan_id},
+            )
+            await conn.commit()
+
+    async def update_strategy_plan_execution(
+        self,
+        plan_id: str,
+        *,
+        active_tickets: list[int] | None = None,
+        orders_placed: int | None = None,
+        status: str | None = None,
+    ) -> EaRecord | None:
+        import json as _json
+
+        clauses = ["updated_at = :updated"]
+        params: dict[str, Any] = {"updated": current_timestamp(), "plan_id": plan_id}
+        if active_tickets is not None:
+            deduped = list(dict.fromkeys(int(t) for t in active_tickets if int(t) > 0))
+            clauses.append("active_tickets = :active_tickets")
+            params["active_tickets"] = _json.dumps(deduped)
+        if orders_placed is not None:
+            clauses.append("orders_placed = :orders_placed")
+            params["orders_placed"] = max(0, int(orders_placed))
+        if status is not None:
+            clauses.append("status = :status")
+            params["status"] = status.strip().lower()
+
+        async with self._connect() as conn:
+            await conn.execute(
+                text(f"UPDATE strategy_plans SET {', '.join(clauses)} WHERE plan_id = :plan_id"),
+                params,
+            )
+            await conn.commit()
+            result = await conn.execute(
+                text("SELECT * FROM strategy_plans WHERE plan_id = :plan_id"),
+                {"plan_id": plan_id},
+            )
+            row = result.fetchone()
+        return self._plan_from_row(row) if row is not None else None
+
+    async def cas_increment_orders_placed(self, plan_id: str) -> bool:
+        async with self._connect() as conn:
+            result = await conn.execute(
+                text(
+                    "UPDATE strategy_plans SET orders_placed = orders_placed + 1, "
+                    "updated_at = :updated "
+                    "WHERE plan_id = :plan_id AND status = 'active' "
+                    "AND orders_placed < max_orders"
+                ),
+                {"updated": current_timestamp(), "plan_id": plan_id},
+            )
+            await conn.commit()
+            return result.rowcount == 1
+
+    # ------------------------------------------------------- 刷新屏障(Spec §4.2)
+    _plan_refreshing: dict[str, float] = {}
+
+    async def set_plan_refreshing(self, account_id_: str, symbol: str, ttl_seconds: int = 600) -> None:
+        import time as _time
+
+        from backend.persistence.strategy_support import refreshing_key
+
+        type(self)._plan_refreshing[refreshing_key(account_id_, symbol)] = (
+            _time.monotonic() + ttl_seconds
+        )
+
+    async def is_plan_refreshing(self, account_id_: str, symbol: str) -> bool:
+        import time as _time
+
+        from backend.persistence.strategy_support import refreshing_key
+
+        expires = type(self)._plan_refreshing.get(refreshing_key(account_id_, symbol))
+        return expires is not None and expires > _time.monotonic()
+
+    async def clear_plan_refreshing(self, account_id_: str, symbol: str) -> None:
+        from backend.persistence.strategy_support import refreshing_key
+
+        type(self)._plan_refreshing.pop(refreshing_key(account_id_, symbol), None)
+
+    # ------------------------------------------------------- strategy_memory_logs(Spec §5.2)
+    async def save_strategy_memory_log(self, log: EaRecord) -> None:
+        async with self._connect() as conn:
+            await conn.execute(
+                text(
+                    "INSERT INTO strategy_memory_logs "
+                    "(account_id, symbol, plan_id, event_type, summary, created_at) "
+                    "VALUES (:account, :symbol, :plan_id, :event_type, :summary, :created_at)"
+                ),
+                {
+                    "account": str(log.get("account_id", "")).strip().upper(),
+                    "symbol": str(log.get("symbol", "")).strip().upper(),
+                    "plan_id": log.get("plan_id"),
+                    "event_type": log.get("event_type", "strategic_review"),
+                    "summary": log.get("summary", ""),
+                    "created_at": log.get("created_at") or current_timestamp(),
+                },
+            )
+            await conn.commit()
+
+    async def get_recent_memory_logs(
+        self, account_id_: str, symbol: str, limit: int = 6
+    ) -> list[EaRecord]:
+        async with self._connect() as conn:
+            result = await conn.execute(
+                text(
+                    "SELECT id, account_id, symbol, plan_id, event_type, summary, created_at "
+                    "FROM strategy_memory_logs WHERE account_id = :account AND symbol = :symbol "
+                    "ORDER BY created_at DESC, id DESC LIMIT :lim"
+                ),
+                {
+                    "account": account_id_.strip().upper(),
+                    "symbol": symbol.strip().upper(),
+                    "lim": limit,
+                },
+            )
+            rows = result.fetchall()
+        keys = ("id", "account_id", "symbol", "plan_id", "event_type", "summary", "created_at")
+        return [dict(zip(keys, row, strict=False)) for row in rows]
 
     async def close(self) -> None:
         await self._engine.dispose()
