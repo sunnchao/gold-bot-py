@@ -1,0 +1,121 @@
+import { Agent } from '@earendil-works/pi-agent-core';
+import { isObject, STRATEGIC_MODEL } from './completion.mjs';
+
+const readTools = [
+  ['get_market_structure', 'market-context', 'Read the closed market structure and named candidate levels.'],
+  ['get_strategy_memory', 'memory', 'Read recent reviews and trade outcomes.'],
+  ['get_live_state', 'live-state', 'Read current exposure, pending orders and economic event windows.'],
+  ['run_technical_specialist', 'specialists/technical', 'Request technical analysis.'],
+  ['run_sr_specialist', 'specialists/sr', 'Request support and resistance analysis.'],
+  ['run_risk_specialist', 'specialists/risk', 'Request a read-only risk assessment.'],
+  ['run_arbitration_specialist', 'specialists/arbitration', 'Request an assessment of conflicting structures.'],
+];
+
+const submission = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['bias', 'confidence', 'summary'],
+  properties: {
+    bias: { enum: ['buy', 'sell', 'hold'] },
+    confidence: { type: 'integer', minimum: 0, maximum: 100 },
+    summary: { type: 'string', minLength: 1, maxLength: 300 },
+    entry_zone_low: { type: 'number' },
+    entry_zone_high: { type: 'number' },
+    stop_loss: { type: 'number' },
+    take_profit_1: { type: 'number' },
+    take_profit_2: { type: 'number' },
+    invalidation_price: { type: 'number' },
+    allowed_order_types: { type: 'array', items: { enum: ['MARKET', 'BUY_LIMIT', 'SELL_LIMIT', 'BUY_STOP', 'SELL_STOP'] } },
+    sl_basis: { type: 'string', description: 'Candidate structure ID and its quoted price.' },
+    tp_basis: { type: 'string', description: 'Candidate structure IDs and quoted prices for both targets.' },
+    conditions: { type: 'string', description: 'Closed-candle confirmations and invalidation conditions.' },
+  },
+};
+
+const systemPrompt = `You review a single symbol and never place, modify or cancel orders.
+Read market structure and live exposure before proposing a directional plan. The specialist tools can run in parallel.
+Use absolute prices supported by the market structure IDs. Quote the ID and its exact price for each stop or target basis.
+A stop must lie beyond the referenced structure. The two targets must match candidate structural levels.
+Never derive SL or TP from ATR, fixed points, percentages or rounding. At the midpoint and the worst entry edge,
+TP1 must achieve at least 1.0R and TP2 at least 1.5R. Propose hold when there is no valid setup.
+Submit with submit_strategy_plan. If Python rejects it, correct the proposal or submit hold. Use the submit tool on its own.`;
+
+export function validStrategicRequest(body) {
+  const fields = ['account_id', 'symbol', 'timeframe', 'bar_time', 'run_id', 'prompt'];
+  return fields.every(key => Object.hasOwn(body, key)) && Object.keys(body).length === fields.length
+    && typeof body.account_id === 'string' && body.account_id.length > 0 && body.account_id.length <= 128
+    && typeof body.symbol === 'string' && body.symbol.length > 0 && body.symbol.length <= 32
+    && ['H1', 'H4', 'D1'].includes(body.timeframe)
+    && Number.isSafeInteger(body.bar_time) && body.bar_time > 0
+    && typeof body.run_id === 'string' && /^[\w-]{1,128}$/.test(body.run_id)
+    && typeof body.prompt === 'string' && body.prompt.length > 0;
+}
+
+export async function strategic(gateway, body, { callbackBaseUrl, sharedSecret, callbackFetch, maxTurns }, signal) {
+  const { prompt, ...scope } = body;
+  let approvedPlan;
+  let turns = 0;
+  let stopReason;
+
+  async function callBackend(path, input, toolSignal) {
+    const callbackSignal = toolSignal ? AbortSignal.any([signal, toolSignal]) : signal;
+    const response = await callbackFetch(new URL(`/_internal/pi/${path}`, callbackBaseUrl), {
+      method: 'POST', redirect: 'error', signal: callbackSignal,
+      headers: { 'content-type': 'application/json', 'x-pi-runtime-secret': sharedSecret },
+      body: JSON.stringify({ ...scope, input }),
+    });
+    callbackSignal.throwIfAborted();
+    if (!response.ok && response.status !== 422) throw new Error('Python callback unavailable');
+    return response.json();
+  }
+
+  const tools = readTools.map(([name, path, description]) => ({
+    name, label: name, description,
+    parameters: { type: 'object', properties: {}, additionalProperties: false },
+    async execute(_id, input, toolSignal) {
+      const result = await callBackend(path, input, toolSignal);
+      return { content: [{ type: 'text', text: JSON.stringify(result) }], details: result };
+    },
+  }));
+  tools.push({
+    name: 'submit_strategy_plan', label: 'Submit strategy plan',
+    description: 'Validate one strategic plan. Returns actionable validation errors or terminates with the accepted plan.',
+    parameters: submission,
+    executionMode: 'sequential',
+    async execute(_id, input, toolSignal) {
+      if (approvedPlan) throw new Error('Plan already approved');
+      const result = await callBackend('submit-strategy-plan', input, toolSignal);
+      if (result?.passed !== true || result.terminate !== true || !isObject(result.plan)) {
+        const error = typeof result?.error === 'string' ? result.error.slice(0, 500) : 'Python declined the plan';
+        throw new Error(error);
+      }
+      approvedPlan = result.plan;
+      return { content: [{ type: 'text', text: 'Plan approved' }], details: result.plan, terminate: true };
+    },
+  });
+
+  const agent = new Agent({
+    initialState: { model: gateway.model(STRATEGIC_MODEL), systemPrompt, thinkingLevel: 'max', tools },
+    toolExecution: 'parallel',
+    identity: { attribution: null },
+    streamFn: (model, context, options) => gateway.stream(model, context, {
+      ...options, signal: options?.signal ? AbortSignal.any([signal, options.signal]) : signal,
+    }),
+    finishTurn({ message }) {
+      turns += 1;
+      stopReason = message.stopReason;
+      return { action: approvedPlan || turns >= maxTurns ? 'end' : 'continue' };
+    },
+  });
+
+  const abort = () => agent.abort();
+  signal.throwIfAborted();
+  signal.addEventListener('abort', abort, { once: true });
+  try {
+    await agent.prompt(prompt);
+    signal.throwIfAborted();
+    return { plan: approvedPlan, stopReason };
+  } finally {
+    signal.removeEventListener('abort', abort);
+  }
+}

@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 import time
 from collections.abc import Callable
@@ -42,7 +43,7 @@ from backend.observability.metrics import default_metrics_registry, metrics_text
 from backend.observability.metrics_middleware import create_http_metrics_middleware
 from backend.observability.sse import event_stream_headers, format_sse_frame
 from backend.persistence.store import EaStore
-from backend.services.bar_close import BarCloseEventService
+from backend.services.bar_close import BarCloseEventService, BarCloseRouter
 from backend.shared_contracts import EA_COMPAT_ENDPOINTS, is_ea_compat_endpoint
 
 __all__ = ["create_api_app", "to_fastapi_response"]
@@ -129,7 +130,8 @@ def create_api_app(options: dict) -> FastAPI:
       store, now_unix, now_iso, valid_tokens, token_accounts, admin_tokens,
       release_root, log, metrics, http_metrics, alerts, discord, feishu,
       on_bars_saved, on_bar_closed, llm_analysis_trigger, technical_analysis_trigger,
-      on_positions_saved, on_order_result, events, idle_timeout
+      on_positions_saved, on_order_result, on_trades_saved, internal_router, events, idle_timeout,
+      ai_architecture_mode, bar_close_strict, bar_close_events
     """
     store: EaStore = options.get("store") or _require_store(options)
     now_unix: Callable[[], int] = options.get("now_unix") or _now_unix_default
@@ -190,12 +192,46 @@ def create_api_app(options: dict) -> FastAPI:
         ) -> None:
             await scheduler.enqueue_analysis(account_id, symbol, timeframe)
 
-    bar_close_events = options.get("bar_close_events") or BarCloseEventService(
-        store,
-        llm_trigger=options.get("llm_analysis_trigger"),
-        technical_trigger=technical_analysis_trigger,
-    )
-    on_bar_closed = options.get("on_bar_closed") or bar_close_events.dispatch
+    architecture_mode = str(
+        options.get("ai_architecture_mode") or os.environ.get("GB_AI_ARCHITECTURE_MODE", "dual_layer")
+    ).strip().lower()
+    if architecture_mode not in {"dual_layer", "legacy_single_layer"}:
+        raise ValueError("ai_architecture_mode must be dual_layer or legacy_single_layer")
+
+    supplied_bar_close_events = options.get("bar_close_events")
+    if supplied_bar_close_events is not None:
+        bar_close_events = supplied_bar_close_events
+    elif architecture_mode == "legacy_single_layer":
+        legacy_tf = str(
+            options.get("legacy_patrol_timeframe") or options.get("patrol_timeframe")
+            or os.environ.get("GB_DEFAULT_PATROL_TIMEFRAME", "M15")
+        ).strip().upper()
+        if legacy_tf not in {"M5", "M15", "M30"}:
+            raise ValueError("legacy_patrol_timeframe must be M5, M15 or M30")
+        bar_close_events = BarCloseEventService(
+            store,
+            llm_trigger=options.get("llm_analysis_trigger"),
+            technical_trigger=technical_analysis_trigger,
+            trigger_timeframe=legacy_tf,
+        )
+    else:
+        bar_close_events = None
+
+    on_bar_closed = options.get("on_bar_closed")
+    if on_bar_closed is None and isinstance(bar_close_events, BarCloseRouter):
+
+        async def on_bar_closed(account_id: str, symbol: str, timeframe: str, bar_time: str) -> None:
+            await bar_close_events.dispatch(account_id, symbol, timeframe, bar_time, bar_close_event=True)
+
+    elif on_bar_closed is None and bar_close_events is not None:
+        on_bar_closed = bar_close_events.dispatch
+
+    strict_option = options.get("bar_close_strict")
+    if strict_option is None and "bar_close_compatibility" in options:
+        strict_option = not bool(options["bar_close_compatibility"])
+    if strict_option is None:
+        strict_option = os.environ.get("GB_BAR_CLOSE_STRICT", "true").strip().lower() not in {"0", "false", "no"}
+    bar_close_compatibility = not bool(strict_option)
 
     on_positions_saved = options.get("on_positions_saved")
 
@@ -233,8 +269,11 @@ def create_api_app(options: dict) -> FastAPI:
     app.state.on_bars_saved = on_bars_saved
     app.state.on_bar_closed = on_bar_closed
     app.state.bar_close_events = bar_close_events
+    app.state.bar_close_compatibility = bar_close_compatibility
+    app.state.ai_architecture_mode = architecture_mode
     app.state.on_positions_saved = on_positions_saved
     app.state.on_order_result = on_order_result_impl
+    app.state.on_trades_saved = options.get("on_trades_saved")
     app.state.command_lifecycle = command_lifecycle
     app.state.shadow = shadow
     app.state.scheduler = scheduler
@@ -249,6 +288,12 @@ def create_api_app(options: dict) -> FastAPI:
     # 因此先注册服务端点,再注册 EA 全方法路由与单段 POST 兜底。
     _register_service_endpoints(app)
     _register_ea_endpoints(app)
+    internal_router = options.get("internal_router")
+    if internal_router is not None:
+        for route in internal_router.routes:
+            if hasattr(route, "include_in_schema"):
+                route.include_in_schema = False
+        app.include_router(internal_router)
     _register_admin_api(app)
     _register_dashboard_and_not_found(app)
     return app
@@ -328,6 +373,7 @@ def _register_ea_endpoints(app: FastAPI) -> None:
                     "on_bar_closed": app.state.on_bar_closed,
                     "on_positions_saved": app.state.on_positions_saved,
                     "on_order_result": app.state.on_order_result,
+                    "bar_close_compatibility": app.state.bar_close_compatibility,
                 },
                 {
                     "string_field_or_empty": _string_field_or_empty,
@@ -572,6 +618,7 @@ def _register_service_endpoints(app: FastAPI) -> None:
             }
         )
 
+    @app.post("/api/api/trade_history")
     @app.post("/api/trade_history")
     async def trade_history(request: Request) -> Response:
         token_guard = require_route_token_js(app.state, request)
@@ -581,7 +628,9 @@ def _register_service_endpoints(app: FastAPI) -> None:
             body: Any = json.loads(await _raw_body(request) or "{}")
         except ValueError:
             return JSONResponse(content={"status": "ERROR", "message": "invalid JSON"}, status_code=400)
-        return _translate(await handle_trade_history(body, app.state.store, app.state.metrics))
+        return _translate(
+            await handle_trade_history(body, app.state.store, app.state.metrics, app.state.on_trades_saved)
+        )
 
     @app.get("/shadow/metrics")
     @app.get("/shadow/qualification")

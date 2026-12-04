@@ -10,6 +10,7 @@ from backend.api.app import create_api_app
 from backend.core.config import load_gold_bot_env
 from backend.core.database import create_store_from_env, ensure_store_schema
 from backend.notifications import FeishuNotifier
+from backend.services.strategy.runtime import DualLayerRuntime, create_dual_layer_runtime
 
 
 class HealthResponse(BaseModel):
@@ -23,26 +24,52 @@ agent_env = dict(os.environ)
 agent_token = (agent_env.get("GOLDBOT_API_TOKEN") or runtime_env.GB_ADMIN_TOKEN).strip()
 if agent_token:
     agent_env["GOLDBOT_API_TOKEN"] = agent_token
-agent_workflow = create_agent_workflow(agent_env)
+if runtime_env.GB_REDIS_URL and "GB_REDIS_URL" not in agent_env:
+    agent_env["GB_REDIS_URL"] = runtime_env.GB_REDIS_URL
 
+feishu_notifier = FeishuNotifier(
+    webhook_url=runtime_env.GB_FEISHU_WEBHOOK_URL,
+    secret=runtime_env.GB_FEISHU_SECRET,
+    log=print,
+)
+architecture_mode = (
+    agent_env.get("GB_AI_ARCHITECTURE_MODE", "dual_layer").strip().lower() or "dual_layer"
+)
 
-async def trigger_llm_analysis(account_id: str, symbol: str, timeframe: str, bar_time: str) -> None:
-    await agent_workflow.run(
-        account_id,
-        [symbol],
-        {"triggerTimeframe": timeframe, "barCloseTime": bar_time},
-    )
-
-
+dual_runtime: DualLayerRuntime | None = None
 app_options: dict[str, object] = {
     "store": store,
-    "llm_analysis_trigger": trigger_llm_analysis,
-    "feishu": FeishuNotifier(
-        webhook_url=runtime_env.GB_FEISHU_WEBHOOK_URL,
-        secret=runtime_env.GB_FEISHU_SECRET,
-        log=print,
-    ),
+    "feishu": feishu_notifier,
+    "ai_architecture_mode": architecture_mode,
 }
+
+if architecture_mode == "dual_layer":
+    dual_runtime = create_dual_layer_runtime(
+        store=store,
+        env=agent_env,
+        feishu=feishu_notifier,
+    )
+    app_options.update(
+        {
+            "bar_close_events": dual_runtime.router,
+            "internal_router": dual_runtime.internal_router,
+            "on_trades_saved": dual_runtime.on_trades_saved,
+        }
+    )
+else:
+    agent_workflow = create_agent_workflow(agent_env)
+
+    async def trigger_llm_analysis(
+        account_id: str, symbol: str, timeframe: str, bar_time: str
+    ) -> None:
+        await agent_workflow.run(
+            account_id,
+            [symbol],
+            {"triggerTimeframe": timeframe, "barCloseTime": bar_time},
+        )
+
+    app_options["llm_analysis_trigger"] = trigger_llm_analysis
+
 if agent_token:
     app_options.update(
         {
@@ -51,12 +78,25 @@ if agent_token:
             "admin_tokens": {agent_token},
         }
     )
+
 app = create_api_app(app_options)
+if dual_runtime is not None:
+    dual_runtime.bind_app(app)
 
 
 @app.on_event("startup")
 async def initialize_persistence() -> None:
     await ensure_store_schema(store)
+    if dual_runtime is not None:
+        await dual_runtime.startup()
+
+
+@app.on_event("shutdown")
+async def shutdown_runtime() -> None:
+    if dual_runtime is not None:
+        await dual_runtime.shutdown()
+    await store.close()
+
 
 app.add_middleware(
     CORSMiddleware,

@@ -1,4 +1,4 @@
-# 两个镜像都消费 frontend/dist，构建前先产出静态资源：
+# 镜像构建前先产出前端静态资源：
 #   (cd frontend && npm ci && npm run build)
 services:
   backend:
@@ -6,6 +6,13 @@ services:
       context: .
       dockerfile: backend/Dockerfile
     image: gold-bot-backend:local
+    pull_policy: build
+
+  pi-runtime:
+    build:
+      context: .
+      dockerfile: pi-runtime/Dockerfile
+    image: gold-bot-pi-runtime:local
     pull_policy: build
 
   frontend:

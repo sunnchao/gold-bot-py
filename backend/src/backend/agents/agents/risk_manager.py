@@ -55,9 +55,6 @@ Given technical analysis, account data and market data, produce a structured MAR
 - Typical price range: {profile['price_range_hint']}
 - Volatility: {profile['volatility_level']}
 - 1 pip = {profile['pip_value']}
-- Suggested SL: {profile['sl_atr_multiplier']}× ATR
-- Suggested TP: {profile['tp_atr_multiplier']}× ATR
-
 ## CRITICAL OUTPUT RULES
 1. Output structured MARKDOWN text using ## RISK section header and - Key: Value format.
 2. NEVER wrap output in ```code blocks```. Do NOT output JSON.
@@ -88,7 +85,7 @@ CRITICAL: Before outputting ANY price value, you MUST verify it matches the ACTU
 - Add On: true | false
 
 ## RISK CALCULATION GUIDELINES
-- suggestedSL should be placed below the nearest support (for long) or above nearest resistance (for short), with an ATR buffer
+- suggestedSL should be placed below the nearest support (for long) or above nearest resistance (for short), outside the valid structure
 - CRITICAL: For a LONG position, suggestedSL MUST be BELOW the current price. For a SHORT position, suggestedSL MUST be ABOVE the current price.
 - suggestedTP should target the next significant resistance (for long) or support (for short)
 - maxPositionSize should ensure that a stop-loss hit does not exceed 2% of account equity
@@ -128,14 +125,12 @@ def build_semi_static_data(
 
 Instrument: {profile['name']} ({profile['symbol']})
 Volatility: {profile['volatility_level']}
-Suggested SL: {profile['sl_atr_multiplier']}x ATR
-Suggested TP: {profile['tp_atr_multiplier']}x ATR
 
 Technical Analysis Structure:
 {stable_stringify(technical) if technical else 'Unavailable'}
 
 Risk Rules Reference:
-- suggestedSL below nearest support (long) or above nearest resistance (short), with ATR buffer
+- suggestedSL below nearest support (long) or above nearest resistance (short), outside the valid structure
 - suggestedTP targets next significant resistance (long) or support (short)
 - maxPositionSize: stop-loss hit <= 2% of account equity
 - Risk/reward ratio >= 1:2

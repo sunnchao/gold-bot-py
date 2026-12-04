@@ -51,6 +51,24 @@ async def test_requires_valid_token() -> None:
     assert response.json() == {"status": "ERROR", "message": "invalid token"}
 
 
+async def test_api_api_history_alias_and_callback_once_per_saved_account() -> None:
+    calls: list[str] = []
+
+    async def on_trades_saved(account_id: str) -> None:
+        calls.append(account_id)
+
+    client = make_app(on_trades_saved=on_trades_saved)
+    response = client.post(
+        "/api/api/trade_history",
+        json=[sample_trade(), sample_trade(ticket=91002)],
+        headers=headers(),
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "OK", "saved": 2}
+    assert calls == [ACCOUNT_ID]
+
+
 async def test_saves_trade_and_derives_strategy_duration() -> None:
     client, store = await make_app_with_store()
     response = client.post("/api/trade_history", json=[sample_trade()], headers=headers())

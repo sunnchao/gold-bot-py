@@ -1,4 +1,4 @@
-"""Production composition for the in-process LangGraph analysis workflow."""
+"""Composition for the single-layer legacy analysis workflow."""
 
 from __future__ import annotations
 

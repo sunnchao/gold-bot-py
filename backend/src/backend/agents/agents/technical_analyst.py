@@ -54,8 +54,6 @@ Given raw market data and computed indicators, produce a JSON TechnicalAnalysis 
 - Typical price range: {profile['price_range_hint']}
 - Volatility: {profile['volatility_level']}
 - 1 pip = {profile['pip_value']}
-- Suggested SL: {profile['sl_atr_multiplier']}× ATR
-- Suggested TP: {profile['tp_atr_multiplier']}× ATR
 - Volume data reliable: {profile['volume_reliable']}
 
 ## CRITICAL: PRICE VALIDATION

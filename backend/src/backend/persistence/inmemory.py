@@ -39,6 +39,11 @@ from backend.persistence.records import (
     StoredCommand,
 )
 from backend.persistence.store import EaStore
+from backend.persistence.strategy_support import (
+    compute_plan_expires_at,
+    normalize_market_bars,
+    refreshing_key,
+)
 
 SnapshotKey = tuple[str, str, str, str]  # (kind, account_id, symbol, timeframe)
 
@@ -62,6 +67,12 @@ class InMemoryEaStore(EaStore):
         self._closed_trades: list[EaRecord] = []
         self._daily_equities: dict[str, float] = {}
         self._bar_close_events: set[tuple[str, str, str, str]] = set()
+        self._market_bars: dict[tuple[str, str, str], dict[int, EaRecord]] = {}
+        self._strategy_plans: dict[str, EaRecord] = {}
+        self._strategy_plans_seq: list[str] = []
+        self._strategy_memory_logs: list[EaRecord] = []
+        self._plan_refreshing: dict[str, float] = {}  # key → expires_at (monotonic)
+        self._next_memory_log_id = 1
         self._next_decision_event_id = 1
         self._next_pending_signal_id = 1
 
@@ -509,6 +520,18 @@ class InMemoryEaStore(EaStore):
                 return
         self._closed_trades.append({**payload})
 
+    async def list_closed_trades(self, account_id_: str, limit: int = 50) -> list[EaRecord]:
+        matched = [
+            clone_record(t)
+            for t in self._closed_trades
+            if t.get("account_id") == account_id_
+        ]
+        matched.sort(
+            key=lambda t: (str(t.get("close_time", "")), int(t.get("ticket", 0) or 0)),
+            reverse=True,
+        )
+        return matched[: max(1, int(limit))]
+
     async def get_closed_trade_stats(self, account_id_: str) -> list[EaRecord]:
         return build_closed_trade_stats(t for t in self._closed_trades if t.get("account_id") == account_id_)
 
@@ -519,6 +542,253 @@ class InMemoryEaStore(EaStore):
         key = f"{account_id_}|{utc_date}"
         if key not in self._daily_equities:
             self._daily_equities[key] = equity
+
+    # ------------------------------------------------------- market_bars(Spec §3.2)
+    def _bars_key(self, account: str, symbol: str, timeframe: str) -> tuple[str, str, str]:
+        return (account, symbol.strip().upper(), timeframe.strip().upper())
+
+    async def upsert_market_bars(
+        self, account_id_: str, symbol: str, timeframe: str, bars: list[EaRecord]
+    ) -> int:
+        import time as _time
+
+        key = self._bars_key(account_id_, symbol, timeframe)
+        series = self._market_bars.setdefault(key, {})
+        # 层 1+2:时间戳归一 + 批内去重(后者覆盖前者)
+        for sec, record in normalize_market_bars(bars or []).items():
+            stored = dict(record)
+            if "payload_json" not in stored:
+                stored["payload_json"] = "{}"
+            series[sec] = stored  # 层 3:UPSERT 覆盖
+        self._prune_market_bars(key, int(_time.time()))
+        return len(series)
+
+    def _prune_market_bars(self, key: tuple[str, str, str], now_sec: int) -> None:
+        series = self._market_bars.get(key)
+        if not series:
+            return
+        floor_7d = now_sec - 7 * 86400
+        ranked = sorted(series.keys(), reverse=True)
+        keep_top1000 = set(ranked[:1000])
+        keep_cap = set(ranked[:10080])
+        for sec in ranked:
+            if sec not in keep_cap:
+                del series[sec]  # 超绝对上限的最旧记录
+            elif sec < floor_7d and sec not in keep_top1000:
+                del series[sec]  # 早于 7 天且不在最新 1000 根内
+
+    async def get_market_bars(
+        self, account_id_: str, symbol: str, timeframe: str, limit: int | None = None
+    ) -> list[EaRecord]:
+        key = self._bars_key(account_id_, symbol, timeframe)
+        series = self._market_bars.get(key, {})
+        ranked = sorted(series.keys(), reverse=True)
+        if limit is not None:
+            ranked = ranked[:limit]
+        return [clone_record(series[sec]) for sec in ranked]
+
+    # ------------------------------------------------------- strategy_plans(Spec §5.1)
+    def _normalize_plan_for_store(self, plan: EaRecord) -> EaRecord:
+        import json as _json
+
+        stored = clone_record(plan)
+        account = str(stored.get("account_id", "")).strip().upper()
+        symbol = str(stored.get("symbol", "")).strip().upper()
+        stored["account_id"] = account
+        stored["symbol"] = symbol
+        stored["timeframe"] = str(stored.get("timeframe", "H1")).strip().upper() or "H1"
+        stored["status"] = str(stored.get("status", "active")).strip().lower()
+        stored["bias"] = str(stored.get("bias", "hold")).strip().lower()
+        bar_time = int(stored.get("bar_time", 0) or 0)
+        if not stored.get("expires_at"):
+            stored["expires_at"] = compute_plan_expires_at(stored["timeframe"], bar_time)
+        else:
+            try:
+                stored["expires_at"] = int(stored["expires_at"])
+            except (TypeError, ValueError):
+                stored["expires_at"] = compute_plan_expires_at(stored["timeframe"], bar_time)
+
+        for field in ("allowed_order_types", "active_tickets"):
+            value = stored.get(field, [])
+            if isinstance(value, str):
+                try:
+                    parsed = _json.loads(value)
+                    stored[field] = parsed if isinstance(parsed, list) else []
+                except (TypeError, ValueError):
+                    stored[field] = []
+            elif isinstance(value, list):
+                stored[field] = list(value)
+            else:
+                stored[field] = []
+        raw_payload = stored.get("plan_payload_json", {})
+        if isinstance(raw_payload, str):
+            try:
+                parsed_payload = _json.loads(raw_payload)
+                stored["plan_payload_json"] = parsed_payload if isinstance(parsed_payload, dict) else {}
+            except (TypeError, ValueError):
+                stored["plan_payload_json"] = {}
+        elif not isinstance(raw_payload, dict):
+            stored["plan_payload_json"] = {}
+
+        if "max_orders" not in stored or stored["max_orders"] is None:
+            stored["max_orders"] = 1
+        stored.setdefault("orders_placed", 0)
+        stored.setdefault("created_at", current_timestamp())
+        stored["updated_at"] = current_timestamp()
+        return stored
+
+    async def save_strategy_plan(self, plan: EaRecord) -> None:
+        stored = self._normalize_plan_for_store(plan)
+        account = stored["account_id"]
+        symbol = stored["symbol"]
+        status = stored["status"]
+        # 单活硬约束:同 (account, symbol) 只允许一份 active/refreshing
+        if status in ("active", "refreshing"):
+            for other_id, other in self._strategy_plans.items():
+                if (
+                    other_id != stored.get("plan_id")
+                    and other.get("account_id") == account
+                    and other.get("symbol") == symbol
+                    and str(other.get("status")).lower() in ("active", "refreshing")
+                ):
+                    raise ValueError(
+                        f"single-active constraint violated: plan {other_id} still "
+                        f"{other.get('status')} for {account}/{symbol}"
+                    )
+        plan_id = stored["plan_id"]
+        if plan_id not in self._strategy_plans:
+            self._strategy_plans_seq.append(plan_id)
+        self._strategy_plans[plan_id] = stored
+
+    async def supersede_and_save_strategy_plan(self, plan: EaRecord) -> list[EaRecord]:
+        stored = self._normalize_plan_for_store(plan)
+        account = stored["account_id"]
+        symbol = stored["symbol"]
+        plan_id = stored["plan_id"]
+        superseded: list[EaRecord] = []
+        for other_id, other in self._strategy_plans.items():
+            if (
+                other_id != plan_id
+                and other.get("account_id") == account
+                and other.get("symbol") == symbol
+                and str(other.get("status")).lower() in ("active", "refreshing")
+            ):
+                superseded.append(clone_record(other))
+                other["status"] = "superseded"
+                other["updated_at"] = stored["updated_at"]
+        if plan_id not in self._strategy_plans:
+            self._strategy_plans_seq.append(plan_id)
+        self._strategy_plans[plan_id] = stored
+        return superseded
+
+    async def get_active_plan(self, account_id_: str, symbol: str) -> EaRecord | None:
+        import time as _time
+
+        account = account_id_.strip().upper()
+        sym = symbol.strip().upper()
+        now_sec = int(_time.time())
+        best: EaRecord | None = None
+        for plan in self._strategy_plans.values():
+            if plan.get("account_id") != account or plan.get("symbol") != sym:
+                continue
+            if str(plan.get("status")).lower() not in ("active", "refreshing"):
+                continue
+            try:
+                expires = int(plan.get("expires_at", 0) or 0)
+            except (TypeError, ValueError):
+                expires = 0
+            if expires <= now_sec:
+                continue
+            if best is None or int(plan.get("bar_time", 0) or 0) > int(best.get("bar_time", 0) or 0):
+                best = plan
+        return clone_record(best) if best is not None else None
+
+    async def get_strategy_plan(self, plan_id: str) -> EaRecord | None:
+        plan = self._strategy_plans.get(plan_id)
+        return clone_record(plan) if plan is not None else None
+
+    async def update_strategy_plan_status(self, plan_id: str, status: str) -> None:
+        plan = self._strategy_plans.get(plan_id)
+        if plan is None:
+            return
+        plan["status"] = status.strip().lower()
+        plan["updated_at"] = current_timestamp()
+
+    async def update_strategy_plan_execution(
+        self,
+        plan_id: str,
+        *,
+        active_tickets: list[int] | None = None,
+        orders_placed: int | None = None,
+        status: str | None = None,
+    ) -> EaRecord | None:
+        plan = self._strategy_plans.get(plan_id)
+        if plan is None:
+            return None
+        if active_tickets is not None:
+            plan["active_tickets"] = list(dict.fromkeys(int(t) for t in active_tickets if int(t) > 0))
+        if orders_placed is not None:
+            plan["orders_placed"] = max(0, int(orders_placed))
+        if status is not None:
+            plan["status"] = status.strip().lower()
+        plan["updated_at"] = current_timestamp()
+        return clone_record(plan)
+
+    async def cas_increment_orders_placed(self, plan_id: str) -> bool:
+        """DB CAS:orders_placed + 1 当且仅当仍 < max_orders。"""
+        plan = self._strategy_plans.get(plan_id)
+        if plan is None:
+            return False
+        current = int(plan.get("orders_placed", 0) or 0)
+        maximum = int(plan.get("max_orders", 1) or 1)
+        if current >= maximum:
+            return False
+        if str(plan.get("status")).lower() != "active":
+            return False
+        plan["orders_placed"] = current + 1
+        return True
+
+    # ------------------------------------------------------- 刷新屏障(Spec §4.2)
+    async def set_plan_refreshing(self, account_id_: str, symbol: str, ttl_seconds: int = 600) -> None:
+        import time as _time
+
+        self._plan_refreshing[refreshing_key(account_id_, symbol)] = _time.monotonic() + ttl_seconds
+
+    async def is_plan_refreshing(self, account_id_: str, symbol: str) -> bool:
+        import time as _time
+
+        expires = self._plan_refreshing.get(refreshing_key(account_id_, symbol))
+        return expires is not None and expires > _time.monotonic()
+
+    async def clear_plan_refreshing(self, account_id_: str, symbol: str) -> None:
+        self._plan_refreshing.pop(refreshing_key(account_id_, symbol), None)
+
+    # ------------------------------------------------------- strategy_memory_logs(Spec §5.2)
+    async def save_strategy_memory_log(self, log: EaRecord) -> None:
+        import time as _time
+
+        entry = clone_record(log)
+        entry.setdefault("id", self._next_memory_log_id)
+        self._next_memory_log_id += 1
+        entry.setdefault(
+            "created_at",
+            _time.strftime("%Y-%m-%dT%H:%M:%SZ", _time.gmtime(_time.time())),
+        )
+        self._strategy_memory_logs.append(entry)
+
+    async def get_recent_memory_logs(
+        self, account_id_: str, symbol: str, limit: int = 6
+    ) -> list[EaRecord]:
+        account = account_id_.strip().upper()
+        sym = symbol.strip().upper()
+        matched = [
+            clone_record(entry)
+            for entry in self._strategy_memory_logs
+            if str(entry.get("account_id", "")).upper() == account
+            and str(entry.get("symbol", "")).upper() == sym
+        ]
+        matched.sort(key=lambda e: str(e.get("created_at", "")), reverse=True)
+        return matched[:limit]
 
     async def close(self) -> None:
         return None

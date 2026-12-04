@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import logging
 import math
 import re
 from collections.abc import Callable
@@ -18,6 +19,7 @@ from backend.api.middleware.auth import (
     extract_auth_token,
 )
 from backend.persistence.store import EaStore
+from backend.persistence.strategy_support import normalize_bar_time
 
 __all__ = [
     "DEFAULT_STRATEGY_MAPPING",
@@ -260,9 +262,27 @@ def filter_positions_for_symbol(symbol: str, positions: list[dict]) -> list[dict
 
 def normalize_register_payload(body: dict) -> str | None:
     if has_invalid_optional_string(
-        body, ["broker", "server_name", "account_name", "account_type", "currency"]
+        body,
+        [
+            "broker",
+            "server_name",
+            "account_name",
+            "account_type",
+            "currency",
+            "strategic_timeframe",
+            "patrol_timeframe",
+        ],
     ):
         return "invalid JSON"
+    for field, allowed in (
+        ("strategic_timeframe", {"H1", "H4", "D1"}),
+        ("patrol_timeframe", {"M5", "M15", "M30"}),
+    ):
+        if body.get(field) is not None:
+            value = body[field].strip().upper()
+            if value not in allowed:
+                return "invalid JSON"
+            body[field] = value
     leverage = body.get("leverage")
     if leverage is not None and (not isinstance(leverage, int) or isinstance(leverage, bool)):
         return "invalid JSON"
@@ -284,8 +304,17 @@ def normalize_heartbeat_payload(body: dict) -> str | None:
         body, ["balance", "equity", "margin", "free_margin", "max_spread", "max_daily_loss"]
     ):
         return "invalid JSON"
-    if has_invalid_optional_string(body, ["server_time"]):
+    if has_invalid_optional_string(body, ["server_time", "strategic_timeframe", "patrol_timeframe"]):
         return "invalid JSON"
+    for field, allowed in (
+        ("strategic_timeframe", {"H1", "H4", "D1"}),
+        ("patrol_timeframe", {"M5", "M15", "M30"}),
+    ):
+        if body.get(field) is not None:
+            value = body[field].strip().upper()
+            if value not in allowed:
+                return "invalid JSON"
+            body[field] = value
     if has_invalid_optional_boolean(body, ["market_open", "is_trade_allowed"]):
         return "invalid JSON"
     body["connected"] = True
@@ -315,6 +344,12 @@ _BAR_NUMBER_FIELDS = [
 def normalize_bars_payload(body: dict) -> str | None:
     if has_invalid_optional_string(body, ["symbol", "timeframe"]):
         return "invalid JSON"
+    if has_invalid_optional_boolean(body, ["bar_close_event"]):
+        return "invalid JSON"
+    if has_invalid_optional_integer(body, ["closed_bar_time"]):
+        return "invalid JSON"
+    if body.get("closed_bar_time") is not None and body["closed_bar_time"] <= 0:
+        return "invalid JSON"
     if body.get("bars") is None:
         body["bars"] = []
         return None
@@ -335,12 +370,44 @@ def normalize_bars_payload(body: dict) -> str | None:
         if time_value is None:
             continue
         if isinstance(time_value, str):
+            if time_value.strip():
+                try:
+                    _bar_time_seconds(time_value)
+                except (OverflowError, TypeError, ValueError):
+                    return "invalid JSON"
             continue
         if isinstance(time_value, int) and not isinstance(time_value, bool):
             bar["time"] = str(abs(time_value)) if time_value < 0 else str(time_value)
             continue
         return "invalid JSON"
     return None
+
+
+def _bar_time_seconds(value: Any) -> int:
+    if isinstance(value, str):
+        dotted = re.fullmatch(r"(\d{4})\.(\d{2})\.(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?", value.strip())
+        if dotted is not None:
+            parsed = datetime.strptime(value.strip(), "%Y.%m.%d %H:%M:%S" if dotted.group(6) else "%Y.%m.%d %H:%M")
+            return int(parsed.replace(tzinfo=UTC).timestamp())
+    return normalize_bar_time(value)
+
+
+async def _preserve_timeframe_config(store: EaStore, payload: dict, source: str) -> None:
+    """Keep the registered strategic/patrol periods across sparse EA lifecycle reports."""
+    registration = await store.get_registration(string_field_or_empty(payload, "account_id"))
+    defaults = {"strategic_timeframe": "H1", "patrol_timeframe": "M15"}
+    allowed = {"strategic_timeframe": {"H1", "H4", "D1"}, "patrol_timeframe": {"M5", "M15", "M30"}}
+    saved = dict(registration or {})
+    for field, allowed_values in allowed.items():
+        incoming = payload.get(field)
+        previous = str(saved.get(field) or "").strip().upper()
+        value = incoming if isinstance(incoming, str) and incoming in allowed_values else previous
+        if value not in allowed_values:
+            value = defaults[field]
+        payload[field] = value
+        saved[field] = value
+    if source == "heartbeat":
+        await store.save_registration(saved)
 
 
 def latest_bar_time(body: dict) -> str:
@@ -352,7 +419,29 @@ def latest_bar_time(body: dict) -> str:
     if not isinstance(latest, dict):
         return ""
     value = latest.get("time")
-    return value.strip() if isinstance(value, str) else ""
+    if value is None:
+        return ""
+    try:
+        return str(_bar_time_seconds(value))
+    except (OverflowError, TypeError, ValueError):
+        return ""
+
+
+def reported_closed_bar_time(body: dict, *, compatibility: bool) -> str:
+    """Return the verified epoch-second time for the last completed uploaded candle."""
+    if body.get("bar_close_event") is False:
+        return ""
+    bar_time = latest_bar_time(body)
+    if not bar_time:
+        return ""
+    closed_bar_time = body.get("closed_bar_time")
+    if body.get("bar_close_event") is True:
+        if not isinstance(closed_bar_time, int) or isinstance(closed_bar_time, bool) or closed_bar_time <= 0:
+            return ""
+        return bar_time if str(closed_bar_time) == bar_time else ""
+    if body.get("bar_close_event") is None and compatibility:
+        return bar_time
+    return ""
 
 
 async def normalize_positions_payload(body: dict, store: EaStore) -> str | None:
@@ -546,6 +635,7 @@ async def handle_ea_route(
 
     switch_path = request["path"]
     if switch_path == "/register":
+        await _preserve_timeframe_config(deps["store"], parsed_body, "registration")
         await deps["store"].save_registration(parsed_body)
         _log_ea_lifecycle(deps.get("log"), "register", parsed_body)
         # 策略映射(EA 上报时推送到实时流)
@@ -565,6 +655,7 @@ async def handle_ea_route(
         parsed_body["mt4_server_time"] = helpers["string_field_or_empty"](parsed_body, "server_time")
         parsed_body["last_heartbeat_at"] = heartbeat_at
         parsed_body["updated_at"] = heartbeat_at
+        await _preserve_timeframe_config(deps["store"], parsed_body, "heartbeat")
         await deps["store"].save_heartbeat(parsed_body)
         _log_ea_lifecycle(deps.get("log"), "heartbeat", parsed_body)
         # 账户快照(EQ/余额/连接状态更新时推送到实时流)
@@ -597,6 +688,19 @@ async def handle_ea_route(
         parsed_body["symbol"] = helpers["symbol_default"](parsed_body).strip().upper()
         parsed_body["timeframe"] = helpers["string_field_or_empty"](parsed_body, "timeframe").strip().upper()
         await deps["store"].save_bars(parsed_body)
+        bars = parsed_body.get("bars")
+        if isinstance(bars, list):
+            timestamped_bars = []
+            for bar in bars:
+                if not isinstance(bar, dict) or bar.get("time") in (None, ""):
+                    continue
+                normalized_bar = dict(bar)
+                normalized_bar["time"] = _bar_time_seconds(bar["time"])
+                timestamped_bars.append(normalized_bar)
+            if timestamped_bars:
+                await deps["store"].upsert_market_bars(
+                    account_id, parsed_body["symbol"], parsed_body["timeframe"], timestamped_bars
+                )
         on_bars_saved = deps.get("on_bars_saved")
         if on_bars_saved is not None:
             on_bars_saved(
@@ -605,8 +709,10 @@ async def handle_ea_route(
                 helpers["string_field_or_empty"](parsed_body, "timeframe"),
             )
         on_bar_closed = deps.get("on_bar_closed")
-        bar_time = latest_bar_time(parsed_body)
-        if on_bar_closed is not None and len(bar_time) > 0:
+        bar_time = reported_closed_bar_time(
+            parsed_body, compatibility=deps.get("bar_close_compatibility", False)
+        )
+        if on_bar_closed is not None and bar_time:
             dispatched = on_bar_closed(
                 account_id,
                 helpers["symbol_default"](parsed_body),
@@ -615,7 +721,6 @@ async def handle_ea_route(
             )
             if inspect.isawaitable(dispatched):
                 await dispatched
-        bars = parsed_body.get("bars")
         received = len(bars) if isinstance(bars, list) else 0
         return ok({"status": "OK", "received": received})
     if switch_path == "/positions":
@@ -700,6 +805,7 @@ async def handle_trade_history(
     body: dict,
     store: EaStore,
     metrics: Any = None,
+    on_trades_saved: Callable[[str], Any] | None = None,
 ) -> JsonResponse:
     """等价 app.ts POST /api/trade_history:建立 closed_trades 绩效库 + Prometheus 指标。"""
     trades_raw = body if isinstance(body, list) else body.get("trades")
@@ -707,6 +813,7 @@ async def handle_trade_history(
         return error(400, "expected array of trades")
 
     saved = 0
+    saved_accounts: set[str] = set()
     for raw in trades_raw:
         if raw is None or not isinstance(raw, dict):
             continue
@@ -725,8 +832,9 @@ async def handle_trade_history(
             side_raw = raw.get("type", "")
         ticket = _ts_number(raw.get("ticket"))
         profit = _ts_number(raw.get("profit"))
+        account_str = _ts_string(raw.get("account_id"))
         trade = {
-            "account_id": _ts_string(raw.get("account_id")),
+            "account_id": account_str,
             "ticket": ticket,
             "magic": magic,
             "symbol": str(raw.get("symbol", "")),
@@ -740,9 +848,10 @@ async def handle_trade_history(
             "close_time": close_time,
             "duration_min": dur_min,
         }
-        if ticket <= 0 or trade["account_id"] == "":
+        if ticket <= 0 or account_str == "":
             continue
         await store.save_closed_trade(trade)
+        saved_accounts.add(account_str)
         if metrics is not None:
             result = "win" if profit > 0 else "loss"
             metrics.orders_total.labels(
@@ -760,6 +869,16 @@ async def handle_trade_history(
             stats = await store.get_closed_trade_stats(aid)
             for stat in stats:
                 metrics.strategy_win_rate.labels(aid, stat["strategy"]).set(stat["win_rate"])
+    if saved > 0 and on_trades_saved is not None:
+        for account in sorted(saved_accounts):
+            try:
+                callback_result = on_trades_saved(account)
+                if inspect.isawaitable(callback_result):
+                    await callback_result
+            except Exception:
+                logging.getLogger("goldbot.ea.trade_history").exception(
+                    "on_trades_saved callback failed account=%s", account
+                )
     return ok({"status": "OK", "saved": saved})
 
 

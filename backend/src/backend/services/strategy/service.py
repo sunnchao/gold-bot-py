@@ -1,0 +1,575 @@
+"""战略层主编排服务（Spec §1 / §4.2 / §6）。
+
+职责：
+1. 置位 refreshing 写屏障（TTL 600s）并标记上一生效剧本刷新中；
+2. 组装结构缓存、候选结构槽位表、≤1500 字 ### STRATEGY_MEMORY、实盘持仓/挂单（拆单归组与保本状态）；
+3. 调起 pi-runtime POST /v1/agent/strategic（由 pi-agent-core + kimi-k3.1-pro 驱动工具循环）；
+4. 校验落库：同事务 superseded 旧剧本、Write-Through 更新 Redis、写入战略复盘记忆；
+5. 若旧剧本有残留未成交挂单则先全量下发 CANCEL_PENDING 防 duplicate_pending，否则立即异步补跑巡检；
+6. 超时/异常时清除写屏障并恢复未过期旧剧本，发飞书告警，不阻塞巡检硬失效撤单。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from typing import Any
+
+from backend.agents.tools.pi_client import PiClient
+from backend.persistence.records import EaRecord
+from backend.persistence.store import EaStore
+from backend.persistence.strategy_support import compute_plan_expires_at, normalize_bar_time
+from backend.services.strategy.htf_cache import HtfStructureRefreshService, load_bars_ascending
+from backend.services.strategy.plan_cache import StrategyPlanStateManager
+from backend.services.strategy.validator import validate_strategy_plan
+
+__all__ = [
+    "RunContext",
+    "StrategicReviewService",
+    "format_strategy_memory",
+    "summarize_positions_and_pending",
+]
+
+_logger = logging.getLogger("goldbot.strategy.service")
+
+_MEMORY_CHAR_LIMIT = 1500
+_MEMORY_ITEM_CHAR_LIMIT = 300
+
+
+@dataclass
+class RunContext:
+    run_id: str
+    account_id: str
+    symbol: str
+    ea_symbol: str
+    timeframe: str
+    bar_time: int
+    market_context: dict[str, Any]
+    candidate_structures: list[dict[str, Any]]
+    memory_logs: list[EaRecord]
+    memory_prompt: str
+    live_state: dict[str, Any]
+    specialist_payload: dict[str, Any]
+
+
+def format_strategy_memory(logs: list[EaRecord], *, max_chars: int = _MEMORY_CHAR_LIMIT) -> str:
+    """格式化最近 4-6 条记忆为 ### STRATEGY_MEMORY，严格截断在 1500 字符内。"""
+    if not logs:
+        return "### STRATEGY_MEMORY\n(暂无历史复盘记忆)"
+    header = "### STRATEGY_MEMORY\n"
+    lines: list[str] = []
+    used = len(header)
+    for entry in logs[:6]:
+        created = str(entry.get("created_at", ""))[:19]
+        event_type = str(entry.get("event_type", "review"))
+        summary = str(entry.get("summary", "")).strip()[:_MEMORY_ITEM_CHAR_LIMIT]
+        line = f"- [{created}] ({event_type}) {summary}"
+        extra = len(line) + (1 if lines else 0)
+        if used + extra > max_chars:
+            remaining = max_chars - used - (1 if lines else 0)
+            if remaining > 24:
+                lines.append(line[:remaining])
+            break
+        lines.append(line)
+        used += extra
+    return header + "\n".join(lines)
+
+
+def _is_ai_position(position: dict[str, Any]) -> bool:
+    strategy = str(position.get("strategy", "")).strip().lower()
+    comment = str(position.get("comment", "")).strip().lower()
+    source = str(position.get("source", "")).strip().lower()
+    return strategy == "ai_signal" or comment.startswith("gb_ai_signal") or source == "ai"
+
+
+def summarize_positions_and_pending(
+    positions: list[EaRecord],
+    commands: list[dict[str, Any]] | None = None,
+    symbol: str = "",
+) -> dict[str, Any]:
+    """聚合 EA 持仓与挂单，合并拆单 _A/_B 并判断保本状态。"""
+    sym_upper = symbol.strip().upper()
+    open_positions: list[dict[str, Any]] = []
+    pending_orders: list[dict[str, Any]] = []
+    ai_pending_tickets: list[int] = []
+    all_ai_breakeven = True
+
+    for raw in positions:
+        pos_sym = str(raw.get("symbol", "")).strip().upper()
+        if sym_upper and pos_sym and pos_sym != sym_upper:
+            continue
+        order_class = str(raw.get("order_class", "")).strip().lower()
+        pos_type = str(raw.get("type", "")).strip().upper()
+        if not order_class:
+            order_class = "pending" if ("LIMIT" in pos_type or "STOP" in pos_type) else "market"
+
+        ticket = int(raw.get("ticket", 0) or 0)
+        open_price = float(raw.get("open_price", 0) or 0)
+        sl = float(raw.get("sl", 0) or 0)
+        tp = float(raw.get("tp", 0) or 0)
+        lots = float(raw.get("lots", 0) or 0)
+        is_ai = _is_ai_position(raw)
+        entry: dict[str, Any] = {
+            "ticket": ticket,
+            "symbol": pos_sym or sym_upper,
+            "type": pos_type,
+            "open_price": open_price,
+            "sl": sl,
+            "tp": tp,
+            "lots": lots,
+            "comment": str(raw.get("comment", "")),
+            "strategy": str(raw.get("strategy", "")),
+            "is_ai": is_ai,
+        }
+        if order_class == "pending":
+            pending_orders.append(entry)
+            if is_ai and ticket > 0:
+                ai_pending_tickets.append(ticket)
+        else:
+            side = "BUY" if "BUY" in pos_type else "SELL"
+            is_be = (sl >= open_price > 0) if side == "BUY" else (0 < sl <= open_price)
+            entry["is_breakeven"] = is_be
+            if is_ai and not is_be:
+                all_ai_breakeven = False
+            open_positions.append(entry)
+
+    inflight_commands = [
+        {
+            "command_id": cmd.get("command_id"),
+            "action": cmd.get("action"),
+            "status": cmd.get("status"),
+            "symbol": cmd.get("symbol"),
+        }
+        for cmd in (commands or [])
+        if str(cmd.get("status", "")).lower() in ("queued", "delivered")
+    ]
+    return {
+        "open_positions": open_positions,
+        "pending_orders": pending_orders,
+        "ai_pending_tickets": sorted(set(ai_pending_tickets)),
+        "has_open_ai_positions": any(p["is_ai"] for p in open_positions),
+        "all_ai_positions_breakeven": all_ai_breakeven,
+        "inflight_commands": inflight_commands,
+    }
+
+
+class StrategicReviewService:
+    """战略周期收线触发主服务（Spec §4.2 / §6）。"""
+
+    def __init__(
+        self,
+        *,
+        store: EaStore,
+        state_manager: StrategyPlanStateManager,
+        pi_client: PiClient,
+        htf_cache: HtfStructureRefreshService,
+        on_patrol_catchup: Callable[[str, str], Awaitable[Any]] | None = None,
+        feishu: Any = None,
+    ) -> None:
+        self._store = store
+        self._state_manager = state_manager
+        self._pi = pi_client
+        self._htf = htf_cache
+        self._on_patrol_catchup = on_patrol_catchup
+        self._feishu = feishu
+        self._runs: dict[str, RunContext] = {}
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
+
+    def get_run_context(self, run_id: str) -> RunContext | None:
+        return self._runs.get(run_id)
+
+    async def resolve_context(
+        self,
+        *,
+        run_id: str | None = None,
+        account_id: str = "",
+        symbol: str = "",
+        timeframe: str = "H1",
+        bar_time: int | str = 0,
+    ) -> RunContext:
+        if run_id and run_id in self._runs:
+            return self._runs[run_id]
+        bar_sec = int(bar_time) if isinstance(bar_time, int) else (
+            normalize_bar_time(bar_time) if bar_time else int(time.time())
+        )
+        return await self._build_run_context(
+            run_id=run_id or f"ad_hoc_{account_id}_{symbol}",
+            account_id=account_id,
+            symbol=symbol,
+            timeframe=timeframe,
+            bar_time_sec=bar_sec,
+        )
+
+    async def validate_submission(
+        self,
+        *,
+        run_id: str | None = None,
+        account_id: str = "",
+        symbol: str = "",
+        proposal: dict[str, Any],
+    ) -> dict[str, Any]:
+        ctx = self._runs.get(run_id or "")
+        if ctx is None and account_id and symbol:
+            ctx = await self.resolve_context(
+                run_id=run_id, account_id=account_id, symbol=symbol
+            )
+        candidates = ctx.candidate_structures if ctx is not None else None
+        result = validate_strategy_plan(
+            proposal,
+            candidate_structures=candidates,
+            strict_structure=bool(candidates),
+        )
+        if not result["passed"]:
+            return result
+        normalized = self._normalize_approved_proposal(proposal)
+        return {"passed": True, "terminate": True, "error": None, "plan": normalized}
+
+    async def run_review(
+        self,
+        account_id: str,
+        symbol: str,
+        timeframe: str,
+        bar_time: str,
+    ) -> dict[str, Any]:
+        tf_upper = timeframe.strip().upper()
+        sym_upper = symbol.strip().upper()
+        bar_time_sec = normalize_bar_time(bar_time)
+        run_id = f"run_{account_id}_{sym_upper}_{tf_upper}_{bar_time_sec}"
+
+        previous_active = await self._state_manager.get_active_plan(account_id, sym_upper)
+        previous_id = str(previous_active["plan_id"]) if previous_active else None
+        await self._state_manager.set_refreshing(account_id, sym_upper, ttl_seconds=600)
+        if previous_id is not None:
+            await self._store.update_strategy_plan_status(previous_id, "refreshing")
+
+        ctx = await self._build_run_context(
+            run_id=run_id,
+            account_id=account_id,
+            symbol=sym_upper,
+            timeframe=tf_upper,
+            bar_time_sec=bar_time_sec,
+        )
+        self._runs[run_id] = ctx
+
+        try:
+            prompt = self._build_strategic_prompt(ctx)
+            response = await self._pi.run_strategic_agent(
+                {
+                    "account_id": account_id,
+                    "symbol": sym_upper,
+                    "timeframe": tf_upper,
+                    "bar_time": bar_time_sec,
+                    "run_id": run_id,
+                    "prompt": prompt,
+                }
+            )
+            raw_plan = response.get("plan")
+            if not isinstance(raw_plan, dict):
+                raise RuntimeError("pi-runtime did not return a valid strategy plan")
+
+            plan_record = self._build_plan_record(ctx, raw_plan)
+            superseded_plans = await self._state_manager.commit_new_plan(plan_record)
+
+            review_summary = str(raw_plan.get("summary") or f"{tf_upper} 战略复盘生成 {plan_record['bias']} 剧本")
+            await self._store.save_strategy_memory_log(
+                {
+                    "account_id": account_id,
+                    "symbol": sym_upper,
+                    "plan_id": plan_record["plan_id"],
+                    "event_type": "strategic_review",
+                    "summary": review_summary[:_MEMORY_ITEM_CHAR_LIMIT],
+                }
+            )
+
+            cancelled_tickets = await self._cancel_superseded_pending_orders(
+                account_id=account_id,
+                ea_symbol=ctx.ea_symbol,
+                superseded_plans=superseded_plans,
+                live_pending_tickets=ctx.live_state["ai_pending_tickets"],
+                open_market_tickets={
+                    int(p["ticket"])
+                    for p in ctx.live_state["open_positions"]
+                    if int(p.get("ticket", 0) or 0) > 0
+                },
+            )
+
+            catchup_triggered = False
+            if (
+                not cancelled_tickets
+                and plan_record["bias"] in ("buy", "sell")
+                and self._on_patrol_catchup is not None
+            ):
+                catchup_triggered = True
+                self._schedule_bg(self._on_patrol_catchup(account_id, sym_upper))
+
+            return {
+                "status": "ok",
+                "plan": plan_record,
+                "superseded_count": len(superseded_plans),
+                "cancelled_pending_tickets": cancelled_tickets,
+                "patrol_catchup_triggered": catchup_triggered,
+            }
+        except Exception as err:
+            _logger.exception(
+                "strategic review failed account=%s symbol=%s tf=%s",
+                account_id,
+                sym_upper,
+                tf_upper,
+            )
+            await self._state_manager.clear_refreshing(account_id, sym_upper)
+            restored_id: str | None = None
+            if previous_id is not None and previous_active is not None:
+                expires = int(previous_active.get("expires_at", 0) or 0)
+                if expires > int(time.time()):
+                    current = await self._store.get_strategy_plan(previous_id)
+                    if current is not None and str(current.get("status", "")).lower() == "refreshing":
+                        await self._store.update_strategy_plan_status(previous_id, "active")
+                        restored = await self._store.get_strategy_plan(previous_id)
+                        if restored is not None:
+                            await self._state_manager.sync_plan(restored)
+                            restored_id = previous_id
+            self._notify_failure(account_id, sym_upper, tf_upper, err)
+            return {
+                "status": "error",
+                "error": str(err),
+                "restored_plan_id": restored_id,
+            }
+        finally:
+            self._runs.pop(run_id, None)
+
+    async def _build_run_context(
+        self,
+        *,
+        run_id: str,
+        account_id: str,
+        symbol: str,
+        timeframe: str,
+        bar_time_sec: int,
+    ) -> RunContext:
+        sym_upper = symbol.strip().upper()
+        tf_upper = timeframe.strip().upper()
+        market_ctx = await self._htf.refresh_structure(
+            account_id, sym_upper, trigger_timeframe=tf_upper, bar_time=str(bar_time_sec)
+        )
+        memory_logs = await self._store.get_recent_memory_logs(account_id, sym_upper, limit=6)
+        memory_prompt = format_strategy_memory(memory_logs)
+
+        positions = await self._store.get_positions(account_id, sym_upper)
+        commands = await self._store.list_commands(account_id)
+        live_summary = summarize_positions_and_pending(positions, commands, symbol=sym_upper)
+
+        heartbeat = (await self._store.get_heartbeat(account_id)) or {}
+        tick = (await self._store.get_latest_tick(account_id, sym_upper)) or {}
+        ea_symbol = await self._resolve_ea_symbol(account_id, sym_upper, tick, positions)
+
+        bars_payload: dict[str, Any] = {}
+        for tf in ("D1", "H4", "H1", "M30", "M15"):
+            bars_payload[tf] = await load_bars_ascending(self._store, account_id, sym_upper, tf, limit=120)
+
+        live_state = {
+            **live_summary,
+            "account": {
+                "account_id": account_id,
+                "balance": float(heartbeat.get("balance", 0) or 0),
+                "equity": float(heartbeat.get("equity", 0) or 0),
+                "margin": float(heartbeat.get("margin", 0) or 0),
+                "free_margin": float(heartbeat.get("free_margin", 0) or 0),
+                "market_open": heartbeat.get("market_open"),
+                "is_trade_allowed": heartbeat.get("is_trade_allowed"),
+            },
+            "tick": {
+                "bid": float(tick.get("bid", 0) or 0),
+                "ask": float(tick.get("ask", 0) or 0),
+                "spread": float(tick.get("spread", 0) or 0),
+            },
+        }
+        specialist_payload = {
+            "symbol": sym_upper,
+            "market": {"symbol": sym_upper, **live_state["tick"]},
+            "account": live_state["account"],
+            "indicators": market_ctx.get("indicators", {}),
+            "bars": bars_payload,
+            "positions": live_summary["open_positions"],
+        }
+        return RunContext(
+            run_id=run_id,
+            account_id=account_id,
+            symbol=sym_upper,
+            ea_symbol=ea_symbol,
+            timeframe=tf_upper,
+            bar_time=bar_time_sec,
+            market_context=market_ctx,
+            candidate_structures=list(market_ctx.get("candidate_structures") or []),
+            memory_logs=memory_logs,
+            memory_prompt=memory_prompt,
+            live_state=live_state,
+            specialist_payload=specialist_payload,
+        )
+
+    async def _resolve_ea_symbol(
+        self,
+        account_id: str,
+        symbol_upper: str,
+        tick: EaRecord,
+        positions: list[EaRecord],
+    ) -> str:
+        for item in positions:
+            raw = str(item.get("symbol", "")).strip()
+            if raw and raw.upper() == symbol_upper:
+                return raw
+        raw_tick = str(tick.get("symbol", "")).strip()
+        if raw_tick and raw_tick.upper() == symbol_upper:
+            return raw_tick
+        for raw_sym in await self._store.list_symbols(account_id):
+            if raw_sym.strip().upper() == symbol_upper:
+                return raw_sym.strip()
+        return symbol_upper
+
+    @staticmethod
+    def _build_strategic_prompt(ctx: RunContext) -> str:
+        return (
+            f"请为账户 {ctx.account_id} 品种 {ctx.symbol} 执行 {ctx.timeframe} 战略复盘并产出结构化交易剧本。\n"
+            f"收线时间戳：{ctx.bar_time}\n"
+            f"当前实时盘口：{json.dumps(ctx.live_state['tick'], ensure_ascii=False)}\n"
+            f"{ctx.memory_prompt}\n"
+            "要求：先调用 get_market_structure / get_live_state（及按需并行调用 4 专员工具），"
+            "严格从候选结构槽位 ID 选取 SL/TP（禁用任何公式与 ATR/points），"
+            "确保区间中点与最不利边界同时满足 TP1 R:R >= 1.0 且 TP2 R:R >= 1.5（否则提交 hold），"
+            "最后调用 submit_strategy_plan 提交。"
+        )
+
+    @staticmethod
+    def _normalize_approved_proposal(proposal: dict[str, Any]) -> dict[str, Any]:
+        bias = str(proposal.get("bias", "hold")).strip().lower()
+        normalized = dict(proposal)
+        normalized["bias"] = bias
+        if bias == "hold":
+            normalized["allowed_order_types"] = []
+            normalized.setdefault("entry_zone_low", 0.0)
+            normalized.setdefault("entry_zone_high", 0.0)
+            normalized.setdefault("stop_loss", None)
+            normalized.setdefault("take_profit_1", None)
+            normalized.setdefault("take_profit_2", None)
+            normalized.setdefault("invalidation_price", None)
+            normalized.setdefault("sl_basis", "hold_no_setup")
+            normalized.setdefault("tp_basis", "hold_no_setup")
+        else:
+            default_orders = (
+                ["MARKET", "BUY_LIMIT", "BUY_STOP"]
+                if bias == "buy"
+                else ["MARKET", "SELL_LIMIT", "SELL_STOP"]
+            )
+            allowed = proposal.get("allowed_order_types") or default_orders
+            normalized["allowed_order_types"] = list(allowed)
+        return normalized
+
+    @staticmethod
+    def _build_plan_record(ctx: RunContext, approved: dict[str, Any]) -> EaRecord:
+        bias = str(approved.get("bias", "hold")).strip().lower()
+        plan_id = f"plan_{ctx.account_id.strip().upper()}_{ctx.symbol}_{ctx.timeframe}_{ctx.bar_time}"
+        expires_at = compute_plan_expires_at(ctx.timeframe, ctx.bar_time)
+        payload = {
+            "summary": approved.get("summary", ""),
+            "conditions": approved.get("conditions", ""),
+            "ea_symbol": ctx.ea_symbol,
+            "run_id": ctx.run_id,
+        }
+        return {
+            "plan_id": plan_id,
+            "account_id": ctx.account_id.strip().upper(),
+            "symbol": ctx.symbol,
+            "timeframe": ctx.timeframe,
+            "bar_time": ctx.bar_time,
+            "status": "active",
+            "bias": bias,
+            "confidence": int(approved.get("confidence", 0) or 0),
+            "entry_zone_low": float(approved.get("entry_zone_low", 0) or 0),
+            "entry_zone_high": float(approved.get("entry_zone_high", 0) or 0),
+            "allowed_order_types": list(approved.get("allowed_order_types") or []),
+            "stop_loss": approved.get("stop_loss"),
+            "take_profit_1": approved.get("take_profit_1"),
+            "take_profit_2": approved.get("take_profit_2"),
+            "invalidation_price": approved.get("invalidation_price"),
+            "sl_basis": str(approved.get("sl_basis", "") or ""),
+            "tp_basis": str(approved.get("tp_basis", "") or ""),
+            "max_orders": 1,
+            "orders_placed": 0,
+            "active_tickets": [],
+            "expires_at": expires_at,
+            "plan_payload_json": payload,
+        }
+
+    async def _cancel_superseded_pending_orders(
+        self,
+        *,
+        account_id: str,
+        ea_symbol: str,
+        superseded_plans: list[EaRecord],
+        live_pending_tickets: list[int],
+        open_market_tickets: set[int],
+    ) -> list[int]:
+        tickets: set[int] = set(t for t in live_pending_tickets if t > 0)
+        for old in superseded_plans:
+            raw_tickets = old.get("active_tickets") or []
+            if isinstance(raw_tickets, str):
+                try:
+                    raw_tickets = json.loads(raw_tickets)
+                except (TypeError, ValueError):
+                    raw_tickets = []
+            for t in raw_tickets:
+                try:
+                    tid = int(t)
+                except (TypeError, ValueError):
+                    continue
+                if tid > 0 and tid not in open_market_tickets:
+                    tickets.add(tid)
+
+        cancelled: list[int] = []
+        for tid in sorted(tickets):
+            await self._store.enqueue_command(
+                account_id,
+                {
+                    "command_id": f"cancel_superseded_{account_id}_{ea_symbol}_{tid}_{int(time.time())}",
+                    "action": "CANCEL_PENDING",
+                    "symbol": ea_symbol,
+                    "ticket": tid,
+                    "strategy": "ai_signal",
+                    "source": "strategic_supersede",
+                    "reason": "superseded_by_new_strategic_plan",
+                },
+            )
+            cancelled.append(tid)
+        return cancelled
+
+    def _schedule_bg(self, coro: Awaitable[Any]) -> None:
+        async def _runner() -> None:
+            await coro
+
+        task = asyncio.create_task(_runner())
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
+    def _notify_failure(self, account_id: str, symbol: str, timeframe: str, err: Exception) -> None:
+        if self._feishu is None:
+            return
+        send_fn = getattr(self._feishu, "send", None)
+        if not callable(send_fn):
+            return
+        msg = f"[战略层异常告警] {account_id} {symbol} ({timeframe}) 复盘失败，已恢复旧有效剧本: {err}"
+
+        async def _emit() -> None:
+            try:
+                res = send_fn({"title": "战略层复盘告警", "content": msg})
+                if hasattr(res, "__await__"):
+                    await res
+            except Exception:
+                _logger.warning("feishu alert failed", exc_info=True)
+
+        try:
+            self._schedule_bg(_emit())
+        except RuntimeError:
+            pass

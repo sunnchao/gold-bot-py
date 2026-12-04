@@ -127,27 +127,39 @@ def resolve_ai_approve_order_intent(
     current_price: float,
     entry: float,
     h1_atr: float,
+    *,
+    allow_stop_orders: bool = False,
 ) -> EaRecord:
-    """镜像 resolveAIApproveOrderIntent:市价/限价意图解析与触发判定,reason code 逐字一致。"""
+    """镜像 resolveAIApproveOrderIntent:市价/限价(及可选突破止损单)意图解析与触发判定。"""
     side = _string_field(trade_plan, "side").strip().lower()
     execution_type = _string_field(trade_plan, "execution_type")
     requested_order_type = _string_field(trade_plan, "requested_order_type")
 
-    if execution_type == "stop" or requested_order_type in ("BUY_STOP", "SELL_STOP"):
+    if not allow_stop_orders and (
+        execution_type == "stop" or requested_order_type in ("BUY_STOP", "SELL_STOP")
+    ):
         return {"accepted": False, "reason": "stop_order.disabled"}
     if execution_type == "" or requested_order_type == "":
         return {"accepted": False, "reason": "order_intent.missing"}
-    if execution_type not in ("market", "limit"):
+    allowed_exec_types = ("market", "limit", "stop") if allow_stop_orders else ("market", "limit")
+    allowed_order_types = (
+        ("market", "BUY_LIMIT", "SELL_LIMIT", "BUY_STOP", "SELL_STOP")
+        if allow_stop_orders
+        else ("market", "BUY_LIMIT", "SELL_LIMIT")
+    )
+    if execution_type not in allowed_exec_types:
         return {"accepted": False, "reason": "order_intent.mismatch"}
-    if requested_order_type not in ("market", "BUY_LIMIT", "SELL_LIMIT"):
+    if requested_order_type not in allowed_order_types:
         return {"accepted": False, "reason": "order_intent.mismatch"}
     if execution_type == "market" and requested_order_type != "market":
         return {"accepted": False, "reason": "order_intent.mismatch"}
-    if execution_type == "limit" and requested_order_type == "market":
+    if execution_type == "limit" and requested_order_type not in ("BUY_LIMIT", "SELL_LIMIT"):
         return {"accepted": False, "reason": "order_intent.mismatch"}
-    if requested_order_type == "BUY_LIMIT" and side != "buy":
+    if execution_type == "stop" and requested_order_type not in ("BUY_STOP", "SELL_STOP"):
         return {"accepted": False, "reason": "order_intent.mismatch"}
-    if requested_order_type == "SELL_LIMIT" and side != "sell":
+    if requested_order_type in ("BUY_LIMIT", "BUY_STOP") and side != "buy":
+        return {"accepted": False, "reason": "order_intent.mismatch"}
+    if requested_order_type in ("SELL_LIMIT", "SELL_STOP") and side != "sell":
         return {"accepted": False, "reason": "order_intent.mismatch"}
 
     if execution_type == "market" or requested_order_type == "market":
@@ -174,6 +186,20 @@ def resolve_ai_approve_order_intent(
         if _is_triggered_limit_within_protection(trade_plan, current_price):
             return {"accepted": True, "orderType": "market"}
         return {"accepted": False, "reason": "limit_direction_mismatch"}
+
+    if requested_order_type == "BUY_STOP":
+        if side != "buy":
+            return {"accepted": False, "reason": "stop_direction_mismatch"}
+        if entry > current_price:
+            return {"accepted": True, "orderType": "BUY_STOP"}
+        return {"accepted": False, "reason": "stop_direction_mismatch"}
+
+    if requested_order_type == "SELL_STOP":
+        if side != "sell":
+            return {"accepted": False, "reason": "stop_direction_mismatch"}
+        if entry < current_price:
+            return {"accepted": True, "orderType": "SELL_STOP"}
+        return {"accepted": False, "reason": "stop_direction_mismatch"}
 
     return {"accepted": False, "reason": "order_intent.missing"}
 

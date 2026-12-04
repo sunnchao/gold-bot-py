@@ -68,8 +68,12 @@ async def test_dispatch_does_not_trigger_llm_on_m30_close() -> None:
     assert calls == []
 
 
-def test_trigger_timeframe_is_m15() -> None:
-    """自动分析触发周期 = M15(老板 2026-11-06 决策)。"""
-    from backend.services.bar_close.index import TRIGGER_TIMEFRAME
+def test_bar_close_event_service_default_trigger_is_m15() -> None:
+    """BarCloseEventService 默认触发周期仍为 M15（通过构造参数而非模块常量）。
+    TRIGGER_TIMEFRAME 硬编码已被 BarCloseRouter 动态路由取代（Spec §4.1）。
+    """
+    from backend.persistence.store import create_in_memory_store
+    from backend.services.bar_close import BarCloseEventService
 
-    assert TRIGGER_TIMEFRAME == "M15"
+    svc = BarCloseEventService(create_in_memory_store())
+    assert svc._trigger_timeframe == "M15"

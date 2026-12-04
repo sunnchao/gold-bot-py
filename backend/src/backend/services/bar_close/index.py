@@ -1,4 +1,10 @@
-"""Route completed-bar uploads to the matching analysis pipeline."""
+"""Route completed-bar uploads to the matching analysis pipeline.
+
+Legacy single-trigger service (BarCloseEventService) kept for backward compatibility
+with the emergency fallback path (GB_AI_ARCHITECTURE_MODE=legacy_single_layer).
+The hardcoded TRIGGER_TIMEFRAME constant has been replaced by BarCloseRouter
+(see router.py) which provides account-level dynamic routing (Spec §4.1).
+"""
 
 from __future__ import annotations
 
@@ -11,9 +17,10 @@ from backend.persistence.store import EaStore
 
 AnalysisTrigger = Callable[[str, str, str, str], Awaitable[None] | None]
 
-# 自动 AI 分析的触发周期:每根该周期的 K 线收盘后触发一次全局分析。
-# 老板决策(2026-11-06):由 M30 改为 M15,分析频率翻倍。
-TRIGGER_TIMEFRAME = "M15"
+# TRIGGER_TIMEFRAME removed — dynamic routing now handled by BarCloseRouter (Spec §4.1).
+# Legacy default preserved as a module-level fallback only for internal helpers that
+# haven't migrated yet. Do NOT use in new code.
+_LEGACY_DEFAULT_TRIGGER_TF = "M15"
 
 
 class BarCloseEventService:
@@ -22,10 +29,12 @@ class BarCloseEventService:
         store: EaStore,
         llm_trigger: AnalysisTrigger | None = None,
         technical_trigger: AnalysisTrigger | None = None,
+        trigger_timeframe: str = _LEGACY_DEFAULT_TRIGGER_TF,
     ) -> None:
         self._store = store
         self._llm_trigger = llm_trigger
         self._technical_trigger = technical_trigger
+        self._trigger_timeframe = trigger_timeframe
         self._tasks: set[asyncio.Future[None]] = set()
         self._logger = logging.getLogger("goldbot.bar_close")
 
@@ -64,7 +73,7 @@ class BarCloseEventService:
         return True
 
     def _trigger_for(self, timeframe: str) -> AnalysisTrigger | None:
-        if timeframe == TRIGGER_TIMEFRAME:
+        if timeframe == self._trigger_timeframe:
             return self._llm_trigger
         return None
 

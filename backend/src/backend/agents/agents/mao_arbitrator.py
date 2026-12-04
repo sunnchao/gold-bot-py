@@ -60,9 +60,6 @@ ALL 5 sections are REQUIRED on every response.
 - Typical price range: {profile['price_range_hint']}
 - Volatility: {profile['volatility_level']}
 - 1 pip = {profile['pip_value']}
-- Suggested SL: {profile['sl_atr_multiplier']}× ATR
-- Suggested TP: {profile['tp_atr_multiplier']}× ATR
-
 ## CRITICAL OUTPUT RULES
 1. Output structured MARKDOWN text using ## SECTION headers and - Key: Value format.
 2. NEVER wrap output in ```code blocks```. Do NOT output JSON.
