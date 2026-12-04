@@ -179,3 +179,26 @@ async def test_get_market_bars_respects_limit(store: EaStore) -> None:
     await store.upsert_market_bars("acc-1", "XAUUSD", "M15", [_bar(t) for t in times])
     bars = await store.get_market_bars("acc-1", "XAUUSD", "M15", limit=12)
     assert len(bars) == 12
+
+
+async def test_get_latest_tick_prefers_freshest_symbol_variant(tmp_path) -> None:
+    """同一品种存在大小写变体时，get_latest_tick 必须返回最新报价。
+
+    生产 81124211 的 ea_snapshots 同时有 GOLDM#（12-02 旧价 3611.22）和 GOLDm#
+    （实时 3790.82）。旧实现按 ctid 升序命中最早一行，战略层据此判定"收线价与
+    盘口严重背离"直接 hold。
+    """
+    store = create_sqlite_store(str(tmp_path / "tick.db"))
+    await store.save_tick(
+        {"account_id": "acc-1", "symbol": "GOLDM#", "bid": 3611.22, "ask": 3611.51, "spread": 29.0}
+    )
+    await store.save_tick(
+        {"account_id": "acc-1", "symbol": "GOLDm#", "bid": 3790.82, "ask": 3791.17, "spread": 35.0}
+    )
+
+    tick = await store.get_latest_tick("acc-1", "GOLDM#") or {}
+    assert tick.get("bid") == 3790.82, tick
+
+    tick_lower = await store.get_latest_tick("acc-1", "GOLDm#") or {}
+    assert tick_lower.get("bid") == 3790.82, tick_lower
+    await store.close()

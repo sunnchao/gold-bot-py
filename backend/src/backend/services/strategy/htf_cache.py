@@ -18,6 +18,24 @@ from backend.agents.types.goldbot import BarData
 from backend.persistence.records import EaRecord
 from backend.persistence.store import EaStore
 from backend.trading_core.harmonic.detector import detect_patterns
+from backend.trading_core.indicators.index import (
+    adx as _adx,
+)
+from backend.trading_core.indicators.index import (
+    atr as _atr,
+)
+from backend.trading_core.indicators.index import (
+    bollinger as _bollinger,
+)
+from backend.trading_core.indicators.index import (
+    ema as _ema,
+)
+from backend.trading_core.indicators.index import (
+    macd as _macd,
+)
+from backend.trading_core.indicators.index import (
+    rsi as _rsi,
+)
 
 __all__ = ["HtfStructureRefreshService", "load_bars_ascending"]
 
@@ -110,7 +128,7 @@ class HtfStructureRefreshService:
             tf_bars = await load_bars_ascending(self._store, account_id, symbol_key, tf, limit=300)
             bars_by_tf[tf] = tf_bars
             if tf_bars:
-                indicators_by_tf[tf] = _extract_indicator_summary(tf_bars[-1])
+                indicators_by_tf[tf] = _extract_indicator_summary(tf_bars)
 
         wave_summary: dict[str, Any] = {}
         chanlun_summary: dict[str, Any] = {}
@@ -297,7 +315,15 @@ class HtfStructureRefreshService:
         return snapshot
 
 
-def _extract_indicator_summary(latest_bar: EaRecord) -> dict[str, Any]:
+def _extract_indicator_summary(bars: list[EaRecord]) -> dict[str, Any]:
+    """提取最新一根 K 线的指标摘要；EA 未上报的指标在本机按收盘序列补算。
+
+    生产 EA 的 /bars 只带 OHLCV，如果这里只做字段搬运，战略层拿到的 indicators
+    会恒为空（LLM 报"趋势指标缺失"），因此缺失项一律本地计算。
+    """
+    if not bars:
+        return {}
+    latest_bar = bars[-1]
     fields = (
         "open",
         "high",
@@ -320,6 +346,35 @@ def _extract_indicator_summary(latest_bar: EaRecord) -> dict[str, Any]:
     for field in fields:
         if field in latest_bar and latest_bar[field] is not None:
             summary[field] = latest_bar[field]
+
+    closes = [float(b.get("close", 0) or 0) for b in bars]
+    highs = [float(b.get("high", 0) or 0) for b in bars]
+    lows = [float(b.get("low", 0) or 0) for b in bars]
+    if len(closes) < 2 or any(c <= 0 for c in closes[-2:]):
+        return summary
+
+    try:
+        for period, key in ((20, "ema20"), (50, "ema50"), (200, "ema200")):
+            if key not in summary and len(closes) >= period:
+                summary[key] = round(_ema(closes, period)[-1], 2)
+        if "rsi" not in summary and len(closes) >= 15:
+            summary["rsi"] = round(_rsi(closes, 14)[-1], 2)
+        if "atr" not in summary and len(closes) >= 15:
+            summary["atr"] = round(_atr(highs, lows, closes, 14)[-1], 3)
+        if "adx" not in summary and len(closes) >= 29:
+            summary["adx"] = round(_adx(highs, lows, closes, 14)[-1], 2)
+        if "macd" not in summary and len(closes) >= 35:
+            macd_pack = _macd(closes)
+            summary["macd"] = round(macd_pack["macd"][-1], 3)
+            summary["macd_signal"] = round(macd_pack["signal"][-1], 3)
+            summary["macd_hist"] = round(macd_pack["histogram"][-1], 3)
+        if "bb_upper" not in summary and len(closes) >= 20:
+            bb = _bollinger(closes, 20, 2.0)
+            summary["bb_upper"] = round(bb["upper"][-1], 2)
+            summary["bb_middle"] = round(bb["mid"][-1], 2)
+            summary["bb_lower"] = round(bb["lower"][-1], 2)
+    except (IndexError, ValueError, ZeroDivisionError) as exc:  # 指标计算失败不应中断结构刷新
+        _logger.warning("indicator computation failed: %s", exc)
     return summary
 
 

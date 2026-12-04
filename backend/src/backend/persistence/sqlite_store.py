@@ -128,8 +128,25 @@ class SqliteEaStore:
             await conn.commit()
 
     async def get_latest_tick(self, account_id_: str, symbol: str) -> EaRecord | None:
+        # tick 的语义是"最新报价"：ea_snapshots 里同一品种可能同时存在大小写不同的
+        # 变体行（GOLDM# 旧行 / GOLDm# 新行，/bars 会 upper()、/tick 保留 EA 原样）。
+        # _get_snapshot 为了"变体并存取最早行"按 ctid 升序，用在 tick 上会拿到数天前
+        # 的旧价（生产实测：战略层读到 12-02 的 3611.22，实际盘口已 3790.82）。
+        # 这里单独按 updated_at 倒序取最新一条。
         async with self._connect() as conn:
-            return await self._get_snapshot(conn, "tick", account_id_, symbol)
+            row = await self._row(
+                conn,
+                f"""
+                SELECT payload_json FROM ea_snapshots
+                WHERE kind = 'tick' AND account_id = :account
+                  AND upper(symbol) = upper(:symbol)
+                ORDER BY updated_at DESC, {self._row_order_column} DESC
+                LIMIT 1
+                """,
+                account=account_id_,
+                symbol=symbol,
+            )
+        return from_json(row["payload_json"]) if row is not None and isinstance(row.get("payload_json"), str) else None
 
     async def save_bars(self, payload: EaRecord) -> None:
         async with self._connect() as conn:

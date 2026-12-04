@@ -63,6 +63,7 @@ export function createPiServer({
   maxTurns = 8,
   completionTimeoutMs = 15000,
   strategicTimeoutMs = 8 * 60 * 1000,
+  maxInFlight = 8,
   fetch,
   host = '0.0.0.0',
 } = {}) {
@@ -79,11 +80,13 @@ export function createPiServer({
   if (typeof sharedSecret !== 'string' || sharedSecret.length < 32 || sharedSecret.length > 256) {
     throw new Error('PI_RUNTIME_SHARED_SECRET must contain 32 to 256 characters');
   }
-  if (![maxTimeoutMs, completionTimeoutMs, strategicTimeoutMs, maxRetries, maxTurns].every(Number.isSafeInteger)
+  if (![maxTimeoutMs, completionTimeoutMs, strategicTimeoutMs, maxRetries, maxTurns, maxInFlight]
+    .every(Number.isSafeInteger)
     || maxTimeoutMs < 1 || maxTimeoutMs > maxTimerMs || completionTimeoutMs < 1
     || completionTimeoutMs > maxTimeoutMs || strategicTimeoutMs < 1 || strategicTimeoutMs > maxTimerMs
-    || maxRetries < 0 || maxRetries > 5 || maxTurns < 1 || maxTurns > 12) {
-    throw new Error('Invalid timeout, turn or retry configuration');
+    || maxRetries < 0 || maxRetries > 5 || maxTurns < 1 || maxTurns > 12
+    || maxInFlight < 1 || maxInFlight > 32) {
+    throw new Error('Invalid timeout, turn, retry or concurrency configuration');
   }
   const allowedModels = new Set(modelIds.map(value => value.trim()).filter(Boolean));
   if (![STRATEGIC_MODEL, FAST_MODEL].every(model => allowedModels.has(model))) {
@@ -93,7 +96,8 @@ export function createPiServer({
   const gateway = createGateway({ baseUrl: target.href.replace(/\/$/, ''), apiKey, modelIds: [...allowedModels],
     fetch, maxRetries, enablePromptCaching });
   let inFlight = 0;
-  const maximumInFlight = 4;
+  // 并发上限：战略(1)+补跑巡检+专家/快速调用会叠加，4 会让突发请求直接 503 busy。
+  const maximumInFlight = maxInFlight;
   const server = createServer({ headersTimeout: 10000, requestTimeout: 15000 }, async (request, response) => {
     if (request.method === 'GET' && request.url === '/healthz') return send(response, 200, { status: 'ok' });
     if (request.method !== 'POST' || !['/v1/complete', '/v1/agent/strategic'].includes(request.url)) {
@@ -170,6 +174,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     maxTurns: env.PI_STRATEGIC_MAX_TURNS ? Number(env.PI_STRATEGIC_MAX_TURNS) : 8,
     completionTimeoutMs: env.PI_COMPLETION_TIMEOUT_MS ? Number(env.PI_COMPLETION_TIMEOUT_MS) : 15000,
     strategicTimeoutMs: env.PI_STRATEGIC_TIMEOUT_MS ? Number(env.PI_STRATEGIC_TIMEOUT_MS) : 8 * 60 * 1000,
+    maxInFlight: env.PI_RUNTIME_MAX_INFLIGHT ? Number(env.PI_RUNTIME_MAX_INFLIGHT) : 8,
     host: env.PI_RUNTIME_HOST || '0.0.0.0',
   });
   server.listenInternal(Number(env.PI_RUNTIME_PORT || 3000));

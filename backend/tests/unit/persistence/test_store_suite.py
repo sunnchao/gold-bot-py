@@ -138,11 +138,12 @@ async def test_variant_snapshots_coexist_read_deterministic(store: EaStore) -> N
     all_pos = await store.get_positions("acc-1")
     assert sorted(p["ticket"] for p in all_pos) == [1, 2]
 
-    # tick:变体并存取最早
+    # tick:变体并存时按"最新报价"取（报价语义只认最新一条；
+    # 生产事故：GOLDM# 是 12-02 的旧行，若取最早会让战略层拿到 155 美元外的旧价）
     await store.save_tick({"account_id": "acc-1", "symbol": "GOLDm#", "bid": 111.0})
     await store.save_tick({"account_id": "acc-1", "symbol": "GOLDM#", "bid": 222.0})
     tick = await store.get_latest_tick("acc-1", "GOLDM#")
-    assert tick is not None and tick["bid"] == 111.0
+    assert tick is not None and tick["bid"] == 222.0
 
     # list_symbols 只返回一个代表(EA 原样)
     symbols = await store.list_symbols("acc-1")

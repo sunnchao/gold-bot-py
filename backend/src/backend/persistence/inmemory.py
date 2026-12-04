@@ -91,7 +91,33 @@ class InMemoryEaStore(EaStore):
 
     def _save_snapshot(self, kind: str, account: str, symbol: str, payload: EaRecord, timeframe: str = "") -> None:
         # 存储时保留原样(读写都经大小写折叠),便于诊断时看到 EA 真实符号
-        self._snapshots[(kind, account, symbol, timeframe)] = clone_record(payload)
+        key = (kind, account, symbol, timeframe)
+        self._snapshots[key] = clone_record(payload)
+        seq = getattr(self, "_snapshot_seq", None)
+        if seq is None:
+            seq = {}
+            self._snapshot_seq = seq
+        self._snapshot_seq_counter = getattr(self, "_snapshot_seq_counter", 0) + 1
+        seq[key] = self._snapshot_seq_counter
+
+    def _latest_snapshot(self, kind: str, account: str, symbol: str, timeframe: str = "") -> EaRecord | None:
+        """取大小写折叠后最近一次写入的快照（tick 只认最新报价）。"""
+        seq = getattr(self, "_snapshot_seq", {}) or {}
+        best_key: tuple[str, str, str, str] | None = None
+        best_seq = -1
+        for key in self._snapshots:
+            if (
+                key[0] == kind
+                and key[1] == account
+                and key[2].upper() == symbol.upper()
+                and key[3] == timeframe
+                and seq.get(key, 0) > best_seq
+            ):
+                best_key = key
+                best_seq = seq.get(key, 0)
+        if best_key is None:
+            return None
+        return clone_record(self._snapshots[best_key])
 
     async def save_registration(self, payload: EaRecord) -> None:
         self._save_snapshot("registration", account_id(payload), "", payload)
@@ -109,7 +135,8 @@ class InMemoryEaStore(EaStore):
         self._save_snapshot("tick", account_id(payload), symbol_default(payload), payload)
 
     async def get_latest_tick(self, account_id_: str, symbol: str) -> EaRecord | None:
-        return self._snapshot("tick", account_id_, symbol)
+        # tick 语义是"最新报价"：变体并存(GOLDM# 旧行 / GOLDm# 新行)时取最近写入的一条。
+        return self._latest_snapshot("tick", account_id_, symbol)
 
     async def save_bars(self, payload: EaRecord) -> None:
         self._save_snapshot(
