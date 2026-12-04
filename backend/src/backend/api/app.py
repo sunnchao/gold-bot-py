@@ -48,6 +48,10 @@ from backend.shared_contracts import EA_COMPAT_ENDPOINTS, is_ea_compat_endpoint
 
 __all__ = ["create_api_app", "to_fastapi_response"]
 
+_EA_CLIENT_LOGGER = logging.getLogger("goldbot.ea")
+_EA_CLIENT_BUILDS_SEEN: set[tuple[str, object]] = set()
+"""已记录过的 EA (version, build) 组合；避免每 5 秒轮询刷屏。"""
+
 _WS_HEARTBEAT_INTERVAL = 30.0
 """WebSocket 实时事件通道心跳间隔:无事件时发送 {\"type\": \"ping\"} 帧,
 兼作对端断开的及时探测(发送在连接关闭后抛错)。"""
@@ -597,6 +601,23 @@ def _register_service_endpoints(app: FastAPI) -> None:
         if token_guard is not None:
             return _translate(token_guard)
         platform = request.query_params.get("platform") or "mt4"
+        # EA 每次轮询都会上报自身 version/build；记录一次即可判断终端实际跑的是哪个编译版本。
+        try:
+            client_body = await request.json()
+        except Exception:  # noqa: BLE001 - 非 JSON body 不影响版本返回
+            client_body = None
+        if isinstance(client_body, dict):
+            client_version = str(client_body.get("version") or "")
+            client_build = client_body.get("build")
+            signature = (client_version, client_build)
+            if client_version and signature not in _EA_CLIENT_BUILDS_SEEN:
+                _EA_CLIENT_BUILDS_SEEN.add(signature)
+                _EA_CLIENT_LOGGER.info(
+                    "EA client build: version=%s build=%s platform=%s",
+                    client_version,
+                    client_build,
+                    platform,
+                )
         return _translate(ea_version_check_response(app.state.release_root, platform))
 
     @app.get("/api/ea/download")
