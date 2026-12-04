@@ -1177,9 +1177,33 @@ class SqliteEaStore:
 
         sym = symbol.strip().upper()
         tf = timeframe.strip().upper()
-        async with self._connect() as conn:
-            for sec, record in normalize_market_bars(bars or []).items():
-                payload = record.get("payload_json", "{}")
+        records = normalize_market_bars(bars or [])
+        if records:
+            # Batch the whole upload as ONE executemany round trip. Per-row execute()
+            # serialises N round trips: with the production PostgreSQL reached over a
+            # ~74 ms Tailscale link, a 1000-bar upload held a pooled connection for over
+            # a minute, queued concurrent timeframe uploads behind its row locks and
+            # exhausted the SQLAlchemy pool (QueuePool limit ... connection timed out).
+            stamp = current_timestamp()
+            params = [
+                {
+                    "account": account_id_,
+                    "symbol": sym,
+                    "tf": tf,
+                    "bar_time": sec,
+                    "open": record["open"],
+                    "high": record["high"],
+                    "low": record["low"],
+                    "close": record["close"],
+                    "volume": record["volume"],
+                    "payload_json": record.get("payload_json", "{}")
+                    if isinstance(record.get("payload_json", "{}"), str)
+                    else "{}",
+                    "updated_at": stamp,
+                }
+                for sec, record in records.items()
+            ]
+            async with self._connect() as conn:
                 await conn.execute(
                     text(
                         """
@@ -1194,22 +1218,10 @@ class SqliteEaStore:
                           payload_json = excluded.payload_json, updated_at = excluded.updated_at
                         """
                     ),
-                    {
-                        "account": account_id_,
-                        "symbol": sym,
-                        "tf": tf,
-                        "bar_time": sec,
-                        "open": record["open"],
-                        "high": record["high"],
-                        "low": record["low"],
-                        "close": record["close"],
-                        "volume": record["volume"],
-                        "payload_json": payload if isinstance(payload, str) else "{}",
-                        "updated_at": current_timestamp(),
-                    },
+                    params,
                 )
-            await self._prune_market_bars(conn, account_id_, sym, tf, int(_time.time()))
-            await conn.commit()
+                await self._prune_market_bars(conn, account_id_, sym, tf, int(_time.time()))
+                await conn.commit()
         count_row = None
         async with self._connect() as conn:
             result = await conn.execute(

@@ -21,7 +21,15 @@ from backend.persistence.sqlite_store import SqliteEaStore
 class PostgresEaStore(SqliteEaStore):
     def __init__(self, dsn: str) -> None:
         self._path = dsn
-        self._engine = create_async_engine(_sqlalchemy_asyncpg_url(dsn), pool_pre_ping=True)
+        # Production PostgreSQL lives behind a Tailscale link (~74 ms per round trip), so
+        # bursty EA traffic (7 timeframe uploads + patrol/strategic work) needs headroom
+        # beyond the 5+10 default or requests die with QueuePool timeouts.
+        self._engine = create_async_engine(
+            _sqlalchemy_asyncpg_url(dsn),
+            pool_pre_ping=True,
+            pool_size=10,
+            max_overflow=20,
+        )
         self._schema_ready = False
 
     async def ensure_schema(self) -> None:
