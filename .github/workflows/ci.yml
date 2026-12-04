@@ -119,7 +119,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v7
-        if: matrix.image == 'backend'
+        if: matrix.image == 'backend' || matrix.image == 'frontend'
         with:
           name: web-dist
           path: frontend/dist
