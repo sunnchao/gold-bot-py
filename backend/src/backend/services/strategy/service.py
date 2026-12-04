@@ -238,7 +238,11 @@ class StrategicReviewService:
         tf_upper = timeframe.strip().upper()
         sym_upper = symbol.strip().upper()
         bar_time_sec = normalize_bar_time(bar_time)
-        run_id = f"run_{account_id}_{sym_upper}_{tf_upper}_{bar_time_sec}"
+        # run_id 会作为 pi-runtime 的请求标识，对方校验 /^[\w-]{1,128}$/；
+        # 经纪商品种名常带 '#'（GOLDM# / SILVERM#），直接拼进去会被判 400 invalid_strategic_request，
+        # 导致战略层永远跑不起来。这里统一把非 \w- 字符折成下划线。
+        safe_symbol = "".join(ch if (ch.isalnum() or ch in "_-") else "_" for ch in sym_upper)
+        run_id = f"run_{account_id}_{safe_symbol}_{tf_upper}_{bar_time_sec}"
 
         previous_active = await self._state_manager.get_active_plan(account_id, sym_upper)
         previous_id = str(previous_active["plan_id"]) if previous_active else None

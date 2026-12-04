@@ -337,3 +337,46 @@ async def test_strategic_review_failure_restores_previous_plan_and_clears_refres
 
     await s_client.close()
     await f_client.close()
+
+
+async def test_strategic_run_id_sanitizes_broker_symbol_suffix(store: EaStore) -> None:
+    """经纪商品种名带 '#'（GOLDM# / SILVERM#）时，run_id 仍必须是 pi-runtime 允许的字符集。
+
+    pi-runtime 用 /^[\\w-]{1,128}$/ 校验 run_id，'#' 会让整个战略请求 400
+    invalid_strategic_request，战略层永远跑不起来（生产 81124211 实测）。
+    """
+    import re
+
+    await _seed_multi_tf_bars(store, "acc-1", "GOLDM#")
+    captured: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content))
+        return httpx.Response(500, json={"error": "stop_after_capture"})
+
+    s_client = PiClient(
+        PiClientConfig(base_url="http://pi.local", main_model="kimi-k3.1-pro"),
+        transport=httpx.MockTransport(handler),
+    )
+    f_client = PiClient(
+        PiClientConfig(base_url="http://pi.local", main_model="deepseek-v4.1-flash"),
+        transport=httpx.MockTransport(handler),
+    )
+    svc = StrategicReviewService(
+        store=store,
+        state_manager=StrategyPlanStateManager(store),
+        pi_client=s_client,
+        htf_cache=HtfStructureRefreshService(store),
+    )
+    try:
+        await svc.run_review("acc-1", "GOLDM#", "H1", str(int(time.time())))
+    except Exception:  # noqa: BLE001 - 目的只是抓请求体
+        pass
+
+    assert captured, "pi-runtime 未收到 strategic 请求"
+    run_id = captured[0]["run_id"]
+    assert "#" not in run_id
+    assert re.fullmatch(r"[\w-]{1,128}", run_id), run_id
+
+    await s_client.close()
+    await f_client.close()

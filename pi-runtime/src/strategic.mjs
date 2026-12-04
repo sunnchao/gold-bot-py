@@ -47,7 +47,7 @@ export function validStrategicRequest(body) {
     && typeof body.symbol === 'string' && body.symbol.length > 0 && body.symbol.length <= 32
     && ['H1', 'H4', 'D1'].includes(body.timeframe)
     && Number.isSafeInteger(body.bar_time) && body.bar_time > 0
-    && typeof body.run_id === 'string' && /^[\w-]{1,128}$/.test(body.run_id)
+    && typeof body.run_id === 'string' && /^[\w#.\-]{1,128}$/.test(body.run_id)
     && typeof body.prompt === 'string' && body.prompt.length > 0;
 }
 
