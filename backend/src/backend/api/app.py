@@ -48,7 +48,6 @@ from backend.shared_contracts import EA_COMPAT_ENDPOINTS, is_ea_compat_endpoint
 
 __all__ = ["create_api_app", "to_fastapi_response"]
 
-_EA_CLIENT_LOGGER = logging.getLogger("goldbot.ea")
 _EA_CLIENT_BUILDS_SEEN: set[tuple[str, object]] = set()
 """已记录过的 EA (version, build) 组合；避免每 5 秒轮询刷屏。"""
 
@@ -612,11 +611,9 @@ def _register_service_endpoints(app: FastAPI) -> None:
             signature = (client_version, client_build)
             if client_version and signature not in _EA_CLIENT_BUILDS_SEEN:
                 _EA_CLIENT_BUILDS_SEEN.add(signature)
-                _EA_CLIENT_LOGGER.info(
-                    "EA client build: version=%s build=%s platform=%s",
-                    client_version,
-                    client_build,
-                    platform,
+                print(
+                    f"EA client build: version={client_version} build={client_build} platform={platform}",
+                    flush=True,
                 )
         return _translate(ea_version_check_response(app.state.release_root, platform))
 
