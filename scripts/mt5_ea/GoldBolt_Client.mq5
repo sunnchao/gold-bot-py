@@ -12,8 +12,8 @@
 #include <Trade/Trade.mqh>
 
 // ============ 版本信息 ============
-#define EA_VERSION  "2.9.6"
-#define EA_BUILD    16
+#define EA_VERSION  "2.9.7"
+#define EA_BUILD    17
 
 enum StrategicTimeframeOption
 {
@@ -147,6 +147,7 @@ struct BarCloseState
    bool hasBaseline;
 };
 BarCloseState g_barCloseStates[]; // symbol index * BAR_TIMEFRAME_COUNT + timeframe index
+datetime g_barCopyWarned[];   // 每个 (symbol,timeframe) 已告警过的 closedBarTime
 bool g_barBaselinePending = true;
 datetime g_barBaselineTime = 0;
 
@@ -332,6 +333,13 @@ bool InitBarCloseTracking()
       g_barCloseStates[i].lastClosedBarTime = 0;
       g_barCloseStates[i].hasBaseline = false;
    }
+   if(ArrayResize(g_barCopyWarned, stateCount) != stateCount)
+   {
+      Print("无法初始化 K 线取数告警数组");
+      return false;
+   }
+   for(int i = 0; i < stateCount; i++)
+      g_barCopyWarned[i] = 0;
    g_barBaselinePending = true;
 
    for(int t = 0; t < BAR_TIMEFRAME_COUNT; t++)
@@ -1516,7 +1524,20 @@ void SendBars(int symbolIndex, int timeframeIndex, bool historyDue)
    int count = BarCount < 2 ? 2 : BarCount;
    int copied = CopyRates(brokerSym, tf, 0, count, rates);
    if(copied <= 0)
+   {
+      // 取不到历史时静默返回会让整个周期（例如 M15 巡检）永远不触发收线事件。
+      // 每个 (symbol,timeframe,closedBarTime) 只打印一次，避免每 tick 刷屏。
+      if(stateIndex < ArraySize(g_barCopyWarned) && g_barCopyWarned[stateIndex] != closedBarTime)
+      {
+         g_barCopyWarned[stateIndex] = closedBarTime;
+         long synchronized = 0;
+         SeriesInfoInteger(brokerSym, tf, SERIES_SYNCHRONIZED, synchronized);
+         Print("⚠️ CopyRates 失败: ", brokerSym, " TF=", IntegerToString((int)tf),
+               " err=", GetLastError(), " synchronized=", synchronized,
+               " bars=", Bars(brokerSym, tf), " requested=", count);
+      }
       return;
+   }
 
    bool exactClose = closedBarTime > 0 && copied >= 2 && rates[copied - 2].time == closedBarTime &&
                      rates[copied - 1].time > closedBarTime;
