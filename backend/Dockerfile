@@ -41,5 +41,8 @@ RUN pip install --no-cache-dir uv \
  && uv sync --frozen --no-dev
 COPY frontend/dist /opt/dashboard
 COPY frontend/dist /code/apps/app-web/dist
+# EA 发布物：/api/version_check、/api/ea_download 读 apps/app-mt/{mt4_ea,mt5_ea}
+COPY scripts/mt4_ea /code/apps/app-mt/mt4_ea
+COPY scripts/mt5_ea /code/apps/app-mt/mt5_ea
 EXPOSE 8000
 CMD ["uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8000"]
