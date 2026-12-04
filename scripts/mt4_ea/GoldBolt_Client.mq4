@@ -12,8 +12,8 @@
 #include <StdLib.mqh>
 
 // ============ 版本信息 ============
-#define EA_VERSION  "2.9.7"
-#define EA_BUILD    17
+#define EA_VERSION  "2.9.8"
+#define EA_BUILD    18
 
 enum StrategicTimeframeOption
 {
@@ -145,7 +145,8 @@ struct BarCloseState
    bool hasBaseline;
 };
 BarCloseState g_barCloseStates[]; // symbol index * BAR_TIMEFRAME_COUNT + timeframe index
-datetime g_barCopyWarned[];   // 每个 (symbol,timeframe) 已告警过的 closedBarTime
+datetime g_barCopyWarned[];   // 每个 (symbol,timeframe) 取数失败时已告警过的 closedBarTime
+datetime g_barPostWarned[];   // 每个 (symbol,timeframe) 上送失败时已告警过的时刻
 bool g_barBaselinePending = true;
 datetime g_barBaselineTime = 0;
 string   g_lotMapSymbols[];    // SymbolLotsMap 解析后的品种 key
@@ -340,6 +341,13 @@ bool InitBarCloseTracking()
    }
    for(int i = 0; i < stateCount; i++)
       g_barCopyWarned[i] = 0;
+   if(ArrayResize(g_barPostWarned, stateCount) != stateCount)
+   {
+      Print("无法初始化 K 线上送告警数组");
+      return false;
+   }
+   for(int i = 0; i < stateCount; i++)
+      g_barPostWarned[i] = 0;
    g_barBaselinePending = true;
 
    for(int t = 0; t < BAR_TIMEFRAME_COUNT; t++)
@@ -1161,18 +1169,25 @@ void SendBars(int symbolIndex, int timeframeIndex, bool historyDue)
    int copied = CopyRates(brokerSym, tf, 0, count, rates);
    if(copied <= 0)
    {
-      // 取不到历史时静默返回会让整个周期（例如 M15 巡检）永远不触发收线事件。
-      // 每个 (symbol,timeframe,closedBarTime) 只打印一次，避免每 tick 刷屏。
-      if(stateIndex < ArraySize(g_barCopyWarned) && g_barCopyWarned[stateIndex] != closedBarTime)
+      // 序列可能尚未同步：先用终端实际可用根数重试，仍失败才告警返回。
+      int available = Bars(brokerSym, tf);
+      if(available > 1)
+         copied = CopyRates(brokerSym, tf, 0, MathMin(count, available), rates);
+      if(copied <= 0)
       {
-         g_barCopyWarned[stateIndex] = closedBarTime;
-         long synchronized = 0;
-         SeriesInfoInteger(brokerSym, tf, SERIES_SYNCHRONIZED, synchronized);
-         Print("⚠️ CopyRates 失败: ", brokerSym, " TF=", IntegerToString((int)tf),
-               " err=", GetLastError(), " synchronized=", synchronized,
-               " bars=", Bars(brokerSym, tf), " requested=", count);
+         // 取不到历史时静默返回会让整个周期（例如 M15 巡检）永远不触发收线事件。
+         // 每个 (symbol,timeframe,closedBarTime) 只打印一次，避免每 tick 刷屏。
+         if(stateIndex < ArraySize(g_barCopyWarned) && g_barCopyWarned[stateIndex] != closedBarTime)
+         {
+            g_barCopyWarned[stateIndex] = closedBarTime;
+            long synchronized = 0;
+            SeriesInfoInteger(brokerSym, tf, SERIES_SYNCHRONIZED, synchronized);
+            Print("⚠️ CopyRates 失败: ", brokerSym, " TF=", IntegerToString((int)tf),
+                  " err=", GetLastError(), " synchronized=", synchronized,
+                  " bars=", available, " requested=", count);
+         }
+         return;
       }
-      return;
    }
 
    bool exactClose = closedBarTime > 0 && copied >= 2 && rates[copied - 2].time == closedBarTime &&
@@ -1218,6 +1233,17 @@ void SendBars(int symbolIndex, int timeframeIndex, bool historyDue)
    json += ",\"bars\":[" + bars + "]}";
 
    string postResult = HttpPost("/bars", json, !barCloseEvent);
+   if(postResult == "" && stateIndex < ArraySize(g_barPostWarned))
+   {
+      // 上送失败：每 5 分钟每周期只告警一次，水位不推进，下轮重试
+      datetime nowWarn = TimeCurrent();
+      if(g_barPostWarned[stateIndex] == 0 || nowWarn - g_barPostWarned[stateIndex] >= 300)
+      {
+         g_barPostWarned[stateIndex] = nowWarn;
+         Print("⚠️ K线上送失败: ", brokerSym, " TF=", IntegerToString((int)tf),
+               " err=", GetLastError(), " 下轮重试");
+      }
+   }
    if(advanceWatermark && (!barCloseEvent || postResult != ""))
    {
       g_barCloseStates[stateIndex].lastClosedBarTime = closedBarTime;
@@ -1255,8 +1281,9 @@ void SendBarUpdates(datetime now, bool initialBatch)
          continue;
 
       // Report higher-timeframe closes first when periods close on the same tick.
-      for(int t = BAR_TIMEFRAME_COUNT - 1; t >= 0 && gbConnected; t--)
+      for(int t = BAR_TIMEFRAME_COUNT - 1; t >= 0; t--)
       {
+         // 不再因中途 gbConnected 变 false 而静默跳过剩余周期（M1/M5/M15/M30 曾因此从不上送）。
          if(historyDue || g_barCloseEnabled[t])
             SendBars(s, t, historyDue);
       }
