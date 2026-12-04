@@ -12,8 +12,8 @@
 #include <Trade/Trade.mqh>
 
 // ============ 版本信息 ============
-#define EA_VERSION  "2.9.10"
-#define EA_BUILD    20
+#define EA_VERSION  "2.9.11"
+#define EA_BUILD    21
 
 enum StrategicTimeframeOption
 {
@@ -1561,14 +1561,19 @@ void SendBars(int symbolIndex, int timeframeIndex, bool historyDue)
    // 收线事件只取决于“上一根已收盘 K 线是否推进”。旧实现额外要求
    // rates[copied-1].time > g_barBaselineTime（形成中 K 线起点晚于重基线时刻），
    // 一旦重基线发生在周期边界之后，整根周期的收线事件会被永久吞掉（H1/M15 从不触发）。
-   bool barCloseEvent = closeCandidate && exactClose;
+   // 重基线(重连/终端短暂断线)后的第一根收盘也要上报：服务端按
+   // (symbol,timeframe,bar_time) 幂等，重复送不会重复触发，漏送却会永久丢事件
+   // （生产 21:45 的 M15 收盘就是这样丢的）。冷启动 previous==0 时仍不上报。
+   bool barCloseEvent = (closeCandidate || (seed && previous > 0)) && exactClose;
+   // 水位推进延后到上送成功之后，失败可下个 tick 重发（服务端按 bar_time 幂等）。
+   bool advanceWatermark = exactClose && closedBarTime >= previous;
    if(barCloseEvent && !TerminalInfoInteger(TERMINAL_CONNECTED))
    {
       g_barBaselinePending = true;
       barCloseEvent = false;
+      advanceWatermark = false;
    }
-   // 水位推进延后到上送成功之后，失败可下个 tick 重发（服务端按 bar_time 幂等）。
-   bool advanceWatermark = exactClose && closedBarTime >= previous;
+
    if(!historyDue && !exactClose)
       return;
 

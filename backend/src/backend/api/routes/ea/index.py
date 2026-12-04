@@ -712,6 +712,17 @@ async def handle_ea_route(
         bar_time = reported_closed_bar_time(
             parsed_body, compatibility=deps.get("bar_close_compatibility", False)
         )
+        if parsed_body.get("bar_close_event") is True and not bar_time:
+            # 收线事件被丢弃时 EA 侧收到的是 200 并会推进水位，事件就此永久丢失
+            # （生产 21:45 的 M15 收盘无 claim 即此路径）。这里必须留下痕迹。
+            print(
+                "[EA] bar_close_event dropped: "
+                f"symbol={parsed_body.get('symbol')} tf={parsed_body.get('timeframe')} "
+                f"closed_bar_time={parsed_body.get('closed_bar_time')} "
+                f"bars_last_closed={latest_bar_time(parsed_body)} "
+                f"bars={len(parsed_body.get('bars') or [])}",
+                flush=True,
+            )
         if on_bar_closed is not None and bar_time:
             dispatched = on_bar_closed(
                 account_id,

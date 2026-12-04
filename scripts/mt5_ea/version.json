@@ -1,5 +1,5 @@
 {
-  "version": "2.9.10",
-  "build": 20,
-  "changelog": "HTTP 超时可配置（默认 15000ms）：服务端 /bars 处理 1000 根 K 线约 2.6s，旧的 2s 超时导致低周期连续 err=5203 上送失败并触发 gbConnected 掉线；保留 diag 诊断回传。"
+  "version": "2.9.11",
+  "build": 21,
+  "changelog": "收线事件不再丢失：重基线（重连/终端短暂断线）后的第一根收盘也上报（服务端按 bar_time 幂等）；终端断线抑制事件时同步冻结水位，避免该根收线被永久吞掉；服务端对丢弃的 bar_close_event 打点。"
 }
