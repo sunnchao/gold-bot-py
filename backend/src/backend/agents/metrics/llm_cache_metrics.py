@@ -18,7 +18,7 @@ _cache_read_tokens = Counter(
 )
 _cache_hit_tokens = Counter(
     "goldbot_llm_cache_hit_tokens_total",
-    "Cumulative cached input tokens reported by DeepSeek/OpenAI/Kimi gateways.",
+    "Cumulative cached input tokens reported by DeepSeek/OpenAI/Qwen/Kimi gateways.",
     labelnames=("model",),
     registry=_registry,
 )

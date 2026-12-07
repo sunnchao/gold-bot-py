@@ -101,7 +101,7 @@ def _make_mock_clients(
         )
 
     s_client = PiClient(
-        PiClientConfig(base_url="http://pi.local", main_model="kimi-k3.1-pro"),
+        PiClientConfig(base_url="http://pi.local", main_model="qwen4-max"),
         transport=httpx.MockTransport(strategic_handler),
     )
     f_client = PiClient(
@@ -355,7 +355,7 @@ async def test_strategic_run_id_sanitizes_broker_symbol_suffix(store: EaStore) -
         return httpx.Response(500, json={"error": "stop_after_capture"})
 
     s_client = PiClient(
-        PiClientConfig(base_url="http://pi.local", main_model="kimi-k3.1-pro"),
+        PiClientConfig(base_url="http://pi.local", main_model="qwen4-max"),
         transport=httpx.MockTransport(handler),
     )
     f_client = PiClient(

@@ -93,7 +93,7 @@ class PiClient:
 
     def get_cache_strategy(self) -> dict[str, str]:
         lowered = self._config.main_model.lower()
-        if "kimi" in lowered or "moonshot" in lowered:
+        if any(name in lowered for name in ("kimi", "moonshot", "qwen")):
             return {"type": "prompt_cache_key"}
         return {"type": "auto_prefix"}
 

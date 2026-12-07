@@ -3,7 +3,7 @@
 职责：
 1. 置位 refreshing 写屏障（TTL 600s）并标记上一生效剧本刷新中；
 2. 组装结构缓存、候选结构槽位表、≤1500 字 ### STRATEGY_MEMORY、实盘持仓/挂单（拆单归组与保本状态）；
-3. 调起 pi-runtime POST /v1/agent/strategic（由 pi-agent-core + kimi-k3.1-pro 驱动工具循环）；
+3. 调起 pi-runtime POST /v1/agent/strategic（由 pi-agent-core + qwen4-max 驱动工具循环）；
 4. 校验落库：同事务 superseded 旧剧本、Write-Through 更新 Redis、写入战略复盘记忆；
 5. 若旧剧本有残留未成交挂单则先全量下发 CANCEL_PENDING 防 duplicate_pending，否则立即异步补跑巡检；
 6. 超时/异常时清除写屏障并恢复未过期旧剧本，发飞书告警，不阻塞巡检硬失效撤单。

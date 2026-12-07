@@ -2,12 +2,12 @@ import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completio
 import { createModels, createProvider } from '@earendil-works/pi-ai/models';
 import { splitVisibleText } from './thinking.mjs';
 
-export const STRATEGIC_MODEL = 'kimi-k3.1-pro';
+export const STRATEGIC_MODEL = 'qwen4-max';
 export const FAST_MODEL = 'deepseek-v4.1-flash';
 
 const provider = 'goldbot-gateway';
 const cacheKey = 'gold-analysis';
-const kimiModel = model => /kimi|moonshot/i.test(model);
+const reasoningModel = model => /kimi|moonshot|qwen/i.test(model);
 export const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 
 export function createGateway({ baseUrl, apiKey, modelIds, fetch, maxRetries, enablePromptCaching }) {
@@ -18,12 +18,12 @@ export function createGateway({ baseUrl, apiKey, modelIds, fetch, maxRetries, en
     api: openAICompletionsApi(),
     models: Array.from(modelIds, id => ({
       id, name: id, api: 'openai-completions', provider, baseUrl,
-      input: ['text'], reasoning: kimiModel(id), contextWindow: 128000, maxTokens: 32768,
+      input: ['text'], reasoning: reasoningModel(id), contextWindow: 128000, maxTokens: 32768,
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       compat: {
         maxTokensField: 'max_tokens', supportsDeveloperRole: false, supportsStrictMode: false,
         supportsStore: false, supportsFinishReason: true, supportsReasoningEffort: true,
-        requiresReasoningContentOnAssistantMessages: kimiModel(id),
+        requiresReasoningContentOnAssistantMessages: reasoningModel(id),
       },
     })),
   }));
@@ -33,7 +33,7 @@ export function createGateway({ baseUrl, apiKey, modelIds, fetch, maxRetries, en
     stream(model, context, options = {}) {
       const { requestCacheKey, onProviderStreamEvent, ...streamOptions } = options;
       const samplingParams = {};
-      if (kimiModel(model.id)) {
+      if (reasoningModel(model.id)) {
         samplingParams.thinking = { type: 'enabled' };
         samplingParams.reasoning_effort = 'max';
         if (enablePromptCaching || requestCacheKey === cacheKey) samplingParams.prompt_cache_key = cacheKey;
@@ -43,7 +43,7 @@ export function createGateway({ baseUrl, apiKey, modelIds, fetch, maxRetries, en
       }
       return models.stream(model, context, {
         ...streamOptions, fetch, maxRetries, cacheRetention: 'none', samplingParams,
-        maxTokens: kimiModel(model.id) ? 32768 : options.maxTokens ?? 16384,
+        maxTokens: reasoningModel(model.id) ? 32768 : options.maxTokens ?? 16384,
         onProviderStreamEvent,
       });
     },

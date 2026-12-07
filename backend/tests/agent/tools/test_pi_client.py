@@ -104,7 +104,7 @@ async def test_run_strategic_agent_posts_to_v1_agent_strategic() -> None:
         captured.append(req)
         return _json_resp({"plan": plan_payload, "terminate": True})
 
-    cfg = PiClientConfig(base_url="http://pi-runtime:3000", main_model="kimi-k3.1-pro")
+    cfg = PiClientConfig(base_url="http://pi-runtime:3000", main_model="qwen4-max")
     client = PiClient(cfg, transport=httpx.MockTransport(handler))
     result = await client.run_strategic_agent({"symbol": "XAUUSD", "account_id": "acc-1"})
 

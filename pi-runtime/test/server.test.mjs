@@ -4,11 +4,11 @@ import { once } from 'node:events';
 import { test } from 'node:test';
 import { createPiServer } from '../src/server.mjs';
 
-const kimi = 'kimi-k3.1-pro';
+const strategic = 'qwen4-max';
 const deepseek = 'deepseek-v4.1-flash';
 const schema = { type: 'object', properties: { confidence: { type: 'integer' } }, required: ['confidence'] };
 const completion = {
-  model: kimi,
+  model: strategic,
   messages: [{ role: 'system', content: 'Rules' }, { role: 'user', content: 'Analyze' }],
   tools: [{ name: 'submit_analysis', description: 'Submit', input_schema: schema }],
   tool_choice: { type: 'tool', name: 'submit_analysis' },
@@ -35,7 +35,7 @@ function sse(...chunks) {
 
 const testSecret = randomBytes(32).toString('hex');
 const settings = {
-  baseUrl: 'https://gateway.invalid/v1', apiKey: 'offline-key', modelIds: [kimi, deepseek],
+  baseUrl: 'https://gateway.invalid/v1', apiKey: 'offline-key', modelIds: [strategic, deepseek],
   callbackBaseUrl: 'http://backend.invalid:8000',
   completionTimeoutMs: 3000, strategicTimeoutMs: 3000, maxRetries: 0,
 };
@@ -122,7 +122,7 @@ test('strategic corrects a rejected proposal and returns the Python-approved pla
   const request = await start(t, {
     fetch: async (_resource, init) => {
       const body = JSON.parse(init.body);
-      assert.equal(body.model, kimi);
+      assert.equal(body.model, strategic);
       assert.equal(body.max_tokens, 32768);
       assert.equal(body.reasoning_effort, 'max');
       assert.deepEqual(body.thinking, { type: 'enabled' });

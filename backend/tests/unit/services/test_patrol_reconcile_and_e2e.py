@@ -376,7 +376,7 @@ async def test_full_dual_layer_bar_close_e2e_flow(store: EaStore) -> None:
         )
 
     s_client = PiClient(
-        PiClientConfig(base_url="http://pi.local", main_model="kimi-k3.1-pro"),
+        PiClientConfig(base_url="http://pi.local", main_model="qwen4-max"),
         transport=httpx.MockTransport(strategic_transport),
     )
     f_client = PiClient(

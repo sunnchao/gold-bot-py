@@ -69,7 +69,7 @@ services:
       TZ: Asia/Shanghai
       LLM_BASE_URL: ${LLM_BASE_URL:-https://api-eo.wochirou.com/v1}
       LLM_API_KEY: ${LLM_API_KEY:-}
-      LLM_MODEL: ${LLM_MODEL:-kimi-k3.1-pro}
+      LLM_MODEL: ${LLM_MODEL:-qwen4-max}
       LLM_SPECIALIST_MODEL: ${LLM_SPECIALIST_MODEL:-deepseek-v4.1-flash}
       LLM_FALLBACK_MODEL: ${LLM_FALLBACK_MODEL:-kimi-k3.1-pro}
       PI_CALLBACK_BASE_URL: http://backend:8000

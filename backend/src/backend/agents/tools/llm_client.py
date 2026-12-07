@@ -7,7 +7,7 @@ Spec §2.1 前置铁律：此文件不得导入任何第三方 AI SDK 依赖。
 
 功能保留：
 - 分层请求（system 块 / user 分层 / tools + tool_choice 映射）
-- 缓存策略探测（deepseek→auto_prefix；kimi/moonshot→prompt_cache_key；等）
+- 缓存策略探测（deepseek→auto_prefix；kimi/moonshot/qwen→prompt_cache_key；等）
 - usage → CacheStats 映射（cache_read / cache_creation / cached_tokens 等变体）
 - fallback 模型兜底（由 PiClient 统一控制，本层不叠加重试）
 - stopReason=error → RuntimeError；stopReason=aborted → 不触发回退
@@ -49,8 +49,8 @@ __all__ = [
 
 DEFAULT_MAX_TOKENS = 16384
 DEFAULT_TEMPERATURE = 0.1
-# Kimi 思考模型：思考 token 计入 completion，正文预算需相应放大。
-KIMI_THINKING_MAX_TOKENS = 32768
+# 思考模型：思考 token 计入 completion，正文预算需相应放大。
+THINKING_MAX_TOKENS = 32768
 MAX_REASONING_EFFORT = "max"
 LAYER_SEPARATOR = "\n\n----------------------------------------\n\n"
 
@@ -100,7 +100,7 @@ def compute_cache_hit_rate(stats: Any) -> float:
 _MODEL_CACHE_PATTERNS: list[tuple[list[str], CacheStrategy]] = [
     (["deepseek"], CacheStrategy(type="auto_prefix")),
     (["gpt-", "gpt4", "gpt-4", "-o1", "-o3", "-o4"], CacheStrategy(type="auto_prefix")),
-    (["moonshot", "kimi"], CacheStrategy(type="prompt_cache_key")),
+    (["moonshot", "kimi", "qwen"], CacheStrategy(type="prompt_cache_key")),
     (["glm", "chatglm"], CacheStrategy(type="auto_prefix_unstable")),
     (["minimax", "abab"], CacheStrategy(type="none")),
 ]
@@ -123,10 +123,10 @@ def _is_deepseek_model(model: str) -> bool:
     return "deepseek" in model.lower()
 
 
-def _is_kimi_thinking_model(model: str) -> bool:
-    """Kimi/Moonshot 思考模型（kimi-k3.1-pro 等）：开启 max 思考。"""
+def _is_thinking_model(model: str) -> bool:
+    """思考模型（qwen4-max、kimi-k3.1-pro 等）：开启 max 思考。"""
     model_lower = model.lower()
-    return "kimi" in model_lower or "moonshot" in model_lower
+    return any(name in model_lower for name in ("kimi", "moonshot", "qwen"))
 
 
 @dataclass(frozen=True)
@@ -274,10 +274,10 @@ class LLMClient:
             opts["reasoning_effort"] = MAX_REASONING_EFFORT
             opts["thinking"] = {"type": "disabled"}
 
-        if _is_kimi_thinking_model(model):
+        if _is_thinking_model(model):
             opts["reasoning_effort"] = MAX_REASONING_EFFORT
             opts["thinking"] = {"type": "enabled"}
-            opts["max_tokens"] = max(DEFAULT_MAX_TOKENS, KIMI_THINKING_MAX_TOKENS)
+            opts["max_tokens"] = max(DEFAULT_MAX_TOKENS, THINKING_MAX_TOKENS)
         else:
             opts["max_tokens"] = DEFAULT_MAX_TOKENS
 
@@ -346,7 +346,7 @@ class LLMClient:
             _as_number(nested_details.get("cached_tokens")) if isinstance(nested_details, dict) else None
         )
 
-        kimi_cached_tokens = _as_number(usage.get("cached_tokens"))
+        gateway_cached_tokens = _as_number(usage.get("cached_tokens"))
 
         read = read_tokens if read_tokens is not None else current.readTokens
         created = creation_tokens if creation_tokens is not None else current.creationTokens
@@ -364,7 +364,7 @@ class LLMClient:
                 else (
                     nested_cached_tokens
                     if nested_cached_tokens is not None
-                    else (kimi_cached_tokens if kimi_cached_tokens is not None else current.hitTokens)
+                    else (gateway_cached_tokens if gateway_cached_tokens is not None else current.hitTokens)
                 )
             )
         )

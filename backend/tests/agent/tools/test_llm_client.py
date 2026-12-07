@@ -107,6 +107,7 @@ def test_detects_cache_strategy_from_model_name():
     )
     deepseek = LLMClient(default_config(model="deepseek-v4-pro"), transport=noop_transport)
     kimi = LLMClient(default_config(model="moonshot-v1-128k"), transport=noop_transport)
+    qwen = LLMClient(default_config(model="qwen4-max"), transport=noop_transport)
     glm = LLMClient(default_config(model="glm-4.5"), transport=noop_transport)
     minimax = LLMClient(default_config(model="abab6.5s-chat"), transport=noop_transport)
     disabled = LLMClient(default_config(model="claude-sonnet-4", enablePromptCaching=False), transport=noop_transport)
@@ -114,6 +115,7 @@ def test_detects_cache_strategy_from_model_name():
     assert claude_via_gateway.get_cache_strategy().type == "auto_prefix"
     assert deepseek.get_cache_strategy().type == "auto_prefix"
     assert kimi.get_cache_strategy().type == "prompt_cache_key"
+    assert qwen.get_cache_strategy().type == "prompt_cache_key"
     assert glm.get_cache_strategy().type == "auto_prefix_unstable"
     assert minimax.get_cache_strategy().type == "none"
     assert disabled.get_cache_strategy().type == "none"
@@ -190,14 +192,14 @@ async def test_keeps_automatic_prefix_providers_free_of_explicit_cache_fields():
     assert "prompt_cache_key" not in body
 
 
-async def test_adds_prompt_cache_key_only_for_kimi_moonshot_strategy():
+async def test_adds_prompt_cache_key_for_thinking_models():
     bodies: list[dict] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         bodies.append(json.loads(request.content))
         return pi_response(pi_ok("ok"))
 
-    client = LLMClient(default_config(model="kimi-k2"), transport=httpx.MockTransport(handler))
+    client = LLMClient(default_config(model="qwen4-max"), transport=httpx.MockTransport(handler))
     await client.invoke_layered(
         [{"text": "system", "cacheable": True}],
         [{"text": "user", "cacheable": True}],
@@ -226,21 +228,21 @@ async def test_deepseek_requests_set_reasoning_effort_max_and_disable_thinking()
     assert body["thinking"] == {"type": "disabled"}
 
 
-async def test_kimi_requests_enable_max_thinking_and_raise_max_tokens():
+async def test_qwen_requests_enable_max_thinking_and_raise_max_tokens():
     bodies: list[dict] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         bodies.append(json.loads(request.content))
         return pi_response(pi_ok('{"ok": true}'))
 
-    client = LLMClient(default_config(model="kimi-k3.1-pro"), transport=httpx.MockTransport(handler))
+    client = LLMClient(default_config(model="qwen4-max"), transport=httpx.MockTransport(handler))
     await client.invoke_layered(
         [{"text": "system", "cacheable": True}],
         [{"text": "user", "cacheable": False}],
     )
 
     body = bodies[0]
-    assert body["model"] == "kimi-k3.1-pro"
+    assert body["model"] == "qwen4-max"
     assert body["reasoning_effort"] == "max"
     assert body["thinking"] == {"type": "enabled"}
     assert body["max_tokens"] == 32768

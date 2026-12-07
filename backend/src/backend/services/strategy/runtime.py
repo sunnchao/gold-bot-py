@@ -34,7 +34,7 @@ __all__ = [
     "create_dual_layer_runtime",
 ]
 
-STRATEGIC_MODEL = "kimi-k3.1-pro"
+STRATEGIC_MODEL = "qwen4-max"
 PATROL_MODEL = "deepseek-v4.1-flash"
 
 
