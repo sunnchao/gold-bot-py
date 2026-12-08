@@ -142,7 +142,10 @@ class SchedulerService:
             await self._queue_ai_stop_loss_adjust(account_id, symbol)
         await self._queue_position_manager_commands(account_id, symbol, replay.get("position_commands"))
         position_states = replay.get("position_states")
-        if position_states is not None and len(position_states) > 0:
+        # 空列表也要落库:EA 上报无持仓时 replay 返回 states=[],必须让它驱动
+        # delete_stale_position_states 清掉幽灵行,否则 PM 会对已平仓位持续发命令。
+        # 仅 states is None(bar/ATR 不足,无法判定)时才跳过。
+        if position_states is not None:
             await self._analysis.persist_position_states(account_id, symbol, position_states)
 
     # ------------------------------------------------------------------ 调度生命周期

@@ -77,6 +77,12 @@ class PostgresEaStore(SqliteEaStore):
         return "ctid"
 
     @property
+    def _snapshot_stamp_sql(self) -> str:
+        # 与 SQLite 侧一致:微秒精度字符串,保证 updated_at 可排序。
+        # 带 +00 后缀与历史 CURRENT_TIMESTAMP 写入的格式对齐,避免同列混两种格式。
+        return "to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS.US') || '+00'"
+
+    @property
     def _insert_token_account_ignore_sql(self) -> str:
         return "INSERT INTO token_accounts (token, account_id) VALUES (:token, :account) ON CONFLICT DO NOTHING"
 

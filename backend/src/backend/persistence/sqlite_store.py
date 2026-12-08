@@ -55,6 +55,16 @@ class SqliteEaStore:
         return "rowid"
 
     @property
+    def _snapshot_stamp_sql(self) -> str:
+        """快照写入时间戳表达式。
+
+        CURRENT_TIMESTAMP 精度只到秒:同一秒内写入的两个变体行时间戳相同,
+        "取最新变体"就退化成按行序猜。改用毫秒/微秒精度的同格式表达式,
+        保证 updated_at 的字典序与写入顺序一致。
+        """
+        return "strftime('%Y-%m-%d %H:%M:%f', 'now')"
+
+    @property
     def _insert_token_account_ignore_sql(self) -> str:
         return "INSERT OR IGNORE INTO token_accounts (token, account_id) VALUES (:token, :account)"
 
@@ -73,14 +83,20 @@ class SqliteEaStore:
     ) -> None:
         await conn.execute(
             text(
-                """
+                f"""
                 INSERT INTO ea_snapshots (kind, account_id, symbol, timeframe, payload_json, updated_at)
-                VALUES (:kind, :account, :symbol, :timeframe, :payload, CURRENT_TIMESTAMP)
+                VALUES (:kind, :account, :symbol, :timeframe, :payload, {self._snapshot_stamp_sql})
                 ON CONFLICT(kind, account_id, symbol, timeframe)
-                DO UPDATE SET payload_json = excluded.payload_json, updated_at = CURRENT_TIMESTAMP
+                DO UPDATE SET payload_json = excluded.payload_json, updated_at = {self._snapshot_stamp_sql}
                 """
             ),
-            {"kind": kind, "account": account, "symbol": symbol, "timeframe": timeframe, "payload": to_json(payload)},
+            {
+                "kind": kind,
+                "account": account,
+                "symbol": symbol,
+                "timeframe": timeframe,
+                "payload": to_json(payload),
+            },
         )
 
     async def _get_snapshot(
@@ -191,15 +207,17 @@ class SqliteEaStore:
     async def get_positions(self, account_id_: str, symbol: str | None = None) -> list[EaRecord]:
         async with self._connect() as conn:
             if symbol is not None and len(symbol) > 0:
-                # 大小写不敏感匹配;变体并存(如 GOLDM#/GOLDm# 各存一份)时取最早
-                # 写入的快照(ORDER BY rowid LIMIT 1),避免重复持仓/选行不确定。
+                # 持仓语义是"账户当前状态":变体并存(如 SILVERM# 旧行 / SILVERm# 新行)时
+                # 必须取最新一份。历史实现按行序取最早行,让服务端在仓位早已平掉后仍读到
+                # 12-02 的旧快照 → PM 持续对死 ticket 发 CLOSE,EA 一路回 order_not_found。
+                # 快照是整份持仓列表,不存在"合并变体"的需求,取最新单行即可。
                 row = await self._row(
                     conn,
                     f"""
                     SELECT payload_json FROM ea_snapshots
                     WHERE kind = 'positions' AND account_id = :account
                       AND upper(symbol) = upper(:symbol)
-                    ORDER BY {self._row_order_column} ASC
+                    ORDER BY updated_at DESC, {self._row_order_column} DESC
                     LIMIT 1
                     """,
                     account=account_id_,

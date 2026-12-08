@@ -163,19 +163,22 @@ class InMemoryEaStore(EaStore):
     async def get_positions(self, account_id_: str, symbol: str | None = None) -> list[EaRecord]:
         records: list[EaRecord] = []
         # 大小写折叠匹配;带 symbol 时与 SQLite 语义一致,命中多个变体快照只取
-        # 最早一个(dict 插入序 = 写入序),避免重复持仓。无 symbol 列出全部。
+        # 最新写入的一个(_snapshot_seq 记录写入序,键插入序在覆盖写时不会更新),
+        # 避免读到已平仓的旧快照。无 symbol 列出全部。
         symbol_upper = symbol.upper() if symbol is not None and len(symbol) > 0 else None
+        seq = getattr(self, "_snapshot_seq", {}) or {}
         matched: list[tuple[EaRecord, int]] = []
-        for index, ((kind, account, key_symbol, _), value) in enumerate(self._snapshots.items()):
+        for key, value in self._snapshots.items():
+            kind, account, key_symbol, _ = key
             if kind != "positions" or account != account_id_:
                 continue
             if symbol_upper is not None and key_symbol.upper() != symbol_upper:
                 continue
-            matched.append((value, index))
+            matched.append((value, seq.get(key, 0)))
         if not matched:
             return []
         if symbol_upper is not None:
-            matched = [min(matched, key=lambda pair: pair[1])]
+            matched = [max(matched, key=lambda pair: pair[1])]
         for value, _index in matched:
             positions = value.get("positions")
             if isinstance(positions, list):

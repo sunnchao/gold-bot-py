@@ -86,23 +86,39 @@ class CommandLifecycleService:
             account_id, command_id, result, ticket, normalized_error, created_at
         )
 
-        # error 4108 = "order not found" — 仓位已被 EA 内置 TP/SL 平仓,服务端尚未感知。
+        # 订单不存在(4108 / order_not_found) — 仓位已被 EA 内置 TP/SL 平仓,服务端尚未感知。
         # 立即清理 position_states 里的幽灵行,防止 PM 持续对死 ticket 发命令。
-        if normalized_error.strip() == "4108":
-            target_ticket = _extract_ticket_from_command_id(command_id)
-            symbol = _extract_symbol_from_command_id(command_id)
-            if target_ticket > 0 and len(symbol) > 0:
-                try:
-                    states = await self._store.load_position_states(account_id, symbol)
-                    keep_tickets = [
-                        t for t in (int(s.get("ticket", 0)) for s in states) if t > 0 and t != target_ticket
-                    ]
-                    await self._store.delete_stale_position_states(account_id, symbol, keep_tickets)
-                except Exception:
-                    # 清理失败不影响主流程
-                    pass
+        # 注意两种回报形态都要认:券商错误码 4108 与 EA 自述字符串 order_not_found。
+        if normalized_error.strip().lower() in ("4108", "order_not_found"):
+            await self._purge_phantom_state(account_id, command_id)
 
         return ok
+
+    async def _purge_phantom_state(self, account_id: str, command_id: str) -> None:
+        """按 command 里记录的 ticket/symbol 清理幽灵 position_states 行。
+
+        symbol 不能从 command_id 反解:`_command_id_part` 会把非字母数字替换成 `_`
+        并截断,`SILVERm#` 变成 `SILVERM`,与 position_states 的 `SILVERM#` 不匹配,
+        清理会静默失效(历史 2564 条 order_not_found 无一被清理)。优先读命令本体。
+        """
+        try:
+            stored = await self._store.get_command(command_id)
+        except Exception:
+            stored = None
+        record = stored if isinstance(stored, dict) else {}
+        symbol = str(record.get("symbol") or "") or _extract_symbol_from_command_id(command_id)
+        target_ticket = _number_to_ticket(record.get("ticket"))
+        if target_ticket <= 0:
+            target_ticket = _extract_ticket_from_command_id(command_id)
+        if target_ticket <= 0 or len(symbol) == 0:
+            return
+        try:
+            states = await self._store.load_position_states(account_id, symbol)
+            keep_tickets = [t for t in (int(s.get("ticket", 0)) for s in states) if t > 0 and t != target_ticket]
+            await self._store.delete_stale_position_states(account_id, symbol, keep_tickets)
+        except Exception:
+            # 清理失败不影响主流程
+            pass
 
 
 def _shadow_source_for_command(source: str) -> str:
@@ -129,6 +145,14 @@ def _extract_ticket_from_command_id(command_id: str) -> int:
         if ticket > 0:
             return ticket
     return 0
+
+
+def _number_to_ticket(value: Any) -> int:
+    """命令里的 ticket 可能是 int 或 float(EA 侧 1239231561.0),统一转 int。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0
+    ticket = int(value)
+    return ticket if ticket > 0 else 0
 
 
 def _extract_symbol_from_command_id(command_id: str) -> str:

@@ -127,16 +127,22 @@ async def test_symbol_lookup_is_case_insensitive_across_kinds(store: EaStore) ->
 
 
 async def test_variant_snapshots_coexist_read_deterministic(store: EaStore) -> None:
-    """变体并存(Codex 复核项):GOLDM# 与 GOLDm# 各存一份快照时,
-    折叠查询必须确定地取最早写入的一份,不得合并(重复持仓)或随机选行。"""
+    """变体并存(Codex 复核项):GOLDm# 与 GOLDM# 各存一份快照时,
+    折叠查询必须确定地取最新写入的一份,不得合并(重复持仓)或随机选行。
+
+    取最新而非最早:持仓快照是"账户当前状态",取最早会让服务端在仓位早已平掉后
+    仍读旧快照(生产:12-02 的旧行让 PM 对已平 ticket 连发 2564 条 CLOSE)。"""
     # positions:先 GOLDm#(EA 原样),后 GOLDM#
     await store.save_positions({"account_id": "acc-1", "symbol": "GOLDm#", "positions": [{"ticket": 1}]})
     await store.save_positions({"account_id": "acc-1", "symbol": "GOLDM#", "positions": [{"ticket": 2}]})
-    assert (await store.get_positions("acc-1", "GOLDM#")) == [{"ticket": 1}]
-    assert (await store.get_positions("acc-1", "goldm#")) == [{"ticket": 1}]
+    assert (await store.get_positions("acc-1", "GOLDM#")) == [{"ticket": 2}]
+    assert (await store.get_positions("acc-1", "goldm#")) == [{"ticket": 2}]
+    # 旧变体重写后仍然取最新的那份(不是"首个变体")
+    await store.save_positions({"account_id": "acc-1", "symbol": "GOLDm#", "positions": [{"ticket": 3}]})
+    assert (await store.get_positions("acc-1", "GOLDM#")) == [{"ticket": 3}]
     # 无 symbol 列出全部(不折叠去重)
     all_pos = await store.get_positions("acc-1")
-    assert sorted(p["ticket"] for p in all_pos) == [1, 2]
+    assert sorted(p["ticket"] for p in all_pos) == [2, 3]
 
     # tick:变体并存时按"最新报价"取（报价语义只认最新一条；
     # 生产事故：GOLDM# 是 12-02 的旧行，若取最早会让战略层拿到 155 美元外的旧价）
