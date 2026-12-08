@@ -1666,5 +1666,68 @@ class SqliteEaStore:
         keys = ("id", "account_id", "symbol", "plan_id", "event_type", "summary", "created_at")
         return [dict(zip(keys, row, strict=False)) for row in rows]
 
+    # ------------------------------------------------------- patrol_logs(Spec §7)
+    async def save_patrol_log(self, log: EaRecord) -> None:
+        """写入一条巡检决策留痕（阻断/跳过/下单都要落库，避免静默无单）。"""
+        import uuid
+
+        details = log.get("details")
+        await self._insert_patrol_log(
+            {
+                "id": str(log.get("id") or uuid.uuid4()),
+                "account_id": str(log.get("account_id", "")).strip().upper(),
+                "symbol": str(log.get("symbol", "")).strip().upper(),
+                "trigger_type": str(log.get("trigger_type", "patrol")),
+                "tier": str(log.get("tier", "patrol")),
+                "alert_level": str(log.get("alert_level", "silent")),
+                "action_taken": str(log.get("action_taken", "")),
+                "summary": str(log.get("summary", "")),
+                "details_json": to_json(dict(details) if isinstance(details, dict) else {}),
+                "created_at": log.get("created_at") or current_timestamp(),
+            }
+        )
+
+    async def _insert_patrol_log(self, row: EaRecord) -> None:
+        async with self._connect() as conn:
+            await conn.execute(
+                text(
+                    """
+                    INSERT INTO patrol_logs (
+                      id, account_id, symbol, trigger_type, tier, alert_level,
+                      action_taken, summary, details_json, created_at
+                    ) VALUES (
+                      :id, :account_id, :symbol, :trigger_type, :tier, :alert_level,
+                      :action_taken, :summary, :details_json, :created_at
+                    )
+                    """
+                ),
+                row,
+            )
+            await conn.commit()
+
+    async def list_patrol_logs(
+        self, account_id: str = "", symbol: str = "", limit: int = 50
+    ) -> list[EaRecord]:
+        sql = (
+            "SELECT id, account_id, symbol, trigger_type, tier, alert_level, action_taken, "
+            "summary, details_json, created_at FROM patrol_logs WHERE 1 = 1"
+        )
+        params: dict[str, Any] = {"lim": limit}
+        if account_id.strip():
+            sql += " AND account_id = :account"
+            params["account"] = account_id.strip().upper()
+        if symbol.strip():
+            sql += " AND symbol = :symbol"
+            params["symbol"] = symbol.strip().upper()
+        sql += " ORDER BY created_at DESC LIMIT :lim"
+        async with self._connect() as conn:
+            result = await conn.execute(text(sql), params)
+            rows = result.fetchall()
+        keys = (
+            "id", "account_id", "symbol", "trigger_type", "tier", "alert_level",
+            "action_taken", "summary", "details_json", "created_at",
+        )
+        return [dict(zip(keys, row, strict=False)) for row in rows]
+
     async def close(self) -> None:
         await self._engine.dispose()

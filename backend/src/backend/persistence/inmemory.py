@@ -31,6 +31,7 @@ from backend.persistence.helpers import (
     summarize_shadow_comparisons,
     symbol_default,
     to_ea_command,
+    to_json,
     update_pending_signal_payload,
 )
 from backend.persistence.records import (
@@ -71,6 +72,7 @@ class InMemoryEaStore(EaStore):
         self._strategy_plans: dict[str, EaRecord] = {}
         self._strategy_plans_seq: list[str] = []
         self._strategy_memory_logs: list[EaRecord] = []
+        self._patrol_logs: list[EaRecord] = []
         self._plan_refreshing: dict[str, float] = {}  # key → expires_at (monotonic)
         self._next_memory_log_id = 1
         self._next_decision_event_id = 1
@@ -816,6 +818,40 @@ class InMemoryEaStore(EaStore):
             for entry in self._strategy_memory_logs
             if str(entry.get("account_id", "")).upper() == account
             and str(entry.get("symbol", "")).upper() == sym
+        ]
+        matched.sort(key=lambda e: str(e.get("created_at", "")), reverse=True)
+        return matched[:limit]
+
+    # ------------------------------------------------------- patrol_logs(Spec §7)
+    async def save_patrol_log(self, log: EaRecord) -> None:
+        import time as _time
+        import uuid
+
+        entry = clone_record(log)
+        entry.setdefault("id", str(uuid.uuid4()))
+        entry.setdefault(
+            "created_at",
+            _time.strftime("%Y-%m-%dT%H:%M:%SZ", _time.gmtime(_time.time())),
+        )
+        entry.setdefault("trigger_type", "patrol")
+        entry.setdefault("tier", "patrol")
+        entry.setdefault("alert_level", "silent")
+        details = entry.get("details")
+        entry["details_json"] = to_json(dict(details) if isinstance(details, dict) else {})
+        entry["account_id"] = str(entry.get("account_id", "")).strip().upper()
+        entry["symbol"] = str(entry.get("symbol", "")).strip().upper()
+        self._patrol_logs.append(entry)
+
+    async def list_patrol_logs(
+        self, account_id: str = "", symbol: str = "", limit: int = 50
+    ) -> list[EaRecord]:
+        account = account_id.strip().upper()
+        sym = symbol.strip().upper()
+        matched = [
+            clone_record(entry)
+            for entry in self._patrol_logs
+            if str(entry.get("account_id", "")).upper() == account
+            and (not sym or str(entry.get("symbol", "")).upper() == sym)
         ]
         matched.sort(key=lambda e: str(e.get("created_at", "")), reverse=True)
         return matched[:limit]

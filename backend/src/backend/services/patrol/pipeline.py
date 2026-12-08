@@ -18,6 +18,7 @@ import os
 import time
 from typing import Any
 
+from backend.persistence.helpers import timestamp_millis
 from backend.persistence.store import EaStore
 from backend.services.patrol.reconcile import parse_split_tickets
 from backend.services.strategy.htf_cache import load_bars_ascending
@@ -50,6 +51,20 @@ PATROL_ACTION_SCHEMA: dict[str, Any] = {
 _ZONE_BUFFER_DEFAULT = 20.0
 _TP1_MIN_RR = 1.0
 _TP2_MIN_RR = 1.5
+
+# 在途 SIGNAL 命令的判定窗口（秒）。超过窗口仍是 queued/delivered 的旧命令视为僵尸：
+# EA 早已不会再执行它，但 list_commands 会把它当作"在途"永久阻断该品种的下单。
+# 生产实测（2026-12-08）：2026-10-30 / 11-23 / 11-27 / 12-01 的 5 条 delivered 未 ack
+# SIGNAL 让巡检层 7 天一次都没能下单。默认 6 小时 ≫ EA 轮询间隔(5s)+下单超时。
+_INFLIGHT_TTL_DEFAULT_SECONDS = 6 * 3600.0
+
+
+def _command_age_seconds(command: dict[str, Any], now_ts: float) -> float | None:
+    """命令创建时间到现在的秒数；无法解析时返回 None（按"新命令"处理，保守阻断）。"""
+    created = timestamp_millis(str(command.get("created_at", "") or ""))
+    if created is None:
+        return None
+    return max(0.0, now_ts - created / 1000.0)
 
 
 def _env_bool(name: str, default: bool, *, fallback_name: str | None = None) -> bool:
@@ -123,6 +138,7 @@ class PatrolPipeline:
         zone_buffer: float | None = None,
         cooldown_seconds: int = 0,
         enqueue_commands: bool = False,
+        inflight_ttl_seconds: float | None = None,
     ) -> None:
         self._store = store
         self._ai = ai_client
@@ -130,8 +146,48 @@ class PatrolPipeline:
         self._zone_buffer = zone_buffer
         self._cooldown_seconds = max(0, int(cooldown_seconds))
         self._enqueue_commands = enqueue_commands
+        self._inflight_ttl_seconds = inflight_ttl_seconds
         self._last_dispatch_ts: dict[tuple[str, str, str], float] = {}
         self.on_command: Any = None
+
+    async def _log_patrol(
+        self,
+        *,
+        account_id: str,
+        symbol: str,
+        plan_id: str,
+        timeframe: str,
+        bar_time: str,
+        action_taken: str,
+        summary: str,
+        details: dict[str, Any] | None = None,
+        extra: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """把一次巡检决策落 patrol_logs（静默失败：日志写不进去不能反过来阻断交易）。
+
+        历史缺陷：巡检层的各类"阻断/跳过"只返回 dict 不落库，7 天无单在日志与库里
+        完全不可见。凡是决策点都要留痕。
+        """
+        payload = {
+            "account_id": account_id,
+            "symbol": symbol,
+            "plan_id": plan_id,
+            "trigger_type": "patrol",
+            "tier": "patrol",
+            "alert_level": "silent",
+            "action_taken": action_taken,
+            "summary": summary,
+            "timeframe": timeframe,
+            "bar_time": bar_time,
+            "details": {"plan_id": plan_id, "timeframe": timeframe, "bar_time": bar_time, **(details or {})},
+        }
+        try:
+            await self._store.save_patrol_log(payload)
+        except Exception:  # noqa: BLE001 — 留痕失败不得影响交易主流程
+            _logger.warning("patrol log write failed account=%s symbol=%s action=%s", account_id, symbol, action_taken)
+        result = dict(extra or {})
+        result.setdefault("action", action_taken)
+        return result
 
     async def run(
         self,
@@ -162,7 +218,17 @@ class PatrolPipeline:
             else await self._state_manager.get_active_plan(account_id, sym_upper)
         )
         if plan is None:
-            return {"action": "pause_new_entry"} if refreshing else {"action": "no_plan"}
+            return await self._log_patrol(
+                account_id=acct_upper,
+                symbol=sym_upper,
+                plan_id="-",
+                timeframe=timeframe,
+                bar_time=bar_time,
+                action_taken="pause_new_entry" if refreshing else "no_plan",
+                summary=(
+                    f"{'战略刷新中，暂停新开仓' if refreshing else '无活跃剧本，巡检退出'}"
+                ),
+            )
 
         plan_id = str(plan["plan_id"])
         plan_payload = _decode_json_dict(plan.get("plan_payload_json"))
@@ -238,37 +304,121 @@ class PatrolPipeline:
             }
 
         if refreshing:
-            return {"action": "pause_new_entry"}
+            return await self._log_patrol(
+                account_id=acct_upper,
+                symbol=sym_upper,
+                plan_id=plan_id,
+                timeframe=timeframe,
+                bar_time=bar_time,
+                action_taken="pause_new_entry",
+                summary="战略层刷新中（refreshing 屏障），暂停新开仓",
+            )
         if bias == "hold":
-            return {"action": "HOLD", "reason": "plan_hold"}
+            return await self._log_patrol(
+                account_id=acct_upper,
+                symbol=sym_upper,
+                plan_id=plan_id,
+                timeframe=timeframe,
+                bar_time=bar_time,
+                action_taken="plan_hold",
+                summary="剧本 bias=hold，巡检不下单",
+                extra={"action": "HOLD", "reason": "plan_hold"},
+            )
 
         # ── 步骤 3：四重防重与保本 + 区间不重叠加仓门禁 ───────────────────────────
         if not skip_bar_claim:
             claimed = await self._store.claim_bar_close_event(account_id, sym_upper, "patrol", bar_time)
             if not claimed:
-                return {"action": "skipped_idempotent"}
+                return await self._log_patrol(
+                    account_id=acct_upper,
+                    symbol=sym_upper,
+                    plan_id=plan_id,
+                    timeframe=timeframe,
+                    bar_time=bar_time,
+                    action_taken="skipped_idempotent",
+                    summary=f"同一 bar_time {bar_time} 已巡检过（幂等锁①）",
+                )
 
         if self._cooldown_seconds > 0:
             last_ts = self._last_dispatch_ts.get((acct_upper, sym_upper, bias))
             if last_ts is not None and (time.monotonic() - last_ts) < self._cooldown_seconds:
-                return {"action": "skipped_cooldown"}
+                return await self._log_patrol(
+                    account_id=acct_upper,
+                    symbol=sym_upper,
+                    plan_id=plan_id,
+                    timeframe=timeframe,
+                    bar_time=bar_time,
+                    action_taken="skipped_cooldown",
+                    summary=f"下发冷却中（{self._cooldown_seconds}s）",
+                )
 
         orders_placed = int(plan.get("orders_placed", 0) or 0)
         max_orders = int(plan.get("max_orders", 1) or 1)
         if orders_placed >= max_orders:
-            return {"action": "quota_exhausted"}
+            return await self._log_patrol(
+                account_id=acct_upper,
+                symbol=sym_upper,
+                plan_id=plan_id,
+                timeframe=timeframe,
+                bar_time=bar_time,
+                action_taken="quota_exhausted",
+                summary=f"剧本配额已用 {orders_placed}/{max_orders}（防重锁③）",
+            )
 
-        # 检查同品种队列中是否存在在途开仓指令（queued / delivered）
+        # 检查同品种队列中是否存在在途开仓指令（queued / delivered），
+        # 但只认"真正还在途"的：超过 inflight_ttl 的僵尸命令不再阻断下单。
+        # 否则 EA 丢一次 ack 就会让该品种永久无法下单（生产 2026-12-08 实例）。
+        now_ts = time.time()
+        inflight_ttl = (
+            float(self._inflight_ttl_seconds)
+            if self._inflight_ttl_seconds is not None
+            else _env_float("GB_PATROL_INFLIGHT_TTL_SECONDS", _INFLIGHT_TTL_DEFAULT_SECONDS)
+        )
         for cmd in await self._store.list_commands(account_id):
             cmd_status = str(cmd.get("status", "")).strip().lower()
             cmd_sym = str(cmd.get("symbol", "")).strip().upper()
             cmd_action = str(cmd.get("action", "")).strip().upper()
-            if (
+            if not (
                 cmd_status in ("queued", "delivered")
                 and cmd_action == "SIGNAL"
                 and (not cmd_sym or cmd_sym in (sym_upper, target_symbol.strip().upper()))
             ):
-                return {"action": "blocked_inflight_command"}
+                continue
+            age = _command_age_seconds(cmd, now_ts)
+            if age is not None and age >= inflight_ttl:
+                await self._log_patrol(
+                    account_id=acct_upper,
+                    symbol=sym_upper,
+                    plan_id=plan_id,
+                    timeframe=timeframe,
+                    bar_time=bar_time,
+                    action_taken="ignored_stale_inflight",
+                    summary=(
+                        f"忽略僵尸在途 SIGNAL {cmd.get('command_id')} "
+                        f"(status={cmd_status}, 已 {age / 3600:.1f}h ≥ TTL {inflight_ttl / 3600:.1f}h)"
+                    ),
+                    details={"command_id": cmd.get("command_id"), "age_seconds": round(age, 1)},
+                )
+                continue
+            return await self._log_patrol(
+                account_id=acct_upper,
+                symbol=sym_upper,
+                plan_id=plan_id,
+                timeframe=timeframe,
+                bar_time=bar_time,
+                action_taken="blocked_inflight_command",
+                summary=(
+                    f"在途 SIGNAL 阻断下单 {cmd.get('command_id')} "
+                    f"(status={cmd_status}, age={age if age is None else round(age / 60.0, 1)}min)"
+                ),
+                details={
+                    "action": "blocked_inflight_command",
+                    "command_id": cmd.get("command_id"),
+                    "command_status": cmd_status,
+                    "age_seconds": None if age is None else round(age, 1),
+                },
+                extra={"action": "blocked_inflight_command", "command_id": cmd.get("command_id")},
+            )
 
         # 存活 AI 持仓：任一未推保本 OR 持仓开仓价落入新剧本入场区 → 阻断加仓
         zone_low = float(plan.get("entry_zone_low") or 0)
@@ -279,9 +429,27 @@ class PatrolPipeline:
             pos_open = float(pos.get("open_price", 0) or 0)
             is_be = (pos_sl >= pos_open > 0) if "BUY" in pos_type else (0 < pos_sl <= pos_open)
             if not is_be:
-                return {"action": "blocked_unprotected_position"}
+                return await self._log_patrol(
+                    account_id=acct_upper,
+                    symbol=sym_upper,
+                    plan_id=plan_id,
+                    timeframe=timeframe,
+                    bar_time=bar_time,
+                    action_taken="blocked_unprotected_position",
+                    summary=f"存活 AI 持仓 #{pos.get('ticket')} 未推保本（防重锁④）",
+                    details={"ticket": pos.get("ticket"), "sl": pos_sl, "open_price": pos_open},
+                )
             if zone_low > 0 and zone_high > 0 and zone_low <= pos_open <= zone_high:
-                return {"action": "blocked_overlapping_zone"}
+                return await self._log_patrol(
+                    account_id=acct_upper,
+                    symbol=sym_upper,
+                    plan_id=plan_id,
+                    timeframe=timeframe,
+                    bar_time=bar_time,
+                    action_taken="blocked_overlapping_zone",
+                    summary=f"持仓 #{pos.get('ticket')} 开仓价 {pos_open} 落在新剧本入场区",
+                    details={"ticket": pos.get("ticket"), "open_price": pos_open},
+                )
 
         # ── 步骤 4：严格近区预筛（0 token 直接退出） ─────────────────────────────
         prefilter_enabled = _env_bool(
@@ -293,7 +461,19 @@ class PatrolPipeline:
             else _env_float("GB_PATROL_ZONE_BUFFER", _ZONE_BUFFER_DEFAULT)
         )
         if prefilter_enabled and (current_price < zone_low - buf or current_price > zone_high + buf):
-            return {"action": "out_of_zone"}
+            return await self._log_patrol(
+                account_id=acct_upper,
+                symbol=sym_upper,
+                plan_id=plan_id,
+                timeframe=timeframe,
+                bar_time=bar_time,
+                action_taken="out_of_zone",
+                summary=(
+                    f"现价 {current_price:.2f} 不在入场区 [{zone_low:.2f}, {zone_high:.2f}]±{buf:.1f}，"
+                    "0 token 退出"
+                ),
+                details={"current_price": current_price, "zone_low": zone_low, "zone_high": zone_high, "buffer": buf},
+            )
 
         # ── 步骤 5：AI 战术决策 ───────────────────────────────────────────────
         ai_result = await self._call_ai(
@@ -310,7 +490,16 @@ class PatrolPipeline:
         entry_price_raw = ai_result.get("entry_price")
 
         if ai_action == "HOLD":
-            return {"action": "HOLD"}
+            return await self._log_patrol(
+                account_id=acct_upper,
+                symbol=sym_upper,
+                plan_id=plan_id,
+                timeframe=timeframe,
+                bar_time=bar_time,
+                action_taken="HOLD",
+                summary=f"AI 战术决策 HOLD（现价 {current_price:.2f}）",
+                details={"reason": ai_result.get("reason")},
+            )
 
         if ai_action == "CANCEL_PENDING":
             req_ticket = int(ai_result.get("ticket") or 0)
@@ -325,7 +514,16 @@ class PatrolPipeline:
                 else sorted(set(live_ai_pending_tickets) | set(plan_pending))
             )
             if not cancel_targets:
-                return {"action": "HOLD", "reason": "no_pending_to_cancel"}
+                return await self._log_patrol(
+                    account_id=acct_upper,
+                    symbol=sym_upper,
+                    plan_id=plan_id,
+                    timeframe=timeframe,
+                    bar_time=bar_time,
+                    action_taken="no_pending_to_cancel",
+                    summary="AI 要求撤单但无挂单可撤",
+                    extra={"action": "HOLD", "reason": "no_pending_to_cancel"},
+                )
             for tid in cancel_targets:
                 await self._dispatch_command(
                     account_id,
@@ -340,17 +538,53 @@ class PatrolPipeline:
                         "reason": str(ai_result.get("reason") or "tactical_cancel"),
                     },
                 )
-            return {"action": "CANCEL_PENDING", "cancelled_tickets": cancel_targets}
+            return await self._log_patrol(
+                account_id=acct_upper,
+                symbol=sym_upper,
+                plan_id=plan_id,
+                timeframe=timeframe,
+                bar_time=bar_time,
+                action_taken="CANCEL_PENDING",
+                summary=f"AI 战术撤挂单 {cancel_targets}",
+                details={"cancelled_tickets": cancel_targets},
+                extra={"action": "CANCEL_PENDING", "cancelled_tickets": cancel_targets},
+            )
 
         if ai_action not in ("MARKET_ORDER", "PENDING_ORDER"):
-            return {"action": ai_action}
+            return await self._log_patrol(
+                account_id=acct_upper,
+                symbol=sym_upper,
+                plan_id=plan_id,
+                timeframe=timeframe,
+                bar_time=bar_time,
+                action_taken=str(ai_action or "UNKNOWN"),
+                summary=f"AI 返回无法识别的动作 {ai_action!r}",
+            )
 
         if live_ai_pending_tickets:
-            return {"action": "blocked_existing_pending"}
+            return await self._log_patrol(
+                account_id=acct_upper,
+                symbol=sym_upper,
+                plan_id=plan_id,
+                timeframe=timeframe,
+                bar_time=bar_time,
+                action_taken="blocked_existing_pending",
+                summary=f"已有 AI 挂单 {sorted(live_ai_pending_tickets)}，不再重复挂",
+                details={"pending_tickets": sorted(live_ai_pending_tickets)},
+            )
 
         # ── 步骤 6：SL/TP 锁死 + 入场钳制 + 实时 R:R + 分布式锁原子 CAS ─────────
         if ai_direction != bias.upper():
-            return {"action": "direction_mismatch", "reason": f"AI direction {ai_direction} != {bias}"}
+            return await self._log_patrol(
+                account_id=acct_upper,
+                symbol=sym_upper,
+                plan_id=plan_id,
+                timeframe=timeframe,
+                bar_time=bar_time,
+                action_taken="direction_mismatch",
+                summary=f"AI 方向 {ai_direction} 与剧本 {bias.upper()} 不一致",
+                details={"ai_direction": ai_direction, "plan_bias": bias},
+            )
 
         allowed_types = [
             str(item).strip().upper()
@@ -366,7 +600,16 @@ class PatrolPipeline:
 
         if ai_action == "MARKET_ORDER":
             if "MARKET" not in allowed_types:
-                return {"action": "order_type_not_allowed", "order_type": "MARKET"}
+                return await self._log_patrol(
+                    account_id=acct_upper,
+                    symbol=sym_upper,
+                    plan_id=plan_id,
+                    timeframe=timeframe,
+                    bar_time=bar_time,
+                    action_taken="order_type_not_allowed",
+                    summary=f"剧本不允许 MARKET 下单（allowed={allowed_types}）",
+                    details={"order_type": "MARKET", "allowed_order_types": allowed_types},
+                )
             cmd_order_type = "market"
             entry_ref = current_price
         else:
@@ -378,7 +621,16 @@ class PatrolPipeline:
                 "BUY_STOP",
                 "SELL_STOP",
             ):
-                return {"action": "order_type_not_allowed", "order_type": cmd_order_type}
+                return await self._log_patrol(
+                    account_id=acct_upper,
+                    symbol=sym_upper,
+                    plan_id=plan_id,
+                    timeframe=timeframe,
+                    bar_time=bar_time,
+                    action_taken="order_type_not_allowed",
+                    summary=f"挂单类型 {cmd_order_type} 不在剧本白名单（allowed={allowed_types}）",
+                    details={"order_type": cmd_order_type, "allowed_order_types": allowed_types},
+                )
             raw_entry = (
                 (zone_low + zone_high) / 2.0
                 if entry_price_raw is None
@@ -391,21 +643,59 @@ class PatrolPipeline:
             )
             geom_err = self._check_pending_geometry(cmd_order_type, entry_ref, current_price)
             if geom_err:
-                return {"action": "order_price_invalid", "reason": geom_err}
+                return await self._log_patrol(
+                    account_id=acct_upper,
+                    symbol=sym_upper,
+                    plan_id=plan_id,
+                    timeframe=timeframe,
+                    bar_time=bar_time,
+                    action_taken="order_price_invalid",
+                    summary=geom_err,
+                    details={
+                        "order_type": cmd_order_type,
+                        "entry": entry_ref,
+                        "current_price": current_price,
+                    },
+                )
 
         sl = float(plan.get("stop_loss") or 0)
         tp1 = float(plan.get("take_profit_1") or 0)
         tp2 = float(plan.get("take_profit_2") or 0)
         rr_err = self._check_rr(bias, entry_ref, sl, tp1, tp2)
         if rr_err:
-            return {"action": "rr_rejected", "reason": rr_err}
+            return await self._log_patrol(
+                account_id=acct_upper,
+                symbol=sym_upper,
+                plan_id=plan_id,
+                timeframe=timeframe,
+                bar_time=bar_time,
+                action_taken="rr_rejected",
+                summary=rr_err,
+                details={"entry": entry_ref, "sl": sl, "tp1": tp1, "tp2": tp2},
+            )
 
         async with self._state_manager.acquire_plan_lock(plan_id) as locked:
             if not locked:
-                return {"action": "locked"}
+                return await self._log_patrol(
+                    account_id=acct_upper,
+                    symbol=sym_upper,
+                    plan_id=plan_id,
+                    timeframe=timeframe,
+                    bar_time=bar_time,
+                    action_taken="locked",
+                    summary="剧本分布式锁被占用，本次无法下发",
+                )
             updated_plan = await self._state_manager.cas_increment_orders_placed(plan_id)
             if updated_plan is None:
-                return {"action": "quota_exhausted"}
+                return await self._log_patrol(
+                    account_id=acct_upper,
+                    symbol=sym_upper,
+                    plan_id=plan_id,
+                    timeframe=timeframe,
+                    bar_time=bar_time,
+                    action_taken="quota_exhausted",
+                    summary="CAS 配额抢占失败（并发已被其它巡检占用）",
+                )
 
             seq = int(updated_plan.get("orders_placed", 1) or 1)
             order_cmd: dict[str, Any] = {
@@ -443,7 +733,28 @@ class PatrolPipeline:
                 ),
             }
         )
-        return {"action": ai_action, "command": order_cmd}
+        # 下发成功也要落 patrol_logs（此前只有 strategy_memory_logs 一条，patrol_logs 永远为空）
+        return await self._log_patrol(
+            account_id=acct_upper,
+            symbol=sym_upper,
+            plan_id=plan_id,
+            timeframe=timeframe,
+            bar_time=bar_time,
+            action_taken=f"dispatched_{cmd_order_type.lower()}",
+            summary=(
+                f"巡检下发 {cmd_order_type} {bias.upper()} entry={entry_ref:.2f} "
+                f"SL={sl:.2f} TP1={tp1:.2f} TP2={tp2:.2f}"
+            ),
+            details={
+                "command_id": order_cmd["command_id"],
+                "order_type": cmd_order_type,
+                "entry": entry_ref,
+                "sl": sl,
+                "tp1": tp1,
+                "tp2": tp2,
+            },
+            extra={"action": ai_action, "command": order_cmd},
+        )
 
     async def run_from_store(
         self,
