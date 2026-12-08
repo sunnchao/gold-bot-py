@@ -85,6 +85,68 @@ def test_rules_stop_orders_opt_in_only() -> None:
     assert bad == {"accepted": False, "reason": "stop_direction_mismatch"}
 
 
+async def test_signal_failure_releases_quota_for_retry(store: EaStore) -> None:
+    """下单失败（split_all_failed / risk_check_failed）必须退还 CAS 抢占的配额。
+
+    生产事故 2026-12-08 13:30：GOLDM# patrol BUY_LIMIT 因 split_all_failed 失败，
+    但 orders_placed 仍为 1/1，导致这条剧本余下 90 分钟内巡检每次都是
+    quota_exhausted，永远无法重试。
+    """
+    mgr = StrategyPlanStateManager(store)
+    plan = _plan()
+    await mgr.commit_new_plan(plan)
+    await mgr.cas_increment_orders_placed(plan["plan_id"])
+
+    await store.enqueue_command(
+        "acc-1",
+        {
+            "command_id": "cmd_fail_1",
+            "action": "SIGNAL",
+            "symbol": "XAUUSD",
+            "plan_id": plan["plan_id"],
+            "strategy": "ai_signal",
+        },
+    )
+
+    res = await reconcile_patrol_order_result(
+        store, mgr, "acc-1", "cmd_fail_1", "ERROR", 0, "split_all_failed"
+    )
+    assert res["handled"] is True
+    assert res["action"] == "signal_failed_quota_released"
+
+    stored = await store.get_strategy_plan(plan["plan_id"])
+    assert stored is not None
+    assert int(stored["orders_placed"]) == 0
+    assert list(stored["active_tickets"] or []) == []
+
+
+async def test_signal_failure_does_not_release_quota_when_tickets_exist(store: EaStore) -> None:
+    """已登记 active_tickets 时不得因一次失败回报退配额（防误放已成交的单）。"""
+    mgr = StrategyPlanStateManager(store)
+    plan = _plan()
+    await mgr.commit_new_plan(plan)
+    await mgr.cas_increment_orders_placed(plan["plan_id"])
+    await store.update_strategy_plan_execution(plan["plan_id"], active_tickets=[3001])
+
+    await store.enqueue_command(
+        "acc-1",
+        {
+            "command_id": "cmd_fail_2",
+            "action": "SIGNAL",
+            "symbol": "XAUUSD",
+            "plan_id": plan["plan_id"],
+            "strategy": "ai_signal",
+        },
+    )
+
+    res = await reconcile_patrol_order_result(
+        store, mgr, "acc-1", "cmd_fail_2", "ERROR", 0, "split_all_failed"
+    )
+    assert res["handled"] is False
+    stored = await store.get_strategy_plan(plan["plan_id"])
+    assert stored is not None and int(stored["orders_placed"]) == 1
+
+
 async def test_reconcile_split_pending_and_tactical_cancel_vs_filled_quota(store: EaStore) -> None:
     mgr = StrategyPlanStateManager(store)
     plan = _plan()

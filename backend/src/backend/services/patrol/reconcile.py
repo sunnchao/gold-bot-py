@@ -68,7 +68,27 @@ async def reconcile_patrol_order_result(
 
     if action == "SIGNAL" and plan_id:
         if res_upper not in ("OK", "PARTIAL", "FILLED", "ACKED"):
-            return {"handled": False, "reason": f"signal_result_{res_upper.lower()}"}
+            # 下单失败（risk_check_failed / split_all_failed / ERROR …）：没有任何 ticket
+            # 落地，必须把 CAS 抢占的配额退回去。否则这笔剧本余下时间全被 quota_exhausted
+            # 锁死——生产 2026-12-08 13:30 GOLDM# split_all_failed 后 orders_placed=1/1，
+            # 巡检再也无法重试。只在 active_tickets 为空时退还，避免误放已成交的单。
+            plan = await store.get_strategy_plan(plan_id)
+            if plan is None:
+                return {"handled": False, "reason": f"signal_{res_upper.lower()}_plan_missing"}
+            existing = [int(t) for t in (plan.get("active_tickets") or []) if int(t) > 0]
+            placed = int(plan.get("orders_placed", 0) or 0)
+            if existing or placed <= 0:
+                return {"handled": False, "reason": f"signal_result_{res_upper.lower()}"}
+            updated = await store.update_strategy_plan_execution(plan_id, orders_placed=placed - 1)
+            if updated is not None:
+                await state_manager.sync_plan(updated)
+            return {
+                "handled": True,
+                "action": "signal_failed_quota_released",
+                "plan_id": plan_id,
+                "orders_placed": max(0, placed - 1),
+                "error_text": error_text,
+            }
         tickets = parse_split_tickets(ticket, error_text)
         if not tickets:
             return {"handled": False, "reason": "no_tickets_reported"}

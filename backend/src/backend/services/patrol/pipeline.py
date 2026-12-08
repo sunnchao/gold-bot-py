@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import time
+from datetime import UTC, datetime
 from typing import Any
 
 from backend.persistence.helpers import timestamp_millis
@@ -716,7 +717,7 @@ class PatrolPipeline:
             }
             if ai_action == "PENDING_ORDER":
                 order_cmd["entry"] = entry_ref
-                order_cmd["expiration"] = int(plan.get("expires_at") or 0)
+                order_cmd["expiration"] = await self._resolve_pending_expiration(account_id, plan)
 
             await self._dispatch_command(account_id, order_cmd)
 
@@ -850,6 +851,44 @@ class PatrolPipeline:
             outcome = self.on_command(cmd)
             if inspect.isawaitable(outcome):
                 await outcome
+
+    async def _broker_clock_offset(self, account_id: str) -> int:
+        """券商服务器时间相对 UTC 的偏移（秒），取不到时返回 0。
+
+        EA 的 OrderSend(expiration) 按 *券商服务器时间* 解释，而服务端内部一律用 UTC。
+        XM 服务器实测 UTC+2，直接下发 UTC 时间戳会让挂单在"已过期"时刻挂出。
+        """
+        heartbeat = await self._store.get_heartbeat(account_id) or {}
+        raw = str(heartbeat.get("server_time") or heartbeat.get("mt4_server_time") or "").strip()
+        if not raw:
+            return 0
+        parsed: float | None = None
+        for fmt in ("%Y.%m.%d %H:%M:%S", "%Y.%m.%d %H:%M"):
+            try:
+                parsed = datetime.strptime(raw, fmt).replace(tzinfo=UTC).timestamp()
+                break
+            except ValueError:
+                continue
+        if parsed is None:
+            return 0
+        # 心跳有传输延迟，四舍五入到整刻钟消除抖动
+        offset = parsed - time.time()
+        return int(round(offset / 900.0) * 900)
+
+    async def _resolve_pending_expiration(self, account_id: str, plan: dict[str, Any]) -> int:
+        """把剧本 expires_at（UTC epoch）换算成 EA 侧期望的服务器时间戳。
+
+        MT4/MT5 OrderSend(expiration) 按券商服务器时间解释；服务器若为 UTC+2，
+        直接下发 UTC 值会让有效期凭空缩短 2 小时——巡检剧本只有 90 分钟有效期，
+        于是挂单在"已过期"时刻被拒（2026-12-08 GOLDM# split_all_failed 实测）。
+        """
+        expires_at = int(plan.get("expires_at") or 0)
+        if expires_at <= 0:
+            return 0
+        offset = await self._broker_clock_offset(account_id)
+        # 至少保留 5 分钟余量，避免时钟抖动导致 EA 判过期
+        min_valid = int(time.time()) + offset + 300
+        return max(expires_at + offset, min_valid)
 
     async def _call_ai(
         self,

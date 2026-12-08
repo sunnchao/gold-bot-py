@@ -234,3 +234,57 @@ async def test_no_plan_is_logged(store: EaStore) -> None:
     assert result["action"] == "no_plan"
     logs = await store.list_patrol_logs("acc-1", "XAUUSD")
     assert logs and logs[0]["action_taken"] == "no_plan"
+
+
+# ---------------------------------------------------------------- 挂单过期时间时区
+
+async def test_pending_expiration_is_converted_to_broker_server_time(store: EaStore) -> None:
+    """剧本 expires_at(UTC) 必须换算成券商服务器时间再下发给 EA。
+
+    事故背景：XM 服务器 UTC+2，巡检剧本只有 90 分钟有效期，直接下发 UTC 时间戳
+    会让挂单在"已过期"时刻挂出，EA 返回 split_all_failed（2026-12-08 GOLDM#）。
+    """
+    import time as _time
+    from datetime import UTC, datetime
+
+    import pytest
+
+    from backend.services.patrol.pipeline import PatrolPipeline
+
+    pipeline = PatrolPipeline(store=store, ai_client=_FakeAI())
+
+    # 造一条心跳：服务器时间比 UTC 快 2 小时（四舍五入到整刻钟后仍为 +7200）
+    server_now = datetime.fromtimestamp(_time.time() + 7200, UTC).strftime("%Y.%m.%d %H:%M")
+    await store.save_heartbeat({"account_id": "acc-1", "server_time": server_now})
+
+    utc_expires = int(_time.time()) + 5400  # 90 分钟后
+    resolved = await pipeline._resolve_pending_expiration(  # noqa: SLF001 — 直测换算逻辑
+        "acc-1", {"expires_at": utc_expires}
+    )
+    assert resolved == pytest.approx(utc_expires + 7200, abs=1)
+
+
+async def test_pending_expiration_falls_back_to_utc_without_heartbeat(store: EaStore) -> None:
+    import time as _time
+
+    from backend.services.patrol.pipeline import PatrolPipeline
+
+    pipeline = PatrolPipeline(store=store, ai_client=_FakeAI())
+    utc_expires = int(_time.time()) + 5400
+    resolved = await pipeline._resolve_pending_expiration(  # noqa: SLF001
+        "acc-1", {"expires_at": utc_expires}
+    )
+    assert resolved >= utc_expires
+
+
+async def test_pending_expiration_keeps_minimum_margin(store: EaStore) -> None:
+    """剧本即将过期时也要给 EA 留出至少 5 分钟，避免刚下发就被判过期。"""
+    import time as _time
+
+    from backend.services.patrol.pipeline import PatrolPipeline
+
+    pipeline = PatrolPipeline(store=store, ai_client=_FakeAI())
+    resolved = await pipeline._resolve_pending_expiration(  # noqa: SLF001
+        "acc-1", {"expires_at": int(_time.time()) - 60}
+    )
+    assert resolved >= int(_time.time()) + 290
