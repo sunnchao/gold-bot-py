@@ -679,6 +679,89 @@ async def test_queues_cancel_pending_and_skips_close_for_pending_orders() -> Non
     )
 
 
+async def test_skips_cancel_pending_when_ticket_no_longer_exists() -> None:
+    """挂单已消失（前一笔取消已删单 / 已成交）时不得再下发 CANCEL_PENDING。
+
+    事故背景 2026-12-10 07:04 EA 日志：❌ 取消挂单：找不到订单 #1241857146
+    —— 同一 ticket 在 23:03:47 已取消成功，23:04:16 剧本更替、23:04:20 PM 巡检
+    又各发了一次，两次都撞 order_not_found。
+    """
+    store = create_in_memory_store()
+    await store.set_runtime_mode(ACCOUNT, "cutover")
+    await save_tradeable_heartbeat(store)
+    await store.save_positions({"account_id": ACCOUNT, "symbol": "XAGUSD", "positions": []})
+    command_lifecycle = CommandLifecycleService(store)
+    scheduler = SchedulerService(
+        FakeAnalysis(
+            lambda: {
+                "replay": {
+                    "signal": None,
+                    "position_commands": [
+                        {"action": "CANCEL_PENDING", "ticket": 42275433, "reason": "pending_tp_reached_58.36"}
+                    ],
+                }
+            }
+        ),
+        command_lifecycle,
+        None,
+        store,
+        lambda: "2026-04-13T08:00:00.000Z",
+    )
+
+    await scheduler.enqueue_position_review(ACCOUNT, "XAGUSD")
+    assert await store.list_commands(ACCOUNT) == []
+
+
+async def test_cancel_pending_cooldown_blocks_duplicate_in_next_minute() -> None:
+    """同一张挂单跨分钟重复告警只下发一次（同分钟靠 command_id 去重，跨分钟靠冷却）。"""
+    store = create_in_memory_store()
+    await store.set_runtime_mode(ACCOUNT, "cutover")
+    await save_tradeable_heartbeat(store)
+    await store.save_positions(
+        {
+            "account_id": ACCOUNT,
+            "symbol": "XAGUSD",
+            "positions": [
+                {
+                    "ticket": 42275433,
+                    "symbol": "XAGUSD",
+                    "type": "SELL_LIMIT",
+                    "order_class": "pending",
+                    "open_price": 59.5,
+                    "lots": 0.05,
+                    "sl": 59.5,
+                    "tp": 58.36,
+                }
+            ],
+        }
+    )
+    command_lifecycle = CommandLifecycleService(store)
+    now = {"value": "2026-04-13T08:00:00.000Z"}
+    scheduler = SchedulerService(
+        FakeAnalysis(
+            lambda: {
+                "replay": {
+                    "signal": None,
+                    "position_commands": [
+                        {"action": "CANCEL_PENDING", "ticket": 42275433, "reason": "pending_tp_reached_58.36"}
+                    ],
+                }
+            }
+        ),
+        command_lifecycle,
+        None,
+        store,
+        lambda: now["value"],
+    )
+
+    await scheduler.enqueue_position_review(ACCOUNT, "XAGUSD")
+    now["value"] = "2026-04-13T08:01:00.000Z"
+    await scheduler.enqueue_position_review(ACCOUNT, "XAGUSD")
+
+    commands = await store.list_commands(ACCOUNT)
+    assert len(commands) == 1
+
+
 async def test_publishes_position_triggered_replay_signals_with_positions_analysis_mode() -> None:
     store = create_in_memory_store()
     await store.set_runtime_mode(ACCOUNT, "cutover")

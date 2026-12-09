@@ -31,6 +31,8 @@ __all__ = [
 ]
 
 AI_STOP_LOSS_MODIFY_COOLDOWN_MS = 5 * 60 * 1000
+# 同一张挂单的 CANCEL_PENDING 冷却：EA 删单后快照可能还残留，防重复下发
+PM_CANCEL_COOLDOWN_MS = 5 * 60 * 1000
 AI_STOP_LOSS_PROFIT_ATR_GATE = 1.5
 MODIFY_DISTANCE_EPSILON = 1e-9
 # MT4 STOPLEVEL 最小距离比例默认值(0.05%),SL/TP 离当前价比此更近会触发 error 130
@@ -112,6 +114,7 @@ class SchedulerService:
         self._store = store
         self._now_iso = now_iso if now_iso is not None else _default_now_iso
         self._ai_stop_loss_queued_at_ms: dict[str, float] = {}
+        self._pm_cancel_queued_at_ms: dict[str, float] = {}
         self._started = False
         self._apscheduler: Any = None
         self._broker: Any = None
@@ -489,6 +492,7 @@ class SchedulerService:
             if candidate is None or await self._get_command(candidate["command_id"]) is not None:
                 continue
             await self._command_lifecycle.accept_candidate(account_id, candidate)
+            self._remember_pm_cancel_queued(account_id, symbol, candidate, now_iso)
 
     def _position_manager_command_candidate(
         self,
@@ -575,6 +579,13 @@ class SchedulerService:
                 "analysis_mode": "positions",
             }
         if command.get("action") == "CANCEL_PENDING":
+            # 挂单可能已经不在了：被前一笔取消删掉、已成交、或已过期。
+            # 不校验就会重复下发，EA 回 ❌ 找不到订单 #xxx，日志每轮刷一次。
+            position = _find_position(positions, ticket)
+            if position is None or not _is_pending_position_record(position):
+                return None
+            if self._is_pm_cancel_cooldown_active(account_id, symbol, ticket, now_iso):
+                return None
             return {
                 "command_id": command_id,
                 "action": "CANCEL_PENDING",
@@ -586,6 +597,26 @@ class SchedulerService:
                 "analysis_mode": "positions",
             }
         return None
+
+    def _is_pm_cancel_cooldown_active(
+        self, account_id: str, symbol: str, ticket: float, now_iso: str
+    ) -> bool:
+        key = f"{account_id}|{symbol.upper()}|{int(ticket)}"
+        last_ms = self._pm_cancel_queued_at_ms.get(key)
+        if last_ms is None:
+            return False
+        return _iso_to_millis(now_iso) - last_ms < PM_CANCEL_COOLDOWN_MS
+
+    def _remember_pm_cancel_queued(
+        self, account_id: str, symbol: str, candidate: dict[str, Any], now_iso: str
+    ) -> None:
+        if str(candidate.get("action") or "").upper() != "CANCEL_PENDING":
+            return
+        ticket = _number_field(candidate, "ticket")
+        if ticket <= 0:
+            return
+        key = f"{account_id}|{symbol.upper()}|{int(ticket)}"
+        self._pm_cancel_queued_at_ms[key] = _iso_to_millis(now_iso)
 
     def _is_ai_stop_loss_cooldown_active(self, account_id: str, symbol: str, candidate: dict[str, Any]) -> bool:
         if not _is_ai_stop_loss_modify_candidate(candidate):
@@ -1029,6 +1060,11 @@ def _unix_seconds(value: str) -> int:
     if millis is None:
         millis = time.time() * 1000
     return math.floor(millis / 1000)
+
+
+def _iso_to_millis(value: str) -> float:
+    millis = _parse_iso_ms(value)
+    return millis if millis is not None else time.time() * 1000
 
 
 def _parse_iso_ms(value: str) -> float | None:

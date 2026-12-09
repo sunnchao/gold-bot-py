@@ -18,6 +18,20 @@ _LEG_A_RE = re.compile(r"A=(\d+)")
 _LEG_B_RE = re.compile(r"B=(\d+)")
 
 
+def _already_gone(error_text: str) -> bool:
+    """EA 回报"目标已经不在了"——对 CANCEL_PENDING 而言等价于成功。
+
+    EA 原话：❌ 取消挂单：找不到订单 #1241857146 → error_text=order_not_found
+    """
+    text = (error_text or "").strip().lower()
+    if not text:
+        return False
+    return any(
+        marker in text
+        for marker in ("order_not_found", "not_found", "not found", "找不到订单", "no such order", "invalid_ticket")
+    )
+
+
 def parse_split_tickets(ticket: int | None, error_text: str) -> list[int]:
     """解析 EA `/order_result` 拆单回报，合并主 ticket 与 A/B 双腿 ticket 并保持有序去重。
 
@@ -107,7 +121,10 @@ async def reconcile_patrol_order_result(
             "active_tickets": merged,
         }
 
-    if action == "CANCEL_PENDING" and res_upper in ("OK", "ACKED", "DONE"):
+    if action == "CANCEL_PENDING" and (res_upper in ("OK", "ACKED", "DONE") or _already_gone(error_text)):
+        # order_not_found 说明挂单已经不在了（EA 收到重复的取消指令，第一笔已成功删单）。
+        # 目标已达成 = 幂等成功，否则 active_tickets 永远留着幽灵 ticket，
+        # 每轮巡检/剧本更替都会对着它再发一次取消，日志刷 ❌ 找不到订单。
         cancelled_tid = int(cmd.get("ticket") or ticket or 0)
         plan = (
             await store.get_strategy_plan(plan_id)
