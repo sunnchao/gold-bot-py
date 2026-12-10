@@ -147,6 +147,66 @@ async def test_signal_failure_does_not_release_quota_when_tickets_exist(store: E
     assert stored is not None and int(stored["orders_placed"]) == 1
 
 
+async def test_cancel_order_not_found_is_idempotent_success(store: EaStore) -> None:
+    """CANCEL_PENDING 撞 order_not_found = 订单本就不在，按成功清理 ticket。
+
+    EA 原话：❌ 取消挂单：找不到订单 #1241857146
+    """
+    mgr = StrategyPlanStateManager(store)
+    plan = _plan()
+    await mgr.commit_new_plan(plan)
+    await mgr.cas_increment_orders_placed(plan["plan_id"])
+    await store.update_strategy_plan_execution(plan["plan_id"], active_tickets=[7001])
+
+    await store.enqueue_command(
+        "acc-1",
+        {
+            "command_id": "pm_acc-1_XAUUSD_7001_cancel_pending_x_202612092304",
+            "action": "CANCEL_PENDING",
+            "symbol": "XAUUSD",
+            "ticket": 7001,
+        },
+    )
+
+    res = await reconcile_patrol_order_result(
+        store, mgr, "acc-1", "pm_acc-1_XAUUSD_7001_cancel_pending_x_202612092304", "ERROR", 0, "order_not_found"
+    )
+    assert res["handled"] is True
+    assert res["action"] == "cancelled_pending_reconciled"
+    stored = await store.get_strategy_plan(plan["plan_id"])
+    assert stored is not None
+    assert list(stored["active_tickets"] or []) == []
+
+
+async def test_cancel_of_foreign_ticket_does_not_touch_plan_quota(store: EaStore) -> None:
+    """取消的 ticket 不属于本剧本时，绝不能把本剧本的配额清零（否则会重复下单）。"""
+    mgr = StrategyPlanStateManager(store)
+    plan = _plan()
+    await mgr.commit_new_plan(plan)
+    await mgr.cas_increment_orders_placed(plan["plan_id"])
+    await store.update_strategy_plan_execution(plan["plan_id"], active_tickets=[7002])
+
+    await store.enqueue_command(
+        "acc-1",
+        {
+            "command_id": "cancel_superseded_acc-1_XAUUSD_9999_1796857456",
+            "action": "CANCEL_PENDING",
+            "symbol": "XAUUSD",
+            "ticket": 9999,
+        },
+    )
+
+    res = await reconcile_patrol_order_result(
+        store, mgr, "acc-1", "cancel_superseded_acc-1_XAUUSD_9999_1796857456", "ERROR", 0, "order_not_found"
+    )
+    assert res["handled"] is True
+    assert res["action"] == "cancelled_pending_not_tracked"
+    stored = await store.get_strategy_plan(plan["plan_id"])
+    assert stored is not None
+    assert int(stored["orders_placed"]) == 1
+    assert list(stored["active_tickets"] or []) == [7002]
+
+
 async def test_reconcile_split_pending_and_tactical_cancel_vs_filled_quota(store: EaStore) -> None:
     mgr = StrategyPlanStateManager(store)
     plan = _plan()

@@ -136,6 +136,19 @@ async def reconcile_patrol_order_result(
         target_plan_id = str(plan["plan_id"])
         plan_symbol = str(plan.get("symbol") or symbol).strip().upper()
         existing = [int(t) for t in (plan.get("active_tickets") or []) if int(t) > 0]
+
+        # 被取消的 ticket 必须属于本剧本才动它的配额。否则（上一份剧本 / 手工单 /
+        # 已成交转持仓的 ticket）remaining 恰好为空会把 orders_placed 清零，
+        # 让本剧本在白名单之外再下一次单 —— 只有判重才是安全的。
+        if cancelled_tid > 0 and cancelled_tid not in existing:
+            return {
+                "handled": True,
+                "action": "cancelled_pending_not_tracked",
+                "plan_id": target_plan_id,
+                "ticket": cancelled_tid,
+                "active_tickets": existing,
+            }
+
         remaining = [t for t in existing if t != cancelled_tid] if cancelled_tid > 0 else list(existing)
 
         is_supersede = (
