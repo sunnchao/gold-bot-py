@@ -334,8 +334,8 @@ async def test_plan_expires_at_is_converted_from_broker_server_time(store: EaSto
 
     plan = await store.get_strategy_plan(f"plan_ACC-1_XAUUSD_H1_{bar_time}")
     assert plan is not None
-    # 真实 UTC 过期 = bar_time - 7200 + 90min
-    assert int(plan["expires_at"]) == bar_time - 7200 + 90 * 60
+    # 真实 UTC 过期 = 开盘时间换算 UTC + 整根 K 线 + 90min 有效期
+    assert int(plan["expires_at"]) == bar_time - 7200 + 3600 + 90 * 60
 
     await s_client.close()
     await f_client.close()

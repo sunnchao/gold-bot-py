@@ -23,6 +23,7 @@ from backend.agents.tools.pi_client import PiClient
 from backend.persistence.records import EaRecord
 from backend.persistence.store import EaStore
 from backend.persistence.strategy_support import (
+    bar_close_utc,
     broker_clock_offset_seconds,
     compute_plan_expires_at,
     normalize_bar_time,
@@ -504,10 +505,11 @@ class StrategicReviewService:
     ) -> EaRecord:
         bias = str(approved.get("bias", "hold")).strip().lower()
         plan_id = f"plan_{ctx.account_id.strip().upper()}_{ctx.symbol}_{ctx.timeframe}_{ctx.bar_time}"
-        # bar_time 是券商服务器时间，expires_at 必须换算成真实 UTC 才能和
-        # time.time() 比较，否则剧本会多活一个时区差（XM = 2 小时）。
+        # bar_time 是券商服务器时间的开盘时刻：先换算成收线的真实 UTC，
+        # 再加 90/270/1500 分钟有效期。否则 get_active_plan 用 time.time()
+        # 比较时会多活一个时区差（XM = 2 小时），陈旧剧本会继续参与决策。
         expires_at = compute_plan_expires_at(
-            ctx.timeframe, ctx.bar_time, utc_offset_seconds=utc_offset_seconds
+            ctx.timeframe, bar_close_utc(ctx.timeframe, ctx.bar_time, utc_offset_seconds)
         )
         payload = {
             "summary": approved.get("summary", ""),

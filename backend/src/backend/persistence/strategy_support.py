@@ -76,6 +76,8 @@ def normalize_market_bars(bars: list[dict]) -> dict[int, dict]:
 
 # ---------------------------------------------------------------- 剧本有效期
 PLAN_TTL_MINUTES: dict[str, int] = {"H1": 90, "H4": 270, "D1": 1500}
+# bar_time 是 EA 上报的 K 线 *开盘* 时间，有效期必须从收线开始算
+TIMEFRAME_SECONDS: dict[str, int] = {"H1": 3600, "H4": 14400, "D1": 86400}
 
 
 def broker_clock_offset_seconds(server_time: str, *, now_ts: float | None = None) -> int:
@@ -100,17 +102,25 @@ def broker_clock_offset_seconds(server_time: str, *, now_ts: float | None = None
     return int(round((parsed - now) / 900.0) * 900)
 
 
-def compute_plan_expires_at(timeframe: str, bar_time: int, *, utc_offset_seconds: int = 0) -> int:
-    """Spec §5.1 自适应有效期:H1→+90m / H4→+270m / D1→+1500m。
-
-    bar_time 是券商服务器时间戳，utc_offset_seconds 为服务器相对 UTC 的偏移。
-    扣掉偏移后 expires_at 才是真正的 UTC 过期时刻——否则 get_active_plan 用
-    time.time() 比较时，剧本会多活一整个时区差（XM = 2 小时）。
-    """
+def compute_plan_expires_at(timeframe: str, bar_time: int) -> int:
+    """Spec §5.1 自适应有效期:H1→+90m / H4→+270m / D1→+1500m（基准时刻 + TTL）。"""
     minutes = PLAN_TTL_MINUTES.get(timeframe.upper())
     if minutes is None:
         raise ValueError(f"unknown strategic timeframe {timeframe!r}")
-    return int(bar_time) - int(utc_offset_seconds) + minutes * 60
+    return int(bar_time) + minutes * 60
+
+
+def bar_close_utc(timeframe: str, bar_time: int, utc_offset_seconds: int = 0) -> int:
+    """把 EA 上报的 K 线开盘时间换算成该 K 线 *收线* 的真实 UTC 时刻。
+
+    EA 的 bar_time 是券商服务器时间的开盘时刻；服务端内部一律用真实 UTC。
+    XM 服务器为 UTC+2，若直接拿 bar_time 当 UTC 会让剧本多活 2 小时。
+    """
+    tf = timeframe.upper()
+    span = TIMEFRAME_SECONDS.get(tf)
+    if span is None:
+        raise ValueError(f"unknown strategic timeframe {timeframe!r}")
+    return int(bar_time) - int(utc_offset_seconds) + span
 
 
 # ---------------------------------------------------------------- 公式特征词
