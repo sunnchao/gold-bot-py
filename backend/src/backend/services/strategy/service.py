@@ -22,7 +22,11 @@ from typing import Any
 from backend.agents.tools.pi_client import PiClient
 from backend.persistence.records import EaRecord
 from backend.persistence.store import EaStore
-from backend.persistence.strategy_support import compute_plan_expires_at, normalize_bar_time
+from backend.persistence.strategy_support import (
+    broker_clock_offset_seconds,
+    compute_plan_expires_at,
+    normalize_bar_time,
+)
 from backend.services.strategy.htf_cache import HtfStructureRefreshService, load_bars_ascending
 from backend.services.strategy.plan_cache import StrategyPlanStateManager
 from backend.services.strategy.validator import validate_strategy_plan
@@ -250,6 +254,8 @@ class StrategicReviewService:
         if previous_id is not None:
             await self._store.update_strategy_plan_status(previous_id, "refreshing")
 
+        utc_offset_seconds = await self._broker_utc_offset(account_id)
+
         ctx = await self._build_run_context(
             run_id=run_id,
             account_id=account_id,
@@ -275,7 +281,7 @@ class StrategicReviewService:
             if not isinstance(raw_plan, dict):
                 raise RuntimeError("pi-runtime did not return a valid strategy plan")
 
-            plan_record = self._build_plan_record(ctx, raw_plan)
+            plan_record = self._build_plan_record(ctx, raw_plan, utc_offset_seconds=utc_offset_seconds)
             superseded_plans = await self._state_manager.commit_new_plan(plan_record)
 
             review_summary = str(raw_plan.get("summary") or f"{tf_upper} 战略复盘生成 {plan_record['bias']} 剧本")
@@ -336,6 +342,19 @@ class StrategicReviewService:
                         if restored is not None:
                             await self._state_manager.sync_plan(restored)
                             restored_id = previous_id
+            try:
+                await self._store.save_strategy_memory_log(
+                    {
+                        "account_id": account_id,
+                        "symbol": sym_upper,
+                        "plan_id": None,
+                        "event_type": "strategic_review_failed",
+                        "summary": f"{tf_upper} 战略复盘失败：{err}"[:_MEMORY_ITEM_CHAR_LIMIT],
+                    }
+                )
+            except Exception:
+                # 观测失败不能掩盖原始错误
+                pass
             self._notify_failure(account_id, sym_upper, tf_upper, err)
             return {
                 "status": "error",
@@ -344,6 +363,14 @@ class StrategicReviewService:
             }
         finally:
             self._runs.pop(run_id, None)
+
+    async def _broker_utc_offset(self, account_id: str) -> int:
+        """券商服务器时间相对 UTC 的偏移（秒）；读不到心跳时返回 0。"""
+        try:
+            heartbeat = await self._store.get_heartbeat(account_id) or {}
+        except Exception:
+            return 0
+        return broker_clock_offset_seconds(str(heartbeat.get("server_time") or ""))
 
     async def _build_run_context(
         self,
@@ -472,10 +499,16 @@ class StrategicReviewService:
         return normalized
 
     @staticmethod
-    def _build_plan_record(ctx: RunContext, approved: dict[str, Any]) -> EaRecord:
+    def _build_plan_record(
+        ctx: RunContext, approved: dict[str, Any], *, utc_offset_seconds: int = 0
+    ) -> EaRecord:
         bias = str(approved.get("bias", "hold")).strip().lower()
         plan_id = f"plan_{ctx.account_id.strip().upper()}_{ctx.symbol}_{ctx.timeframe}_{ctx.bar_time}"
-        expires_at = compute_plan_expires_at(ctx.timeframe, ctx.bar_time)
+        # bar_time 是券商服务器时间，expires_at 必须换算成真实 UTC 才能和
+        # time.time() 比较，否则剧本会多活一个时区差（XM = 2 小时）。
+        expires_at = compute_plan_expires_at(
+            ctx.timeframe, ctx.bar_time, utc_offset_seconds=utc_offset_seconds
+        )
         payload = {
             "summary": approved.get("summary", ""),
             "conditions": approved.get("conditions", ""),

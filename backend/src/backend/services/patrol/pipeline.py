@@ -16,11 +16,11 @@ import json
 import logging
 import os
 import time
-from datetime import UTC, datetime
 from typing import Any
 
 from backend.persistence.helpers import timestamp_millis
 from backend.persistence.store import EaStore
+from backend.persistence.strategy_support import broker_clock_offset_seconds
 from backend.services.patrol.reconcile import parse_split_tickets
 from backend.services.strategy.htf_cache import load_bars_ascending
 from backend.services.strategy.plan_cache import StrategyPlanStateManager
@@ -859,21 +859,8 @@ class PatrolPipeline:
         XM 服务器实测 UTC+2，直接下发 UTC 时间戳会让挂单在"已过期"时刻挂出。
         """
         heartbeat = await self._store.get_heartbeat(account_id) or {}
-        raw = str(heartbeat.get("server_time") or heartbeat.get("mt4_server_time") or "").strip()
-        if not raw:
-            return 0
-        parsed: float | None = None
-        for fmt in ("%Y.%m.%d %H:%M:%S", "%Y.%m.%d %H:%M"):
-            try:
-                parsed = datetime.strptime(raw, fmt).replace(tzinfo=UTC).timestamp()
-                break
-            except ValueError:
-                continue
-        if parsed is None:
-            return 0
-        # 心跳有传输延迟，四舍五入到整刻钟消除抖动
-        offset = parsed - time.time()
-        return int(round(offset / 900.0) * 900)
+        raw = str(heartbeat.get("server_time") or heartbeat.get("mt4_server_time") or "")
+        return broker_clock_offset_seconds(raw)
 
     async def _resolve_pending_expiration(self, account_id: str, plan: dict[str, Any]) -> int:
         """把剧本 expires_at（UTC epoch）换算成 EA 侧期望的服务器时间戳。

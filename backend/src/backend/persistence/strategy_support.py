@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from datetime import UTC, datetime
 from typing import Any
 
@@ -77,12 +78,39 @@ def normalize_market_bars(bars: list[dict]) -> dict[int, dict]:
 PLAN_TTL_MINUTES: dict[str, int] = {"H1": 90, "H4": 270, "D1": 1500}
 
 
-def compute_plan_expires_at(timeframe: str, bar_time: int) -> int:
-    """Spec §5.1 自适应有效期:H1→+90m / H4→+270m / D1→+1500m。"""
+def broker_clock_offset_seconds(server_time: str, *, now_ts: float | None = None) -> int:
+    """券商服务器时间相对 UTC 的偏移（秒，四舍五入到整刻钟消除心跳延迟抖动）。
+
+    EA 上报的 bar_time 是 *券商服务器时间* 的 epoch，而服务端内部一律用真实 UTC 比较。
+    XM 服务器为 UTC+2，两者相差 7200 秒。解析失败返回 0（退化为旧行为）。
+    """
+    raw = (server_time or "").strip()
+    if not raw:
+        return 0
+    parsed: float | None = None
+    for fmt in ("%Y.%m.%d %H:%M:%S", "%Y.%m.%d %H:%M"):
+        try:
+            parsed = datetime.strptime(raw, fmt).replace(tzinfo=UTC).timestamp()
+            break
+        except ValueError:
+            continue
+    if parsed is None:
+        return 0
+    now = time.time() if now_ts is None else now_ts
+    return int(round((parsed - now) / 900.0) * 900)
+
+
+def compute_plan_expires_at(timeframe: str, bar_time: int, *, utc_offset_seconds: int = 0) -> int:
+    """Spec §5.1 自适应有效期:H1→+90m / H4→+270m / D1→+1500m。
+
+    bar_time 是券商服务器时间戳，utc_offset_seconds 为服务器相对 UTC 的偏移。
+    扣掉偏移后 expires_at 才是真正的 UTC 过期时刻——否则 get_active_plan 用
+    time.time() 比较时，剧本会多活一整个时区差（XM = 2 小时）。
+    """
     minutes = PLAN_TTL_MINUTES.get(timeframe.upper())
     if minutes is None:
         raise ValueError(f"unknown strategic timeframe {timeframe!r}")
-    return int(bar_time) + minutes * 60
+    return int(bar_time) - int(utc_offset_seconds) + minutes * 60
 
 
 # ---------------------------------------------------------------- 公式特征词

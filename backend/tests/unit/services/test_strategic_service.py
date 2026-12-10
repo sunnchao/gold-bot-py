@@ -294,6 +294,86 @@ async def test_strategic_review_supersedes_cancels_pending_or_triggers_catchup(
     await f_client.close()
 
 
+async def test_plan_expires_at_is_converted_from_broker_server_time(store: EaStore) -> None:
+    """剧本 expires_at 必须换算成真实 UTC，否则 get_active_plan 用 time.time() 比较时
+    剧本会多活一个时区差（XM 服务器 UTC+2 → 90 分钟有效期变成 3.5 小时）。
+
+    生产事故 2026-12-10 00:30：GOLDM# 剧本按 UTC 早该在 00:30 过期，
+    但 bar_time 是服务器时间（UTC+2），到 02:30 才算过期。
+    """
+    from datetime import UTC, datetime
+
+    await _seed_multi_tf_bars(store, "acc-1", "XAUUSD")
+    server_now = datetime.fromtimestamp(time.time() + 7200, UTC).strftime("%Y.%m.%d %H:%M")
+    await store.save_heartbeat(
+        {
+            "account_id": "acc-1",
+            "balance": 10000.0,
+            "equity": 10000.0,
+            "market_open": True,
+            "is_trade_allowed": True,
+            "server_time": server_now,
+        }
+    )
+
+    state_mgr = StrategyPlanStateManager(store)
+    htf = HtfStructureRefreshService(store)
+    plan_payload = {
+        "bias": "hold",
+        "confidence": 60,
+        "summary": "震荡",
+    }
+    s_client, f_client = _make_mock_clients(strategic_plan_body=plan_payload)
+    svc = StrategicReviewService(
+        store=store, state_manager=state_mgr, pi_client=s_client, htf_cache=htf
+    )
+
+    bar_time = int(time.time())  # 服务器语义：代表 UTC+2 的现在
+    res = await svc.run_review("acc-1", "XAUUSD", "H1", str(bar_time))
+    assert res["status"] == "ok"
+
+    plan = await store.get_strategy_plan(f"plan_ACC-1_XAUUSD_H1_{bar_time}")
+    assert plan is not None
+    # 真实 UTC 过期 = bar_time - 7200 + 90min
+    assert int(plan["expires_at"]) == bar_time - 7200 + 90 * 60
+
+    await s_client.close()
+    await f_client.close()
+
+
+async def test_strategic_review_failure_is_persisted_as_memory_log(store: EaStore) -> None:
+    """战略分析失败必须落 strategy_memory_logs —— 应用日志不进 docker logs，
+    只有 _logger.exception 等于完全不可见（2026-12-10 00:00 SILVERM 刷新失败无法回溯）。"""
+    await _seed_multi_tf_bars(store, "acc-1", "XAUUSD")
+    state_mgr = StrategyPlanStateManager(store)
+    htf = HtfStructureRefreshService(store)
+
+    captured: list[dict[str, Any]] = []
+    original = store.save_strategy_memory_log
+
+    async def spy(log: dict[str, Any]) -> None:
+        captured.append(dict(log))
+        await original(log)
+
+    store.save_strategy_memory_log = spy  # type: ignore[method-assign]
+
+    s_client, f_client = _make_mock_clients(strategic_status=500)
+    svc = StrategicReviewService(
+        store=store, state_manager=state_mgr, pi_client=s_client, htf_cache=htf
+    )
+
+    res = await svc.run_review("acc-1", "XAUUSD", "H1", str(int(time.time())))
+    assert res["status"] == "error"
+
+    events = [c for c in captured if c.get("event_type") == "strategic_review_failed"]
+    assert len(events) == 1
+    assert events[0]["symbol"] == "XAUUSD"
+    assert "战略复盘失败" in events[0]["summary"]
+
+    await s_client.close()
+    await f_client.close()
+
+
 async def test_strategic_review_failure_restores_previous_plan_and_clears_refreshing(
     store: EaStore,
 ) -> None:
