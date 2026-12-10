@@ -18,6 +18,38 @@ _LEG_A_RE = re.compile(r"A=(\d+)")
 _LEG_B_RE = re.compile(r"B=(\d+)")
 
 
+def _ticket_from_command_id(command_id: str) -> int:
+    """从命令 ID 里取出 ticket。
+
+    pm_{account}_{symbol}_{ticket}_{action}_{reason}_{minute}
+    cancel_superseded_{account}_{symbol}_{ticket}_{epoch}
+
+    pm 指令的 payload 里 ticket 字段常常是 0（只有 command_id 带 ticket），
+    取不到就会让 active_tickets 永远清不掉，同一张挂单被反复取消。
+    """
+    parts = command_id.split("_")
+    if len(parts) >= 4 and parts[0] == "pm":
+        try:
+            return int(float(parts[3]))
+        except ValueError:
+            return 0
+    if len(parts) >= 5 and parts[0] == "cancel" and parts[1] == "superseded":
+        try:
+            return int(float(parts[4]))
+        except ValueError:
+            return 0
+    return 0
+
+
+def _resolve_cancelled_ticket(cmd: dict[str, Any], ticket: int | None, command_id: str) -> int:
+    for raw in (cmd.get("ticket"), ticket):
+        if isinstance(raw, bool):
+            continue
+        if isinstance(raw, (int, float)) and raw > 0:
+            return int(raw)
+    return _ticket_from_command_id(command_id)
+
+
 def _already_gone(error_text: str) -> bool:
     """EA 回报"目标已经不在了"——对 CANCEL_PENDING 而言等价于成功。
 
@@ -125,7 +157,7 @@ async def reconcile_patrol_order_result(
         # order_not_found 说明挂单已经不在了（EA 收到重复的取消指令，第一笔已成功删单）。
         # 目标已达成 = 幂等成功，否则 active_tickets 永远留着幽灵 ticket，
         # 每轮巡检/剧本更替都会对着它再发一次取消，日志刷 ❌ 找不到订单。
-        cancelled_tid = int(cmd.get("ticket") or ticket or 0)
+        cancelled_tid = _resolve_cancelled_ticket(cmd, ticket, command_id)
         plan = (
             await store.get_strategy_plan(plan_id)
             if plan_id

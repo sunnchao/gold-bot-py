@@ -147,6 +147,43 @@ async def test_signal_failure_does_not_release_quota_when_tickets_exist(store: E
     assert stored is not None and int(stored["orders_placed"]) == 1
 
 
+async def test_cancel_ticket_is_recovered_from_command_id_when_payload_lacks_it(store: EaStore) -> None:
+    """pm 指令的 payload 不带 ticket（只写在 command_id），必须从 ID 里取回。
+
+    取不到 ticket 时 remaining 恒等于 existing，active_tickets 永远清不掉，
+    同一张挂单会被每轮巡检反复取消 → EA 刷 ❌ 找不到订单 #xxx。
+    """
+    from backend.services.patrol.reconcile import _ticket_from_command_id
+
+    assert _ticket_from_command_id(
+        "pm_81124211_GOLDM_1241857146.0_cancel_pending_pending_tp_reached_3823_06_202612092304"
+    ) == 1241857146
+    assert _ticket_from_command_id("cancel_superseded_81124211_GOLDm#_1241857146_1796857456") == 1241857146
+    assert _ticket_from_command_id("live_abc123") == 0
+
+    mgr = StrategyPlanStateManager(store)
+    plan = _plan()
+    await mgr.commit_new_plan(plan)
+    await mgr.cas_increment_orders_placed(plan["plan_id"])
+    await store.update_strategy_plan_execution(plan["plan_id"], active_tickets=[7003])
+
+    cid = "pm_acc-1_XAUUSD_7003.0_cancel_pending_pending_tp_reached_3823_06_202612092304"
+    await store.enqueue_command(
+        "acc-1",
+        {"command_id": cid, "action": "CANCEL_PENDING", "symbol": "XAUUSD", "ticket": 0},
+    )
+
+    res = await reconcile_patrol_order_result(store, mgr, "acc-1", cid, "OK", 0, "")
+    assert res["handled"] is True
+    assert res["action"] == "cancelled_pending_reconciled"
+    assert res["active_tickets"] == []
+    assert res["quota_released"] is True
+    stored = await store.get_strategy_plan(plan["plan_id"])
+    assert stored is not None
+    assert list(stored["active_tickets"] or []) == []
+    assert int(stored["orders_placed"]) == 0
+
+
 async def test_cancel_order_not_found_is_idempotent_success(store: EaStore) -> None:
     """CANCEL_PENDING 撞 order_not_found = 订单本就不在，按成功清理 ticket。
 
