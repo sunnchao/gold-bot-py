@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import logging
 import math
 import re
 from collections.abc import Awaitable, Callable
@@ -88,19 +89,32 @@ JSONDict = dict[str, Any]
 
 
 class Logger:
-    """pino 风格的最小 logger:log(context, msg),默认静默(测试可替换)。"""
+    """pino 风格的 logger 适配层:log(context, msg)，转发到标准 logging（goldbot.agents）。"""
+
+    def __init__(self, py_logger: logging.Logger | None = None) -> None:
+        self._logger = py_logger or logging.getLogger("goldbot.agents")
+
+    @staticmethod
+    def _format(obj: Any, msg: str) -> str:
+        if obj is None or obj == {}:
+            return msg
+        try:
+            ctx = json.dumps(obj, ensure_ascii=False, default=str)
+        except Exception:
+            ctx = str(obj)
+        return f"{msg} {ctx}" if msg else ctx
 
     def debug(self, obj: Any, msg: str = "") -> None:
-        pass
+        self._logger.debug("%s", self._format(obj, msg))
 
     def info(self, obj: Any, msg: str = "") -> None:
-        pass
+        self._logger.info("%s", self._format(obj, msg))
 
     def warn(self, obj: Any, msg: str = "") -> None:
-        pass
+        self._logger.warning("%s", self._format(obj, msg))
 
     def error(self, obj: Any, msg: str = "") -> None:
-        pass
+        self._logger.error("%s", self._format(obj, msg))
 
 
 _LOGGER: Logger | None = None

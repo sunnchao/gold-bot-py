@@ -1,17 +1,18 @@
 """PiClient — 内网 pi-runtime 服务的 Python HTTP 客户端（Spec §2.1）。
 
 实现既有 LlmClient 协议（stream_layered / invoke_layered / stream_invoke /
-invoke），全部经由 POST {base_url}/v1/complete 聚合推理端点；战略层循环经由
-POST {base_url}/v1/agent/strategic（run_strategic_agent）。
+invoke），全部经由 POST {base_url}/v1/complete（SSE 流式消费，无总时长上限，
+仅按逐帧读超时守卫无输出卡死）；战略层循环经由 POST {base_url}/v1/agent/strategic。
 
 - 纯 httpx 实现，无任何第三方 AI SDK 依赖（前置铁律）。
-- stopReason=error → 抛 RuntimeError，绝不发布半截内容。
-- stopReason=aborted 或 HTTP 504 → 抛 PiAbortedError，不触发主/备回退。
-- 其他主模型 HTTP 4xx/5xx → PiClient 统一切换 fallback_model 重试一次。
+- stopReason=error / 中途断流 / 缺失 done → 抛 PiStopReasonError，绝不发布半截内容。
+- stopReason=aborted / HTTP 504 / ReadTimeout → 抛 PiAbortedError，不触发主/备回退。
+- 其他主模型 HTTP 4xx/5xx → PiClient 统一切换不同 fallback_model 重试一次。
 """
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from typing import Any
 
@@ -31,7 +32,11 @@ __all__ = ["PiAbortedError", "PiClient", "PiClientConfig", "PiStopReasonError", 
 
 _COMPLETE_PATH = "/v1/complete"
 _STRATEGIC_PATH = "/v1/agent/strategic"
-_TIMEOUT_SECONDS = 120.0
+_READ_TIMEOUT_SECONDS = 65.0
+_CONNECT_TIMEOUT_SECONDS = 10.0
+_WRITE_TIMEOUT_SECONDS = 30.0
+_POOL_TIMEOUT_SECONDS = 10.0
+_VALID_SSE_STOP_REASONS = frozenset({"stop", "toolUse", "end_turn"})
 
 
 @dataclass(frozen=True)
@@ -41,15 +46,19 @@ class PiClientConfig:
     base_url: str
     main_model: str
     fallback_model: str | None = None
-    timeout_seconds: float = _TIMEOUT_SECONDS
+    timeout_seconds: float | None = None
+    read_timeout_seconds: float = _READ_TIMEOUT_SECONDS
+    connect_timeout_seconds: float = _CONNECT_TIMEOUT_SECONDS
+    write_timeout_seconds: float = _WRITE_TIMEOUT_SECONDS
+    pool_timeout_seconds: float = _POOL_TIMEOUT_SECONDS
 
 
 class PiStopReasonError(RuntimeError):
-    """stopReason=error：网关侧失败，内容不可信。"""
+    """stopReason=error 或 SSE 异常中断：内容不可信，绝不返回半截结果。"""
 
 
 class PiAbortedError(RuntimeError):
-    """stopReason=aborted：调用被中止，不触发主/备回退。"""
+    """stopReason=aborted / 504 / 空闲读超时：调用被中止，不触发主/备回退。"""
 
 
 class PiStreamResult(dict[str, Any], SupportStreamResult):
@@ -60,6 +69,7 @@ class PiStreamResult(dict[str, Any], SupportStreamResult):
         *,
         content: str,
         cache_stats: SupportCacheStats,
+        reasoning: str = "",
         tool_use: SupportToolUse | None = None,
         tool_uses: list[Any] | None = None,
         usage: dict[str, Any] | None = None,
@@ -68,12 +78,14 @@ class PiStreamResult(dict[str, Any], SupportStreamResult):
         dict.__init__(
             self,
             content=content,
+            reasoning=reasoning,
             toolUses=tool_uses or [],
             toolUse=tool_use,
             usage=usage or {},
             model=model,
         )
         SupportStreamResult.__init__(self, content=content, cache_stats=cache_stats, tool_use=tool_use)
+        self.reasoning = reasoning
 
 
 class PiClient:
@@ -82,9 +94,21 @@ class PiClient:
     def __init__(self, config: PiClientConfig, transport: httpx.AsyncBaseTransport | None = None) -> None:
         self._config = config
         self._transport = transport
+        self._complete_timeout = httpx.Timeout(
+            connect=config.connect_timeout_seconds,
+            read=config.read_timeout_seconds,
+            write=config.write_timeout_seconds,
+            pool=config.pool_timeout_seconds,
+        )
+        self._strategic_timeout = httpx.Timeout(
+            connect=config.connect_timeout_seconds,
+            read=config.timeout_seconds,
+            write=config.write_timeout_seconds,
+            pool=config.pool_timeout_seconds,
+        )
         self._client = httpx.AsyncClient(
             base_url=config.base_url.rstrip("/"),
-            timeout=config.timeout_seconds,
+            timeout=self._complete_timeout,
             transport=transport,
         )
 
@@ -128,6 +152,7 @@ class PiClient:
         messages = self._build_layered_messages(system_blocks, user_layers)
         result = await self._complete_with_fallback(messages, opts)
         content = str(result.get("content") or "")
+        reasoning = str(result.get("reasoning") or "")
         raw_usage = result.get("usage")
         usage: dict[str, Any] = raw_usage if isinstance(raw_usage, dict) else {}
         cache_stats = SupportCacheStats(
@@ -158,6 +183,7 @@ class PiClient:
                     break
         return PiStreamResult(
             content=content,
+            reasoning=reasoning,
             cache_stats=cache_stats,
             tool_use=first_tool,
             tool_uses=tool_uses,
@@ -172,7 +198,14 @@ class PiClient:
     # ------------------------------------------------------------- 战略层端点
     async def run_strategic_agent(self, payload: dict[str, Any]) -> dict[str, Any]:
         """POST /v1/agent/strategic：pi-agent-core 战略层循环。"""
-        response = await self._client.post(_STRATEGIC_PATH, json=payload)
+        try:
+            response = await self._client.post(
+                _STRATEGIC_PATH,
+                json=payload,
+                timeout=self._strategic_timeout,
+            )
+        except httpx.TimeoutException as err:
+            raise PiAbortedError(f"pi-runtime strategic timeout: {err}") from err
         return self._read_result(response, "strategic")
 
     # ------------------------------------------------------------------ 内部
@@ -261,8 +294,94 @@ class PiClient:
         return body
 
     async def _post_complete(self, body: dict[str, Any]) -> dict[str, Any]:
-        response = await self._client.post(_COMPLETE_PATH, json=body)
-        return self._read_result(response, "complete")
+        stream_body = {**body, "stream": True}
+        try:
+            async with self._client.stream(
+                "POST",
+                _COMPLETE_PATH,
+                json=stream_body,
+                headers={"accept": "text/event-stream"},
+                timeout=self._complete_timeout,
+            ) as response:
+                content_type = (response.headers.get("content-type") or "").lower()
+                if response.is_success and "text/event-stream" in content_type:
+                    return await self._read_sse_complete(response)
+                await response.aread()
+                return self._read_result(response, "complete")
+        except httpx.ReadTimeout as err:
+            raise PiAbortedError("pi-runtime complete stream read timeout (idle)") from err
+        except httpx.TimeoutException as err:
+            raise PiAbortedError(f"pi-runtime complete timeout: {err}") from err
+        except (httpx.StreamError, httpx.RemoteProtocolError) as err:
+            raise PiStopReasonError(f"pi-runtime complete stream interrupted: {err}") from err
+
+    @staticmethod
+    def _handle_sse_event(
+        event_name: str,
+        data_text: str,
+    ) -> dict[str, Any] | None:
+        if not data_text:
+            return None
+        try:
+            payload = json.loads(data_text)
+        except ValueError as err:
+            raise PiStopReasonError("pi-runtime emitted invalid SSE JSON") from err
+        if not isinstance(payload, dict):
+            raise PiStopReasonError("pi-runtime emitted non-object SSE payload")
+
+        if event_name == "error":
+            status = payload.get("status")
+            stop_reason = payload.get("stopReason")
+            err_code = payload.get("error")
+            if status == 504 or stop_reason == "aborted" or err_code == "deadline_exceeded":
+                raise PiAbortedError("pi-runtime complete deadline exceeded (HTTP 504)")
+            raise PiStopReasonError(
+                f"pi-runtime complete stream error: {err_code or stop_reason or status or 'unknown'}"
+            )
+        if event_name == "done":
+            stop_reason = payload.get("stopReason")
+            if stop_reason == "aborted":
+                raise PiAbortedError("pi-runtime returned stopReason=aborted")
+            if stop_reason == "error" or stop_reason not in _VALID_SSE_STOP_REASONS:
+                raise PiStopReasonError(f"pi-runtime returned invalid stopReason={stop_reason!r}")
+            return payload
+        return None
+
+    async def _read_sse_complete(self, response: httpx.Response) -> dict[str, Any]:
+        event_name = "message"
+        data_lines: list[str] = []
+        done_payload: dict[str, Any] | None = None
+
+        async for raw_line in response.aiter_lines():
+            line = raw_line.rstrip("\r")
+            if line == "":
+                if data_lines:
+                    result = self._handle_sse_event(event_name, "\n".join(data_lines))
+                    event_name = "message"
+                    data_lines = []
+                    if result is not None:
+                        done_payload = result
+                else:
+                    event_name = "message"
+                continue
+            if line.startswith(":"):
+                continue
+            field, _, value = line.partition(":")
+            if value.startswith(" "):
+                value = value[1:]
+            if field == "event":
+                event_name = value.strip() or "message"
+            elif field == "data":
+                data_lines.append(value)
+
+        if data_lines and done_payload is None:
+            result = self._handle_sse_event(event_name, "\n".join(data_lines))
+            if result is not None:
+                done_payload = result
+
+        if done_payload is None:
+            raise PiStopReasonError("pi-runtime complete stream ended without done event")
+        return done_payload
 
     @staticmethod
     def _read_result(response: httpx.Response, endpoint: str) -> dict[str, Any]:

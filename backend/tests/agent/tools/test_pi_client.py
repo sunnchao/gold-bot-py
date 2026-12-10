@@ -193,3 +193,233 @@ async def test_main_model_error_triggers_fallback() -> None:
     assert "deepseek-v4.1-flash" in models_tried, "主模型必须先被尝试"
     assert "deepseek-v4.1-pro" in models_tried, "主模型失败后必须切换到 fallback_model"
     assert result == "fallback ok"
+
+
+# ── SSE 流式消费、reasoning 拆分与纯空闲读超时 ─────────────────────────────────
+
+def _sse_resp(*events: tuple[str, dict], status: int = 200) -> httpx.Response:
+    chunks = "".join(f"event: {name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n" for name, payload in events)
+    return httpx.Response(
+        status,
+        headers={"content-type": "text/event-stream; charset=utf-8"},
+        content=chunks.encode("utf-8"),
+    )
+
+
+async def test_sse_stream_separates_reasoning_and_content_and_preserves_invoke_pure_content() -> None:
+    """SSE stream: true → PiStreamResult 暴露 reasoning 与纯正文，invoke/invoke_layered 只返回纯正文。"""
+    from backend.agents.tools.pi_client import PiClient, PiClientConfig
+
+    seen_bodies: list[dict] = []
+    seen_accepts: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen_bodies.append(json.loads(req.content))
+        seen_accepts.append(req.headers.get("accept", ""))
+        return _sse_resp(
+            ("reasoning", {"delta": "step 1 "}),
+            ("reasoning", {"delta": "step 2"}),
+            ("content", {"delta": "pure "}),
+            ("content", {"delta": "body"}),
+            ("tool_call", {"active": True}),
+            (
+                "done",
+                {
+                    "model": "deepseek-v4.1-flash",
+                    "content": "pure body",
+                    "reasoning": "step 1 step 2",
+                    "stopReason": "toolUse",
+                    "toolUse": {"id": "tc1", "name": "patrol_decision", "input": {"action": "HOLD"}},
+                    "usage": {"inputTokens": 50, "outputTokens": 20, "cacheReadTokens": 10},
+                    "timing": {"firstContentMs": 120, "durationMs": 450},
+                },
+            ),
+        )
+
+    cfg = PiClientConfig(base_url="http://pi-runtime:3000", main_model="deepseek-v4.1-flash")
+    client = PiClient(cfg, transport=httpx.MockTransport(handler))
+    try:
+        streamed = await client.stream_layered(["sys"], ["user"])
+        invoked = await client.invoke_layered(["sys"], ["user"])
+    finally:
+        await client.close()
+
+    assert all(body.get("stream") is True for body in seen_bodies)
+    assert all("text/event-stream" in header for header in seen_accepts)
+    assert streamed.content == "pure body"
+    assert streamed["content"] == "pure body"
+    assert streamed.reasoning == "step 1 step 2"
+    assert streamed["reasoning"] == "step 1 step 2"
+    assert streamed.tool_use is not None and streamed.tool_use.name == "patrol_decision"
+    assert invoked == "pure body"
+
+
+async def test_sse_error_event_504_raises_aborted_without_fallback() -> None:
+    """SSE event: error (status=504) → 抛 PiAbortedError 且不触发主/备回退。"""
+    from backend.agents.tools.pi_client import PiAbortedError, PiClient, PiClientConfig
+
+    models_tried: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        models_tried.append(json.loads(req.content)["model"])
+        return _sse_resp(
+            ("content", {"delta": "partial"}),
+            ("error", {"status": 504, "error": "deadline_exceeded", "stopReason": "aborted"}),
+        )
+
+    cfg = PiClientConfig(
+        base_url="http://pi-runtime:3000",
+        main_model="deepseek-v4.1-flash",
+        fallback_model="qwen4-max",
+    )
+    client = PiClient(cfg, transport=httpx.MockTransport(handler))
+    try:
+        with pytest.raises(PiAbortedError):
+            await client.stream_layered([], ["analyze"])
+    finally:
+        await client.close()
+
+    assert models_tried == ["deepseek-v4.1-flash"]
+
+
+async def test_sse_truncated_stream_without_done_raises_and_never_returns_partial() -> None:
+    """SSE 中途断流（缺少 done 事件）→ 抛 PiStopReasonError，绝不返回残缺内容。"""
+    from backend.agents.tools.pi_client import PiClient, PiClientConfig, PiStopReasonError
+
+    def handler(_req: httpx.Request) -> httpx.Response:
+        return _sse_resp(
+            ("reasoning", {"delta": "thinking"}),
+            ("content", {"delta": "half answer"}),
+        )
+
+    cfg = PiClientConfig(base_url="http://pi-runtime:3000", main_model="deepseek-v4.1-flash")
+    client = PiClient(cfg, transport=httpx.MockTransport(handler))
+    try:
+        with pytest.raises(PiStopReasonError, match="without done"):
+            await client.stream_layered([], ["analyze"])
+    finally:
+        await client.close()
+
+
+async def test_sse_error_event_502_triggers_fallback_when_distinct_model_configured() -> None:
+    """SSE event: error (status=502) → 主模型失败且存在异构 fallback 时回退一次。"""
+    from backend.agents.tools.pi_client import PiClient, PiClientConfig
+
+    models_tried: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        model = json.loads(req.content)["model"]
+        models_tried.append(model)
+        if model == "deepseek-v4.1-flash":
+            return _sse_resp(("error", {"status": 502, "error": "upstream_completion_failed", "stopReason": "error"}))
+        return _sse_resp(("done", {"model": model, "content": "recovered", "reasoning": "", "stopReason": "stop"}))
+
+    cfg = PiClientConfig(
+        base_url="http://pi-runtime:3000",
+        main_model="deepseek-v4.1-flash",
+        fallback_model="qwen4-max",
+    )
+    client = PiClient(cfg, transport=httpx.MockTransport(handler))
+    try:
+        out = await client.invoke_layered([], ["analyze"])
+    finally:
+        await client.close()
+
+    assert models_tried == ["deepseek-v4.1-flash", "qwen4-max"]
+    assert out == "recovered"
+
+
+async def test_sse_per_frame_read_timeout_allows_long_active_stream_and_aborts_on_stall() -> None:
+    """真实 loopback TCP 验证：活跃 SSE 总时长超 read_timeout 不超时；静默超 read_timeout 抛 PiAbortedError。"""
+    import asyncio
+
+    from backend.agents.tools.pi_client import PiAbortedError, PiClient, PiClientConfig
+
+    mode = {"stall": False}
+
+    async def handle_conn(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            # Consume HTTP headers + body
+            header_bytes = await reader.readuntil(b"\r\n\r\n")
+            content_length = 0
+            for line in header_bytes.decode("latin-1").split("\r\n"):
+                if line.lower().startswith("content-length:"):
+                    content_length = int(line.split(":", 1)[1].strip())
+            if content_length > 0:
+                await reader.readexactly(content_length)
+
+            writer.write(
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Type: text/event-stream; charset=utf-8\r\n"
+                b"Cache-Control: no-cache\r\n"
+                b"Connection: close\r\n\r\n"
+            )
+            await writer.drain()
+
+            if mode["stall"]:
+                writer.write(b'event: reasoning\ndata: {"delta":"start"}\n\n')
+                await writer.drain()
+                await asyncio.sleep(0.45)
+            else:
+                # 5 frames spaced 70ms apart → total 350ms >> read_timeout (180ms)
+                for idx in range(5):
+                    await asyncio.sleep(0.07)
+                    evt = f'event: content\ndata: {json.dumps({"delta": f"c{idx}"})}\n\n'.encode()
+                    writer.write(evt)
+                    await writer.drain()
+                done = {
+                    "model": "deepseek-v4.1-flash",
+                    "content": "c0c1c2c3c4",
+                    "reasoning": "",
+                    "stopReason": "stop",
+                    "usage": {"inputTokens": 10, "outputTokens": 5},
+                }
+                writer.write(f"event: done\ndata: {json.dumps(done)}\n\n".encode())
+                await writer.drain()
+        except Exception:
+            pass
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(handle_conn, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    client = PiClient(
+        PiClientConfig(
+            base_url=f"http://127.0.0.1:{port}",
+            main_model="deepseek-v4.1-flash",
+            fallback_model="qwen4-max",
+            read_timeout_seconds=0.18,
+        )
+    )
+    try:
+        # Active long stream succeeds despite total duration > read_timeout_seconds
+        res = await client.stream_layered([], ["active"])
+        assert res.content == "c0c1c2c3c4"
+
+        # Silent stall > read_timeout_seconds raises PiAbortedError
+        mode["stall"] = True
+        with pytest.raises(PiAbortedError):
+            await client.stream_layered([], ["stall"])
+    finally:
+        await client.close()
+        server.close()
+        await server.wait_closed()
+
+
+def test_dual_layer_runtime_aligns_idle_read_timeout_and_removes_hard_strategic_cap() -> None:
+    """create_dual_layer_runtime 对齐 65s 逐帧读超时（60s+5s），未设 PI_STRATEGIC_TIMEOUT_MS 时不强加总时长截断。"""
+    from unittest.mock import MagicMock
+
+    from backend.services.strategy.runtime import create_dual_layer_runtime
+
+    rt_default = create_dual_layer_runtime(store=MagicMock(), env={})
+    assert rt_default.fast_pi_client._complete_timeout.read == 65.0
+    assert rt_default.strategic_pi_client._complete_timeout.read == 65.0
+    assert rt_default.strategic_pi_client._strategic_timeout.read is None
+
+    rt_custom = create_dual_layer_runtime(
+        store=MagicMock(),
+        env={"PI_IDLE_TIMEOUT_MS": "90000", "PI_STRATEGIC_TIMEOUT_MS": "600000"},
+    )
+    assert rt_custom.fast_pi_client._complete_timeout.read == 95.0
+    assert rt_custom.strategic_pi_client._strategic_timeout.read == 600.0

@@ -410,13 +410,11 @@ class TechnicalAnalystService:
             streamed = await self.client.stream_layered(system_blocks, user_layers)
             raw = streamed.content
         except Exception as err:
-            logger.warn({"err": str(err), "symbol": symbol}, "Primary LLM model failed, trying fallback model")
-            try:
-                raw = await self.client.invoke_layered(system_blocks, user_layers)
-                logger.info({"symbol": symbol}, "Fallback model succeeded")
-            except Exception as fallback_err:
-                logger.error({"err": str(fallback_err), "symbol": symbol}, "Fallback model also failed")
-                raw = None
+            logger.error(
+                {"err": str(err), "symbol": symbol},
+                "Technical analyst LLM call failed — falling back to neutral",
+            )
+            raw = None
 
         result = parse_response(raw) if raw else None
 

@@ -1,5 +1,11 @@
 import { Agent } from '@earendil-works/pi-agent-core';
-import { isObject, STRATEGIC_MODEL } from './completion.mjs';
+import {
+  createIdleWatchdog,
+  DEFAULT_IDLE_TIMEOUT_MS,
+  hasContentActivity,
+  isObject,
+  STRATEGIC_MODEL,
+} from './completion.mjs';
 
 const readTools = [
   ['get_market_structure', 'market-context', 'Read the closed market structure and named candidate levels.'],
@@ -51,11 +57,19 @@ export function validStrategicRequest(body) {
     && typeof body.prompt === 'string' && body.prompt.length > 0;
 }
 
-export async function strategic(gateway, body, { callbackBaseUrl, sharedSecret, callbackFetch, maxTurns }, signal) {
+export async function strategic(
+  gateway,
+  body,
+  { callbackBaseUrl, sharedSecret, callbackFetch, maxTurns, idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS },
+  signal,
+) {
   const { prompt, ...scope } = body;
+  const startedAt = Date.now();
+  let firstContentAt = null;
   let approvedPlan;
   let turns = 0;
   let stopReason;
+  let timedOut = false;
 
   async function callBackend(path, input, toolSignal) {
     const callbackSignal = toolSignal ? AbortSignal.any([signal, toolSignal]) : signal;
@@ -98,12 +112,34 @@ export async function strategic(gateway, body, { callbackBaseUrl, sharedSecret, 
     initialState: { model: gateway.model(STRATEGIC_MODEL), systemPrompt, thinkingLevel: 'max', tools },
     toolExecution: 'parallel',
     identity: { attribution: null },
-    streamFn: (model, context, options) => gateway.stream(model, context, {
-      ...options, signal: options?.signal ? AbortSignal.any([signal, options.signal]) : signal,
-    }),
+    streamFn: (model, context, options) => {
+      const parentSignal = options?.signal ? AbortSignal.any([signal, options.signal]) : signal;
+      const turnWatchdog = createIdleWatchdog(idleTimeoutMs, parentSignal);
+      const upstreamOnEvent = options?.onProviderStreamEvent;
+      const stream = gateway.stream(model, context, {
+        ...options,
+        signal: turnWatchdog.signal,
+        onProviderStreamEvent: frame => {
+          upstreamOnEvent?.(frame);
+          const delta = frame?.choices?.[0]?.delta;
+          if (hasContentActivity(delta)) {
+            if (firstContentAt === null) firstContentAt = Date.now();
+            turnWatchdog.touch();
+          }
+        },
+      });
+      stream.result().then(
+        () => { if (turnWatchdog.timedOut) timedOut = true; },
+        () => { if (turnWatchdog.timedOut) timedOut = true; },
+      ).finally(() => turnWatchdog.stop());
+      return stream;
+    },
     finishTurn({ message }) {
       turns += 1;
       stopReason = message.stopReason;
+      if (timedOut || stopReason === 'aborted' || stopReason === 'error') {
+        return { action: 'end' };
+      }
       return { action: approvedPlan || turns >= maxTurns ? 'end' : 'continue' };
     },
   });
@@ -114,7 +150,16 @@ export async function strategic(gateway, body, { callbackBaseUrl, sharedSecret, 
   try {
     await agent.prompt(prompt);
     signal.throwIfAborted();
-    return { plan: approvedPlan, stopReason };
+    return {
+      plan: approvedPlan,
+      stopReason: timedOut ? 'aborted' : stopReason,
+      timedOut,
+      turns,
+      timing: {
+        firstContentMs: firstContentAt !== null ? firstContentAt - startedAt : null,
+        durationMs: Date.now() - startedAt,
+      },
+    };
   } finally {
     signal.removeEventListener('abort', abort);
   }

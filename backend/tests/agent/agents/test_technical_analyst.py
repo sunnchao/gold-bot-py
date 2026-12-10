@@ -136,18 +136,22 @@ async def test_run_parses_stream_result_and_filters_levels():
     assert result["support_levels"][0]["price"] == 2290
 
 
-async def test_run_returns_neutral_fallback_when_stream_and_invoke_fail():
+async def test_run_returns_neutral_fallback_without_duplicate_invoke_retry_and_logs(caplog):
+    from backend.agents.tools.pi_client import PiAbortedError
+
     client = FakeLlmClient(
-        stream_error=TimeoutError("timeout"),
-        invoke_error=RuntimeError("api down"),
+        stream_error=PiAbortedError("pi-runtime complete deadline exceeded (HTTP 504)"),
+        invoke_result=VALID_TECHNICAL_JSON,
     )
     service = TechnicalAnalystService(client)
 
-    result = await service.run(payload(), "XAUUSD")
+    with caplog.at_level("ERROR", logger="goldbot.agents"):
+        result = await service.run(payload(), "XAUUSD")
 
     assert len(client.stream_calls) == 1
-    assert len(client.invoke_calls) == 1
+    assert len(client.invoke_calls) == 0
     assert result == NEUTRAL_FALLBACK
+    assert any("Technical analyst LLM call failed" in rec.message for rec in caplog.records)
 
 
 async def test_run_returns_neutral_fallback_when_response_is_unparseable():

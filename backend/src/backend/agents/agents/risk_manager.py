@@ -289,12 +289,8 @@ class RiskManagerService:
             result = await self.client.stream_layered(system_blocks, user_layers)
             raw = result.content
         except Exception as err:
-            logger.warn({"err": str(err), "symbol": symbol}, "Risk manager: primary model failed, trying fallback")
-            try:
-                raw = await self.client.invoke_layered(system_blocks, user_layers)
-            except Exception as fallback_err:
-                logger.error({"err": str(fallback_err), "symbol": symbol}, "Risk manager: fallback also failed")
-                raise fallback_err
+            logger.error({"err": str(err), "symbol": symbol}, "Risk manager LLM call failed")
+            raise
 
         assessment = parse_response(raw)
 

@@ -1,6 +1,6 @@
 export const PI_AI_NATIVE_REASONING_FIELDS = ['reasoning_content', 'reasoning', 'reasoning_text'];
 
-function extractThinking(record) {
+export function extractThinking(record) {
   if (!record || typeof record !== 'object') return '';
   for (const key of PI_AI_NATIVE_REASONING_FIELDS) {
     if (typeof record[key] === 'string' && record[key]) return record[key];
@@ -77,21 +77,72 @@ export function firstValidTool(blocks, indices) {
     .sort((left, right) => left.index - right.index)[0]?.block ?? null;
 }
 
-export function splitVisibleText(rawText) {
-  if (typeof rawText !== 'string' || !rawText) return '';
-  let visible = '';
-  let cursor = 0;
-  let inThink = false;
-  while (cursor < rawText.length) {
-    const tag = inThink ? '</think>' : '<think>';
-    const index = rawText.toLowerCase().indexOf(tag, cursor);
-    if (index === -1) {
-      if (!inThink) visible += rawText.slice(cursor);
-      break;
-    }
-    if (!inThink) visible += rawText.slice(cursor, index);
-    cursor = index + tag.length;
-    inThink = !inThink;
+function trailingTagPrefixLength(lowerBuffer, tag) {
+  const maxCheck = Math.min(lowerBuffer.length, tag.length - 1);
+  for (let len = maxCheck; len >= 1; len -= 1) {
+    if (lowerBuffer.endsWith(tag.slice(0, len))) return len;
   }
-  return visible;
+  return 0;
+}
+
+export function createThinkTagSplitter({ onReasoning, onContent } = {}) {
+  let buffer = '';
+  let inThink = false;
+
+  const emit = text => {
+    if (!text) return;
+    if (inThink) onReasoning?.(text);
+    else onContent?.(text);
+  };
+
+  return {
+    push(chunk) {
+      if (typeof chunk !== 'string' || !chunk) return;
+      buffer += chunk;
+      while (buffer.length > 0) {
+        const tag = inThink ? '</think>' : '<think>';
+        const lower = buffer.toLowerCase();
+        const index = lower.indexOf(tag);
+        if (index !== -1) {
+          if (index > 0) emit(buffer.slice(0, index));
+          buffer = buffer.slice(index + tag.length);
+          inThink = !inThink;
+          continue;
+        }
+        const holdLen = trailingTagPrefixLength(lower, tag);
+        const safeLen = buffer.length - holdLen;
+        if (safeLen > 0) {
+          emit(buffer.slice(0, safeLen));
+          buffer = buffer.slice(safeLen);
+        }
+        break;
+      }
+    },
+    flush() {
+      if (buffer.length > 0) {
+        emit(buffer);
+        buffer = '';
+      }
+    },
+  };
+}
+
+export function splitReasoningAndContent(rawText) {
+  if (typeof rawText !== 'string' || !rawText) return { reasoning: '', content: '' };
+  const reasoningParts = [];
+  const contentParts = [];
+  const splitter = createThinkTagSplitter({
+    onReasoning: delta => reasoningParts.push(delta),
+    onContent: delta => contentParts.push(delta),
+  });
+  splitter.push(rawText);
+  splitter.flush();
+  return {
+    reasoning: reasoningParts.join(''),
+    content: contentParts.join(''),
+  };
+}
+
+export function splitVisibleText(rawText) {
+  return splitReasoningAndContent(rawText).content;
 }

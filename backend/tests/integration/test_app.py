@@ -2777,3 +2777,31 @@ async def test_analysis_market_status_restores_after_fresh_data() -> None:
     assert fresh_status["is_trade_allowed"] is True
     assert fresh_status["tradeable"] is True
     assert fresh_status["stale"] is False
+
+
+def test_record_http_middleware_counts_unhandled_5xx_exceptions() -> None:
+    """下游路由抛出未捕获异常导致 HTTP 500 时，Prometheus 指标也必须记录 status='5xx'。"""
+    app = create_api_app(
+        {
+            "store": create_in_memory_store(),
+            "valid_tokens": None,
+            "token_accounts": None,
+            "admin_tokens": set(),
+            "metrics_enabled": True,
+        }
+    )
+
+    @app.post("/_internal/pi/specialists/boom")
+    async def boom_route() -> None:
+        raise RuntimeError("simulated pi-runtime failure")
+
+    client = TestClient(app, raise_server_exceptions=False)
+    response = client.post("/_internal/pi/specialists/boom")
+    assert response.status_code == 500
+
+    metrics = client.get("/metrics")
+    assert metrics.status_code == 200
+    assert (
+        'goldbot_http_requests_total{method="POST",path="/_internal/pi/specialists/boom",status="5xx"} 1.0'
+        in metrics.text
+    )

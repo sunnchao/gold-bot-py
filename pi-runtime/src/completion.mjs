@@ -1,14 +1,73 @@
 import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completions.lazy';
 import { createModels, createProvider } from '@earendil-works/pi-ai/models';
-import { splitVisibleText } from './thinking.mjs';
+import { createThinkTagSplitter, extractThinking, splitReasoningAndContent } from './thinking.mjs';
 
 export const STRATEGIC_MODEL = 'qwen4-max';
 export const FAST_MODEL = 'deepseek-v4.1-flash';
+export const DEFAULT_IDLE_TIMEOUT_MS = 60000;
 
 const provider = 'goldbot-gateway';
 const cacheKey = 'gold-analysis';
-const reasoningModel = model => /kimi|moonshot|qwen/i.test(model);
 export const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+
+export function hasToolCallActivity(toolCalls) {
+  if (!Array.isArray(toolCalls) || toolCalls.length === 0) return false;
+  return toolCalls.some(call => {
+    if (!call || typeof call !== 'object') return false;
+    if (typeof call.id === 'string' && call.id.length > 0) return true;
+    const fn = call.function;
+    if (!fn || typeof fn !== 'object') return false;
+    return (typeof fn.name === 'string' && fn.name.length > 0)
+      || (typeof fn.arguments === 'string' && fn.arguments.length > 0);
+  });
+}
+
+export function hasContentActivity(delta) {
+  if (!delta || typeof delta !== 'object') return false;
+  if (extractThinking(delta).length > 0) return true;
+  if (typeof delta.content === 'string' && delta.content.length > 0) return true;
+  return hasToolCallActivity(delta.tool_calls);
+}
+
+export function createIdleWatchdog(idleTimeoutMs, parentSignal) {
+  const controller = new AbortController();
+  let timedOut = false;
+  let timer;
+
+  const arm = () => {
+    clearTimeout(timer);
+    if (controller.signal.aborted) return;
+    timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort(new Error(`Idle timeout exceeded (${idleTimeoutMs}ms without content)`));
+    }, idleTimeoutMs);
+    timer.unref?.();
+  };
+
+  const onParentAbort = () => {
+    clearTimeout(timer);
+    controller.abort(parentSignal.reason);
+  };
+
+  if (parentSignal?.aborted) {
+    controller.abort(parentSignal.reason);
+  } else {
+    parentSignal?.addEventListener('abort', onParentAbort, { once: true });
+    arm();
+  }
+
+  return {
+    signal: controller.signal,
+    touch: () => arm(),
+    stop: () => {
+      clearTimeout(timer);
+      parentSignal?.removeEventListener('abort', onParentAbort);
+    },
+    get timedOut() {
+      return timedOut;
+    },
+  };
+}
 
 export function createGateway({ baseUrl, apiKey, modelIds, fetch, maxRetries, enablePromptCaching }) {
   const models = createModels({ identity: { attribution: null } });
@@ -18,12 +77,12 @@ export function createGateway({ baseUrl, apiKey, modelIds, fetch, maxRetries, en
     api: openAICompletionsApi(),
     models: Array.from(modelIds, id => ({
       id, name: id, api: 'openai-completions', provider, baseUrl,
-      input: ['text'], reasoning: reasoningModel(id), contextWindow: 128000, maxTokens: 32768,
+      input: ['text'], reasoning: true, contextWindow: 128000, maxTokens: 32768,
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       compat: {
         maxTokensField: 'max_tokens', supportsDeveloperRole: false, supportsStrictMode: false,
         supportsStore: false, supportsFinishReason: true, supportsReasoningEffort: true,
-        requiresReasoningContentOnAssistantMessages: reasoningModel(id),
+        requiresReasoningContentOnAssistantMessages: true,
       },
     })),
   }));
@@ -31,19 +90,31 @@ export function createGateway({ baseUrl, apiKey, modelIds, fetch, maxRetries, en
   return {
     model: id => models.getModel(provider, id),
     stream(model, context, options = {}) {
-      const { requestCacheKey, onProviderStreamEvent, ...streamOptions } = options;
+      const {
+        requestCacheKey,
+        thinking,
+        reasoningEffort,
+        reasoning,
+        onProviderStreamEvent,
+        ...streamOptions
+      } = options;
       const samplingParams = {};
-      if (reasoningModel(model.id)) {
+      if (thinking !== undefined) {
+        samplingParams.thinking = thinking;
+      } else if (reasoning !== undefined) {
         samplingParams.thinking = { type: 'enabled' };
-        samplingParams.reasoning_effort = 'max';
-        if (enablePromptCaching || requestCacheKey === cacheKey) samplingParams.prompt_cache_key = cacheKey;
-      } else if (/deepseek/i.test(model.id)) {
-        samplingParams.thinking = { type: 'disabled' };
-        samplingParams.reasoning_effort = 'max';
+      }
+      if (reasoningEffort !== undefined) {
+        samplingParams.reasoning_effort = reasoningEffort;
+      } else if (reasoning !== undefined) {
+        samplingParams.reasoning_effort = reasoning;
+      }
+      if (enablePromptCaching || requestCacheKey === cacheKey) {
+        samplingParams.prompt_cache_key = cacheKey;
       }
       return models.stream(model, context, {
         ...streamOptions, fetch, maxRetries, cacheRetention: 'none', samplingParams,
-        maxTokens: reasoningModel(model.id) ? 32768 : options.maxTokens ?? 16384,
+        maxTokens: options.maxTokens ?? 32768,
         onProviderStreamEvent,
       });
     },
@@ -89,34 +160,124 @@ function usageTotals(usage, raw) {
     totalTokens: inputTokens + outputTokens, cacheMissTokens: raw?.prompt_cache_miss_tokens ?? 0 };
 }
 
-export async function complete(gateway, body, { tools, toolChoice }, signal) {
+export async function complete(
+  gateway,
+  body,
+  { tools, toolChoice },
+  signalOrOptions,
+) {
+  const opts = signalOrOptions instanceof AbortSignal
+    ? { signal: signalOrOptions }
+    : (signalOrOptions ?? {});
+  const { signal, idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS, onEvent } = opts;
+
+  const startedAt = Date.now();
+  let firstContentAt = null;
   const indices = new Map();
   let rawUsage;
-  const result = await gateway.stream(gateway.model(body.model), {
-    systemPrompt: body.messages[0]?.role === 'system' ? body.messages[0].content : body.system,
-    messages: body.messages.filter(message => message.role === 'user').map(message => ({ ...message, timestamp: 0 })),
-    tools,
-  }, {
-    signal, maxTokens: body.max_tokens, temperature: body.temperature ?? 0.1, toolChoice,
-    requestCacheKey: body.prompt_cache_key,
-    onProviderStreamEvent: frame => {
-      const choice = frame?.choices?.[0];
-      rawUsage = frame?.usage ?? choice?.usage ?? rawUsage;
-      for (const [pos, call] of (choice?.delta?.tool_calls ?? []).entries()) {
-        if (call.id) indices.set(call.id, Number.isSafeInteger(call.index) ? call.index : pos);
-      }
+  let seenProviderFrame = false;
+  const reasoningParts = [];
+  const contentParts = [];
+
+  const thinkTagSplitter = createThinkTagSplitter({
+    onReasoning: delta => {
+      reasoningParts.push(delta);
+      onEvent?.('reasoning', { delta });
     },
-  }).result();
-  if (signal.aborted) return { stopReason: 'aborted' };
-  if (!['stop', 'toolUse'].includes(result.stopReason)) return { stopReason: result.stopReason };
+    onContent: delta => {
+      contentParts.push(delta);
+      onEvent?.('content', { delta });
+    },
+  });
+
+  const watchdog = createIdleWatchdog(idleTimeoutMs, signal);
+  let result;
+  try {
+    result = await gateway.stream(gateway.model(body.model), {
+      systemPrompt: body.messages[0]?.role === 'system' ? body.messages[0].content : body.system,
+      messages: body.messages.filter(message => message.role === 'user').map(message => ({ ...message, timestamp: 0 })),
+      tools,
+    }, {
+      signal: watchdog.signal,
+      maxTokens: body.max_tokens,
+      temperature: body.temperature ?? 0.1,
+      toolChoice,
+      requestCacheKey: body.prompt_cache_key,
+      thinking: body.thinking,
+      reasoningEffort: body.reasoning_effort,
+      onProviderStreamEvent: frame => {
+        seenProviderFrame = true;
+        const choice = frame?.choices?.[0];
+        rawUsage = frame?.usage ?? choice?.usage ?? rawUsage;
+        for (const [pos, call] of (choice?.delta?.tool_calls ?? []).entries()) {
+          if (call.id) indices.set(call.id, Number.isSafeInteger(call.index) ? call.index : pos);
+        }
+        const delta = choice?.delta;
+        if (!delta || typeof delta !== 'object') return;
+        const nativeReasoning = extractThinking(delta);
+        const rawContent = typeof delta.content === 'string' && delta.content.length > 0 ? delta.content : '';
+        const toolActive = hasToolCallActivity(delta.tool_calls);
+        if (nativeReasoning || rawContent || toolActive) {
+          if (firstContentAt === null) firstContentAt = Date.now();
+          watchdog.touch();
+        }
+        if (nativeReasoning) {
+          reasoningParts.push(nativeReasoning);
+          onEvent?.('reasoning', { delta: nativeReasoning });
+        }
+        if (rawContent) {
+          thinkTagSplitter.push(rawContent);
+        }
+        if (toolActive) {
+          onEvent?.('tool_call', { active: true });
+        }
+      },
+    }).result();
+  } finally {
+    watchdog.stop();
+  }
+
+  thinkTagSplitter.flush();
+  const timing = {
+    firstContentMs: firstContentAt !== null ? firstContentAt - startedAt : null,
+    durationMs: Date.now() - startedAt,
+  };
+
+  if (watchdog.timedOut) return { stopReason: 'aborted', timedOut: true, timing };
+  if (signal?.aborted) return { stopReason: 'aborted', timedOut: false, timing };
+  if (!['stop', 'toolUse'].includes(result.stopReason)) {
+    return {
+      stopReason: result.stopReason,
+      ...(result.errorMessage ? { errorMessage: result.errorMessage } : {}),
+      timedOut: false,
+      timing,
+    };
+  }
+
+  if (!seenProviderFrame) {
+    for (const block of result.content) {
+      if (block.type === 'thinking' && typeof block.thinking === 'string' && block.thinking) {
+        reasoningParts.push(block.thinking);
+      } else if (block.type === 'text' && typeof block.text === 'string' && block.text) {
+        const split = splitReasoningAndContent(block.text);
+        if (split.reasoning) reasoningParts.push(split.reasoning);
+        if (split.content) contentParts.push(split.content);
+      }
+    }
+  }
 
   const first = result.content.filter(block => block.type === 'toolCall' && !block.argumentsError
     && isObject(block.arguments) && tools.some(tool => tool.name === block.name))
     .sort((left, right) => (indices.get(left.id) ?? Infinity) - (indices.get(right.id) ?? Infinity))[0];
-  const text = result.content.filter(block => block.type === 'text').map(block => block.text).join('');
+
   return {
-    model: body.model, content: splitVisibleText(text), stopReason: result.stopReason,
+    model: body.model,
+    content: contentParts.join(''),
+    reasoning: reasoningParts.join(''),
+    stopReason: result.stopReason,
     toolUse: first ? { id: first.id, name: first.name, input: first.arguments } : null,
-    usage: usageTotals(result.usage, rawUsage), rawUsage: rawUsage ?? null,
+    usage: usageTotals(result.usage, rawUsage),
+    rawUsage: rawUsage ?? null,
+    timing,
   };
 }

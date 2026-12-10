@@ -331,23 +331,26 @@ def _register_metrics_middleware(app: FastAPI) -> None:
     @app.middleware("http")
     async def record_http(request: Request, call_next: Callable[..., Any]) -> Response:
         start = time.monotonic()
-        response = await call_next(request)
-        duration_ms = (time.monotonic() - start) * 1000
-        path = request.url.path
-        if path in ("/docs", "/openapi.json", "/redoc"):
-            return response
+        status_code = 500
         try:
-            app.state.http_metrics.record(
-                {
-                    "method": request.method,
-                    "url": path,
-                    "status_code": response.status_code,
-                    "duration_ms": duration_ms,
-                }
-            )
-        except Exception:  # 指标记录失败不影响业务
-            pass
-        return response
+            response = await call_next(request)
+            status_code = response.status_code
+            return response
+        finally:
+            duration_ms = (time.monotonic() - start) * 1000
+            path = request.url.path
+            if path not in ("/docs", "/openapi.json", "/redoc"):
+                try:
+                    app.state.http_metrics.record(
+                        {
+                            "method": request.method,
+                            "url": path,
+                            "status_code": status_code,
+                            "duration_ms": duration_ms,
+                        }
+                    )
+                except Exception:  # 指标记录失败不影响业务
+                    pass
 
 
 def _register_ea_endpoints(app: FastAPI) -> None:

@@ -115,15 +115,19 @@ async def test_run_zeroes_sl_outside_instrument_price_range():
     assert any("AI止损" in w for w in result["warnings"])
 
 
-async def test_run_raises_when_both_models_fail():
+async def test_run_raises_without_duplicate_invoke_layered_retry(caplog):
+    from backend.agents.tools.pi_client import PiAbortedError
+
     client = FakeLlmClient(
-        stream_error=TimeoutError("timeout"),
-        invoke_error=RuntimeError("fallback api down"),
+        stream_error=PiAbortedError("pi-runtime complete deadline exceeded (HTTP 504)"),
+        invoke_result=RISK_MARKDOWN,
     )
     service = RiskManagerService(client)
 
-    with pytest.raises(RuntimeError, match="fallback api down"):
-        await service.run(technical=None, payload=payload(), symbol="XAUUSD")
+    with caplog.at_level("ERROR", logger="goldbot.agents"):
+        with pytest.raises(PiAbortedError, match="504"):
+            await service.run(technical=None, payload=payload(), symbol="XAUUSD")
 
     assert len(client.stream_calls) == 1
-    assert len(client.invoke_calls) == 1
+    assert len(client.invoke_calls) == 0
+    assert any("Risk manager LLM call failed" in rec.message for rec in caplog.records)

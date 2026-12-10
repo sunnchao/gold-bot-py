@@ -128,8 +128,17 @@ def create_dual_layer_runtime(
     shared_secret = (source.get("PI_RUNTIME_SHARED_SECRET") or "").strip()
     redis_url = (source.get("GB_REDIS_URL") or source.get("REDIS_URL") or "").strip()
 
-    strategic_timeout = _parse_timeout_seconds(source.get("PI_STRATEGIC_TIMEOUT_MS"), 540.0)
-    fast_timeout = _parse_timeout_seconds(source.get("PI_COMPLETION_TIMEOUT_MS"), 30.0)
+    strategic_timeout_raw = source.get("PI_STRATEGIC_TIMEOUT_MS")
+    strategic_timeout = (
+        _parse_timeout_seconds(strategic_timeout_raw, 0.0)
+        if (strategic_timeout_raw and strategic_timeout_raw.strip())
+        else None
+    )
+    idle_timeout = _parse_timeout_seconds(
+        source.get("PI_IDLE_TIMEOUT_MS") or source.get("PI_COMPLETION_TIMEOUT_MS"),
+        60.0,
+    )
+    read_timeout = idle_timeout + 5.0
 
     resolved_strategic_pi = strategic_pi_client or PiClient(
         PiClientConfig(
@@ -137,6 +146,7 @@ def create_dual_layer_runtime(
             main_model=strategic_model,
             fallback_model=source.get("LLM_FALLBACK_MODEL") or None,
             timeout_seconds=strategic_timeout,
+            read_timeout_seconds=read_timeout,
         )
     )
     resolved_fast_pi = fast_pi_client or PiClient(
@@ -144,7 +154,7 @@ def create_dual_layer_runtime(
             base_url=pi_url,
             main_model=fast_model,
             fallback_model=None,
-            timeout_seconds=fast_timeout,
+            read_timeout_seconds=read_timeout,
         )
     )
 

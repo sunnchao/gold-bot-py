@@ -1,6 +1,14 @@
 import { createServer } from 'node:http';
 import { pathToFileURL } from 'node:url';
-import { complete, completionTools, createGateway, FAST_MODEL, isObject, STRATEGIC_MODEL } from './completion.mjs';
+import {
+  complete,
+  completionTools,
+  createGateway,
+  DEFAULT_IDLE_TIMEOUT_MS,
+  FAST_MODEL,
+  isObject,
+  STRATEGIC_MODEL,
+} from './completion.mjs';
 import { strategic, validStrategicRequest } from './strategic.mjs';
 
 const maxBodyBytes = 2 * 1024 * 1024;
@@ -10,11 +18,49 @@ const allowedCompletionFields = new Set([
   'prompt_cache_key', 'reasoning_effort', 'thinking', 'system', 'stream',
 ]);
 
+function createDefaultLogger() {
+  return (level, event, fields = {}) => {
+    const entry = JSON.stringify({ ts: new Date().toISOString(), level, event, ...fields });
+    const stream = level === 'error' || level === 'warn' ? process.stderr : process.stdout;
+    stream.write(`${entry}\n`);
+  };
+}
+
 function send(response, status, value) {
   if (!response.destroyed && !response.writableEnded) {
     response.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
     response.end(JSON.stringify(value));
   }
+}
+
+function startSse(response) {
+  if (!response.destroyed && !response.writableEnded) {
+    response.socket?.setTimeout?.(0);
+    response.writeHead(200, {
+      'content-type': 'text/event-stream; charset=utf-8',
+      'cache-control': 'no-cache, no-store',
+      connection: 'keep-alive',
+      'x-accel-buffering': 'no',
+    });
+    response.flushHeaders?.();
+  }
+}
+
+function sendSseEvent(response, eventName, value) {
+  if (!response.destroyed && !response.writableEnded) {
+    response.write(`event: ${eventName}\ndata: ${JSON.stringify(value)}\n\n`);
+  }
+}
+
+function endSse(response) {
+  if (!response.destroyed && !response.writableEnded) {
+    response.end();
+  }
+}
+
+function parseOptionalInt(value) {
+  if (value === undefined || value === null || String(value).trim() === '') return undefined;
+  return Number(value);
 }
 
 async function readBody(request) {
@@ -32,7 +78,7 @@ async function readBody(request) {
   }
 }
 
-function completionRequest(body, modelIds, timeoutMs, maxRetries) {
+function completionRequest(body, modelIds) {
   if (!isObject(body) || Object.keys(body).some(key => !allowedCompletionFields.has(key))
     || !modelIds.has(body.model) || !Array.isArray(body.messages) || !body.messages.length
     || !body.messages.some(message => message?.role === 'user')
@@ -58,14 +104,17 @@ export function createPiServer({
   sharedSecret,
   callbackFetch = globalThis.fetch,
   enablePromptCaching = false,
-  maxTimeoutMs = 120000,
   maxRetries = 2,
   maxTurns = 8,
-  completionTimeoutMs = 15000,
-  strategicTimeoutMs = 8 * 60 * 1000,
-  maxInFlight = 8,
+  idleTimeoutMs,
+  completionTimeoutMs,
+  strategicTimeoutMs = null,
+  maxInFlight,
+  maxStrategicInFlight = 8,
+  maxCompletionInFlight,
   fetch,
   host = '0.0.0.0',
+  logger = createDefaultLogger(),
 } = {}) {
   const target = new URL(baseUrl);
   const callback = new URL(callbackBaseUrl);
@@ -80,12 +129,18 @@ export function createPiServer({
   if (typeof sharedSecret !== 'string' || sharedSecret.length < 32 || sharedSecret.length > 256) {
     throw new Error('PI_RUNTIME_SHARED_SECRET must contain 32 to 256 characters');
   }
-  if (![maxTimeoutMs, completionTimeoutMs, strategicTimeoutMs, maxRetries, maxTurns, maxInFlight]
+
+  const resolvedIdleTimeoutMs = idleTimeoutMs ?? completionTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
+  const resolvedMaxCompletionInFlight = maxCompletionInFlight ?? maxInFlight ?? 32;
+  const resolvedMaxStrategicInFlight = maxStrategicInFlight;
+
+  if (![resolvedIdleTimeoutMs, maxRetries, maxTurns, resolvedMaxStrategicInFlight, resolvedMaxCompletionInFlight]
     .every(Number.isSafeInteger)
-    || maxTimeoutMs < 1 || maxTimeoutMs > maxTimerMs || completionTimeoutMs < 1
-    || completionTimeoutMs > maxTimeoutMs || strategicTimeoutMs < 1 || strategicTimeoutMs > maxTimerMs
+    || resolvedIdleTimeoutMs < 1 || resolvedIdleTimeoutMs > maxTimerMs
+    || (strategicTimeoutMs !== null && (!Number.isSafeInteger(strategicTimeoutMs) || strategicTimeoutMs < 1 || strategicTimeoutMs > maxTimerMs))
     || maxRetries < 0 || maxRetries > 5 || maxTurns < 1 || maxTurns > 12
-    || maxInFlight < 1 || maxInFlight > 32) {
+    || resolvedMaxStrategicInFlight < 1 || resolvedMaxStrategicInFlight > 64
+    || resolvedMaxCompletionInFlight < 1 || resolvedMaxCompletionInFlight > 128) {
     throw new Error('Invalid timeout, turn, retry or concurrency configuration');
   }
   const allowedModels = new Set(modelIds.map(value => value.trim()).filter(Boolean));
@@ -93,63 +148,308 @@ export function createPiServer({
     throw new Error('Both strategic and specialist models must be configured');
   }
 
-  const gateway = createGateway({ baseUrl: target.href.replace(/\/$/, ''), apiKey, modelIds: [...allowedModels],
-    fetch, maxRetries, enablePromptCaching });
-  let inFlight = 0;
-  // 并发上限：战略(1)+补跑巡检+专家/快速调用会叠加，4 会让突发请求直接 503 busy。
-  const maximumInFlight = maxInFlight;
-  const server = createServer({ headersTimeout: 10000, requestTimeout: 15000 }, async (request, response) => {
+  const gateway = createGateway({
+    baseUrl: target.href.replace(/\/$/, ''),
+    apiKey,
+    modelIds: [...allowedModels],
+    fetch,
+    maxRetries,
+    enablePromptCaching,
+  });
+
+  // 独立并发池：战略长连接与专员 /v1/complete 短/流式调用互不阻塞，彻底消除高品种数死锁
+  let strategicInFlight = 0;
+  let completionInFlight = 0;
+  const inFlightSnapshot = () => ({ strategic: strategicInFlight, completion: completionInFlight });
+
+  const logRequest = ({
+    endpoint,
+    model = null,
+    stream = false,
+    status,
+    stopReason = null,
+    durationMs,
+    firstContentMs = null,
+    reasoningChars = 0,
+    contentChars = 0,
+    error = null,
+  }) => {
+    const level = status >= 500 ? 'error' : status >= 400 ? 'warn' : 'info';
+    logger(level, 'request_completed', {
+      endpoint,
+      model,
+      stream,
+      status,
+      stopReason,
+      durationMs,
+      firstContentMs,
+      reasoningChars,
+      contentChars,
+      inFlight: inFlightSnapshot(),
+      ...(error ? { error } : {}),
+    });
+  };
+
+  const server = createServer({ headersTimeout: 10000, requestTimeout: 30000 }, async (request, response) => {
     if (request.method === 'GET' && request.url === '/healthz') return send(response, 200, { status: 'ok' });
     if (request.method !== 'POST' || !['/v1/complete', '/v1/agent/strategic'].includes(request.url)) {
       request.resume();
       return send(response, 404, { error: 'not_found' });
     }
-    if (inFlight >= maximumInFlight) {
-      request.resume();
-      return send(response, 503, { error: 'busy' });
+
+    const endpoint = request.url;
+    const isComplete = endpoint === '/v1/complete';
+    const startedAt = Date.now();
+
+    if (isComplete) {
+      if (completionInFlight >= resolvedMaxCompletionInFlight) {
+        request.resume();
+        send(response, 503, { error: 'busy', pool: 'completion' });
+        logRequest({ endpoint, status: 503, durationMs: Date.now() - startedAt, error: 'busy:completion' });
+        return;
+      }
+      completionInFlight += 1;
+    } else {
+      if (strategicInFlight >= resolvedMaxStrategicInFlight) {
+        request.resume();
+        send(response, 503, { error: 'busy', pool: 'strategic' });
+        logRequest({ endpoint, model: STRATEGIC_MODEL, status: 503, durationMs: Date.now() - startedAt, error: 'busy:strategic' });
+        return;
+      }
+      strategicInFlight += 1;
     }
-    inFlight += 1;
+
+    request.socket?.setTimeout?.(0);
     const disconnect = new AbortController();
     response.once('close', () => { if (!response.writableFinished) disconnect.abort(); });
-    let deadline;
+
+    let sseStarted = false;
+    let wantsStream = false;
+    let reqModel = isComplete ? null : STRATEGIC_MODEL;
+    let strategicDeadline;
+
     try {
       const body = await readBody(request);
-      if (body === null) return send(response, 413, { error: 'body_too_large' });
-      if (body === undefined) return send(response, 400, { error: 'invalid_json' });
-      if (disconnect.signal.aborted) return;
-      if (request.url === '/v1/complete') {
-        const parsed = completionRequest(body, allowedModels, maxTimeoutMs, maxRetries);
-        if (!parsed) return send(response, 400, { error: 'invalid_completion_request' });
-        deadline = AbortSignal.timeout(Math.min(completionTimeoutMs, maxTimeoutMs));
-        const signal = AbortSignal.any([disconnect.signal, deadline]);
-        const result = await complete(gateway, body, parsed, signal);
-        if (disconnect.signal.aborted) return;
-        if (deadline.aborted || result.stopReason === 'aborted') return send(response, 504, { error: 'deadline_exceeded' });
-        if (result.stopReason === 'stop' || result.stopReason === 'toolUse') return send(response, 200, result);
-        return send(response, 502, { error: 'upstream_completion_failed', stopReason: result.stopReason });
+      if (body === null) {
+        send(response, 413, { error: 'body_too_large' });
+        logRequest({ endpoint, model: reqModel, status: 413, durationMs: Date.now() - startedAt, error: 'body_too_large' });
+        return;
       }
-      if (!validStrategicRequest(body)) return send(response, 400, { error: 'invalid_strategic_request' });
+      if (body === undefined) {
+        send(response, 400, { error: 'invalid_json' });
+        logRequest({ endpoint, model: reqModel, status: 400, durationMs: Date.now() - startedAt, error: 'invalid_json' });
+        return;
+      }
+      if (disconnect.signal.aborted) return;
+
+      if (isComplete) {
+        reqModel = typeof body.model === 'string' ? body.model : null;
+        wantsStream = body.stream === true
+          || String(request.headers.accept || '').toLowerCase().includes('text/event-stream');
+        const parsed = completionRequest(body, allowedModels);
+        if (!parsed) {
+          send(response, 400, { error: 'invalid_completion_request' });
+          logRequest({
+            endpoint, model: reqModel, stream: wantsStream, status: 400,
+            durationMs: Date.now() - startedAt, error: 'invalid_completion_request',
+          });
+          return;
+        }
+
+        if (wantsStream) {
+          startSse(response);
+          sseStarted = true;
+        }
+
+        const result = await complete(gateway, body, parsed, {
+          signal: disconnect.signal,
+          idleTimeoutMs: resolvedIdleTimeoutMs,
+          onEvent: wantsStream
+            ? (eventName, payload) => sendSseEvent(response, eventName, payload)
+            : undefined,
+        });
+
+        if (disconnect.signal.aborted) {
+          logRequest({
+            endpoint, model: reqModel, stream: wantsStream, status: 499,
+            stopReason: 'aborted',
+            durationMs: result.timing?.durationMs ?? (Date.now() - startedAt),
+            firstContentMs: result.timing?.firstContentMs ?? null,
+            error: 'client_disconnected',
+          });
+          return;
+        }
+
+        if (result.timedOut || result.stopReason === 'aborted') {
+          if (wantsStream) {
+            sendSseEvent(response, 'error', { status: 504, error: 'deadline_exceeded', stopReason: 'aborted' });
+            endSse(response);
+          } else {
+            send(response, 504, { error: 'deadline_exceeded' });
+          }
+          logRequest({
+            endpoint, model: reqModel, stream: wantsStream, status: 504,
+            stopReason: 'aborted',
+            durationMs: result.timing?.durationMs ?? (Date.now() - startedAt),
+            firstContentMs: result.timing?.firstContentMs ?? null,
+            error: 'deadline_exceeded',
+          });
+          return;
+        }
+
+        if (result.stopReason === 'stop' || result.stopReason === 'toolUse') {
+          if (wantsStream) {
+            sendSseEvent(response, 'done', result);
+            endSse(response);
+          } else {
+            send(response, 200, result);
+          }
+          logRequest({
+            endpoint, model: reqModel, stream: wantsStream, status: 200,
+            stopReason: result.stopReason,
+            durationMs: result.timing?.durationMs ?? (Date.now() - startedAt),
+            firstContentMs: result.timing?.firstContentMs ?? null,
+            reasoningChars: result.reasoning?.length ?? 0,
+            contentChars: result.content?.length ?? 0,
+          });
+          return;
+        }
+
+        if (wantsStream) {
+          sendSseEvent(response, 'error', {
+            status: 502,
+            error: 'upstream_completion_failed',
+            stopReason: result.stopReason,
+          });
+          endSse(response);
+        } else {
+          send(response, 502, { error: 'upstream_completion_failed', stopReason: result.stopReason });
+        }
+        logRequest({
+          endpoint, model: reqModel, stream: wantsStream, status: 502,
+          stopReason: result.stopReason,
+          durationMs: result.timing?.durationMs ?? (Date.now() - startedAt),
+          firstContentMs: result.timing?.firstContentMs ?? null,
+          error: result.errorMessage || 'upstream_completion_failed',
+        });
+        return;
+      }
+
+      if (!validStrategicRequest(body)) {
+        send(response, 400, { error: 'invalid_strategic_request' });
+        logRequest({ endpoint, model: reqModel, status: 400, durationMs: Date.now() - startedAt, error: 'invalid_strategic_request' });
+        return;
+      }
       if (body.model !== undefined || body.tools !== undefined || body.messages !== undefined
         || body.callbackBaseUrl !== undefined || body.systemPrompt !== undefined) {
-        return send(response, 400, { error: 'invalid_strategic_request' });
+        send(response, 400, { error: 'invalid_strategic_request' });
+        logRequest({ endpoint, model: reqModel, status: 400, durationMs: Date.now() - startedAt, error: 'invalid_strategic_request' });
+        return;
       }
-      deadline = AbortSignal.timeout(strategicTimeoutMs);
-      const result = await strategic(gateway, body,
-        { callbackBaseUrl: callback.href, sharedSecret, callbackFetch, maxTurns },
-        AbortSignal.any([disconnect.signal, deadline]));
-      if (disconnect.signal.aborted) return;
-      if (deadline.aborted || result.stopReason === 'aborted') return send(response, 504, { error: 'deadline_exceeded' });
-      if (result.stopReason === 'error') return send(response, 502, { error: 'strategic_agent_failed' });
-      if (!result.plan) return send(response, 422, { error: 'strategy_not_submitted' });
-      return send(response, 200, { plan: result.plan, terminate: true });
-    } catch {
-      if (!disconnect.signal.aborted) send(response, deadline?.aborted ? 504 : 502,
-        { error: deadline?.aborted ? 'deadline_exceeded' : 'upstream_completion_failed' });
+
+      let strategicSignal = disconnect.signal;
+      if (strategicTimeoutMs !== null) {
+        strategicDeadline = AbortSignal.timeout(strategicTimeoutMs);
+        strategicSignal = AbortSignal.any([disconnect.signal, strategicDeadline]);
+      }
+
+      const result = await strategic(gateway, body, {
+        callbackBaseUrl: callback.href,
+        sharedSecret,
+        callbackFetch,
+        maxTurns,
+        idleTimeoutMs: resolvedIdleTimeoutMs,
+      }, strategicSignal);
+
+      if (disconnect.signal.aborted) {
+        logRequest({
+          endpoint, model: reqModel, status: 499, stopReason: 'aborted',
+          durationMs: result.timing?.durationMs ?? (Date.now() - startedAt),
+          firstContentMs: result.timing?.firstContentMs ?? null,
+          error: 'client_disconnected',
+        });
+        return;
+      }
+
+      if (strategicDeadline?.aborted || result.timedOut || result.stopReason === 'aborted') {
+        send(response, 504, { error: 'deadline_exceeded' });
+        logRequest({
+          endpoint, model: reqModel, status: 504, stopReason: 'aborted',
+          durationMs: result.timing?.durationMs ?? (Date.now() - startedAt),
+          firstContentMs: result.timing?.firstContentMs ?? null,
+          error: 'deadline_exceeded',
+        });
+        return;
+      }
+      if (result.stopReason === 'error') {
+        send(response, 502, { error: 'strategic_agent_failed' });
+        logRequest({
+          endpoint, model: reqModel, status: 502, stopReason: 'error',
+          durationMs: result.timing?.durationMs ?? (Date.now() - startedAt),
+          firstContentMs: result.timing?.firstContentMs ?? null,
+          error: 'strategic_agent_failed',
+        });
+        return;
+      }
+      if (!result.plan) {
+        send(response, 422, { error: 'strategy_not_submitted' });
+        logRequest({
+          endpoint, model: reqModel, status: 422, stopReason: result.stopReason ?? null,
+          durationMs: result.timing?.durationMs ?? (Date.now() - startedAt),
+          firstContentMs: result.timing?.firstContentMs ?? null,
+          error: 'strategy_not_submitted',
+        });
+        return;
+      }
+
+      send(response, 200, { plan: result.plan, terminate: true });
+      logRequest({
+        endpoint, model: reqModel, status: 200, stopReason: result.stopReason ?? 'toolUse',
+        durationMs: result.timing?.durationMs ?? (Date.now() - startedAt),
+        firstContentMs: result.timing?.firstContentMs ?? null,
+      });
+    } catch (err) {
+      const isTimeout = Boolean(strategicDeadline?.aborted);
+      const status = isTimeout ? 504 : 502;
+      const errCode = isTimeout ? 'deadline_exceeded' : 'upstream_completion_failed';
+      if (!disconnect.signal.aborted) {
+        if (sseStarted) {
+          sendSseEvent(response, 'error', { status, error: errCode, stopReason: isTimeout ? 'aborted' : 'error' });
+          endSse(response);
+        } else {
+          send(response, status, { error: errCode });
+        }
+      }
+      logRequest({
+        endpoint, model: reqModel, stream: wantsStream,
+        status: disconnect.signal.aborted ? 499 : status,
+        stopReason: isTimeout ? 'aborted' : 'error',
+        durationMs: Date.now() - startedAt,
+        error: disconnect.signal.aborted ? 'client_disconnected' : (err?.message || errCode),
+      });
     } finally {
-      inFlight -= 1;
+      if (isComplete) completionInFlight -= 1;
+      else strategicInFlight -= 1;
     }
   });
-  server.listenInternal = port => server.listen(port, host);
+
+  // 禁止 Node HTTP server 底层 socket 超时掐断长活跃 SSE 流
+  server.setTimeout(0);
+
+  server.listenInternal = port => server.listen(port, host, () => {
+    const bound = server.address();
+    logger('info', 'pi_runtime_started', {
+      host,
+      port: typeof bound === 'object' && bound ? bound.port : port,
+      models: [...allowedModels],
+      maxStrategicInFlight: resolvedMaxStrategicInFlight,
+      maxCompletionInFlight: resolvedMaxCompletionInFlight,
+      idleTimeoutMs: resolvedIdleTimeoutMs,
+      strategicTimeoutMs,
+      maxRetries,
+      enablePromptCaching,
+    });
+  });
   return server;
 }
 
@@ -169,12 +469,16 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     callbackBaseUrl: env.PI_CALLBACK_BASE_URL || 'http://backend:8000',
     sharedSecret: env.PI_RUNTIME_SHARED_SECRET,
     enablePromptCaching: env.LLM_ENABLE_PROMPT_CACHING === 'true',
-    maxTimeoutMs: env.LLM_TIMEOUT ? Number(env.LLM_TIMEOUT) : 120000,
     maxRetries: env.LLM_MAX_RETRIES !== undefined && env.LLM_MAX_RETRIES !== '' ? Number(env.LLM_MAX_RETRIES) : 2,
-    maxTurns: env.PI_STRATEGIC_MAX_TURNS ? Number(env.PI_STRATEGIC_MAX_TURNS) : 8,
-    completionTimeoutMs: env.PI_COMPLETION_TIMEOUT_MS ? Number(env.PI_COMPLETION_TIMEOUT_MS) : 15000,
-    strategicTimeoutMs: env.PI_STRATEGIC_TIMEOUT_MS ? Number(env.PI_STRATEGIC_TIMEOUT_MS) : 8 * 60 * 1000,
-    maxInFlight: env.PI_RUNTIME_MAX_INFLIGHT ? Number(env.PI_RUNTIME_MAX_INFLIGHT) : 8,
+    maxTurns: parseOptionalInt(env.PI_STRATEGIC_MAX_TURNS) ?? 8,
+    idleTimeoutMs: parseOptionalInt(env.PI_IDLE_TIMEOUT_MS)
+      ?? parseOptionalInt(env.PI_COMPLETION_TIMEOUT_MS)
+      ?? DEFAULT_IDLE_TIMEOUT_MS,
+    strategicTimeoutMs: parseOptionalInt(env.PI_STRATEGIC_TIMEOUT_MS) ?? null,
+    maxStrategicInFlight: parseOptionalInt(env.PI_RUNTIME_MAX_STRATEGIC_INFLIGHT) ?? 8,
+    maxCompletionInFlight: parseOptionalInt(env.PI_RUNTIME_MAX_COMPLETION_INFLIGHT)
+      ?? parseOptionalInt(env.PI_RUNTIME_MAX_INFLIGHT)
+      ?? 32,
     host: env.PI_RUNTIME_HOST || '0.0.0.0',
   });
   server.listenInternal(Number(env.PI_RUNTIME_PORT || 3000));
