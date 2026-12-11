@@ -137,10 +137,9 @@ MICRO_BASE_ALIASES: dict[str, str] = {
 
 
 def _has_micro_contract_suffix(raw_symbol: str) -> bool:
-    normalized = raw_symbol.strip()
-    if "#" in normalized:
-        return True
-    return bool(re.search(r"m$", re.sub(r"[^A-Za-z0-9]", "", normalized), re.IGNORECASE))
+    """去除 '#' 等符号后以 m/M 结尾才视为微合约；US100Cash# 等标准 CFD 不误判为微合约。"""
+    alnum = re.sub(r"[^A-Za-z0-9]", "", raw_symbol.strip())
+    return bool(re.search(r"m$", alnum, re.IGNORECASE))
 
 
 def _with_lot_bounds(profile: SymbolProfile, raw_symbol: str) -> SymbolProfile:

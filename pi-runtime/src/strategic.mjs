@@ -14,7 +14,6 @@ const readTools = [
   ['run_technical_specialist', 'specialists/technical', 'Request technical analysis.'],
   ['run_sr_specialist', 'specialists/sr', 'Request support and resistance analysis.'],
   ['run_risk_specialist', 'specialists/risk', 'Request a read-only risk assessment.'],
-  ['run_arbitration_specialist', 'specialists/arbitration', 'Request an assessment of conflicting structures.'],
 ];
 
 const submission = {
@@ -22,6 +21,10 @@ const submission = {
   additionalProperties: false,
   required: ['bias', 'confidence', 'summary'],
   properties: {
+    active_plan_status: {
+      enum: ['keep', 'invalidate', 'none'],
+      description: 'When an active plan exists, set keep if it remains valid or invalidate if invalidated; set none when no active plan exists.',
+    },
     bias: { enum: ['buy', 'sell', 'hold'] },
     confidence: { type: 'integer', minimum: 0, maximum: 100 },
     summary: { type: 'string', minLength: 1, maxLength: 300 },
@@ -40,6 +43,10 @@ const submission = {
 
 const systemPrompt = `You review a single symbol and never place, modify or cancel orders.
 Read market structure and live exposure before proposing a directional plan. The specialist tools can run in parallel.
+Ignore account unrealized floating loss or equity drawdown; judge setups solely on market structure, technical context, and R:R.
+When an active plan is provided, first judge whether its thesis and structure remain valid (within its 3-trading-day hard limit):
+- If still valid, call submit_strategy_plan with active_plan_status="keep", bias matching the active plan, confidence, and summary explaining why it stays valid.
+- If invalidated, call submit_strategy_plan with active_plan_status="invalidate" and submit the replacement plan (or bias="hold" if no valid setup exists).
 Use absolute prices supported by the market structure IDs. Quote the ID and its exact price for each stop or target basis.
 A stop must lie beyond the referenced structure. The two targets must match candidate structural levels.
 Never derive SL or TP from ATR, fixed points, percentages or rounding. At the midpoint and the worst entry edge,

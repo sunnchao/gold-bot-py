@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import math
 import time
 from collections.abc import Callable
@@ -11,7 +12,9 @@ from typing import Any
 from backend.observability._types import MetricsRegistry
 from backend.persistence.store import EaStore
 
-__all__ = ["create_store_metrics_collector"]
+__all__ = ["StoreMetricsCollector", "StoreMetricsSnapshot", "create_store_metrics_collector"]
+
+_DEFAULT_MAX_CONCURRENCY = 10
 
 
 @dataclass
@@ -53,14 +56,32 @@ class StoreMetricsCollector:
     metrics: MetricsRegistry
     store: EaStore
     now: Callable[[], float] | None = None
+    max_concurrency: int = _DEFAULT_MAX_CONCURRENCY
 
     async def collect(self) -> StoreMetricsSnapshot:
         account_ids = await self.store.list_account_ids()
-        positions_seen = 0
+        if not account_ids:
+            return StoreMetricsSnapshot(accounts=0, heartbeats=0, positions=0)
+
+        semaphore = asyncio.Semaphore(max(1, int(self.max_concurrency)))
+
+        async def _guarded(coro: Any) -> Any:
+            async with semaphore:
+                return await coro
+
+        async def _fetch_account(account_id: str) -> tuple[str, dict | None, list[str]]:
+            heartbeat, symbols = await asyncio.gather(
+                _guarded(self.store.get_heartbeat(account_id)),
+                _guarded(self.store.list_symbols(account_id)),
+            )
+            return account_id, heartbeat, symbols
+
+        account_results = await asyncio.gather(*(_fetch_account(aid) for aid in account_ids))
+
+        symbol_pairs: list[tuple[str, str]] = []
         heartbeats_seen = 0
 
-        for account_id in account_ids:
-            heartbeat = await self.store.get_heartbeat(account_id)
+        for account_id, heartbeat, symbols in account_results:
             if heartbeat:
                 heartbeats_seen += 1
                 ts = as_number(heartbeat.get("timestamp"))
@@ -71,7 +92,7 @@ class StoreMetricsCollector:
                 if ts is not None:
                     self.metrics.ea_heartbeat_timestamp.labels(account_id).set(ts)
                 else:
-                    now_ms = (self.now() if self.now is not None else time.time() * 1000)
+                    now_ms = self.now() if self.now is not None else time.time() * 1000
                     self.metrics.ea_heartbeat_timestamp.labels(account_id).set(math.floor(now_ms / 1000))
                 equity = as_number(heartbeat.get("equity"))
                 if equity is not None:
@@ -92,17 +113,30 @@ class StoreMetricsCollector:
                 if daily_pl is not None:
                     self.metrics.account_daily_pl.labels(account_id).set(daily_pl)
 
-            symbols = await self.store.list_symbols(account_id)
             for symbol in symbols:
-                tick = await self.store.get_latest_tick(account_id, symbol)
-                if tick:
-                    spread = as_number(tick.get("spread"))
-                    if spread is not None:
-                        self.metrics.spread_points.labels(account_id, symbol).set(spread)
+                symbol_pairs.append((account_id, symbol))
 
-                positions = await self.store.get_positions(account_id, symbol)
-                positions_seen += len(positions)
-                self.metrics.account_positions.labels(account_id, symbol).set(len(positions))
+        async def _fetch_symbol(account_id: str, symbol: str) -> tuple[str, str, dict | None, list[dict]]:
+            tick, positions = await asyncio.gather(
+                _guarded(self.store.get_latest_tick(account_id, symbol)),
+                _guarded(self.store.get_positions(account_id, symbol)),
+            )
+            return account_id, symbol, tick, positions
+
+        symbol_results = (
+            await asyncio.gather(*(_fetch_symbol(aid, sym) for aid, sym in symbol_pairs))
+            if symbol_pairs
+            else []
+        )
+
+        positions_seen = 0
+        for account_id, symbol, tick, positions in symbol_results:
+            if tick:
+                spread = as_number(tick.get("spread"))
+                if spread is not None:
+                    self.metrics.spread_points.labels(account_id, symbol).set(spread)
+            positions_seen += len(positions)
+            self.metrics.account_positions.labels(account_id, symbol).set(len(positions))
 
         return StoreMetricsSnapshot(
             accounts=len(account_ids), heartbeats=heartbeats_seen, positions=positions_seen
@@ -115,4 +149,5 @@ def create_store_metrics_collector(options: dict) -> StoreMetricsCollector:
         metrics=options["metrics"],
         store=options["store"],
         now=options.get("now"),
+        max_concurrency=int(options.get("max_concurrency", _DEFAULT_MAX_CONCURRENCY)),
     )

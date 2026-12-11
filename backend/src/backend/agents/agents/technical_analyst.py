@@ -10,7 +10,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 from typing import Any
 
@@ -18,12 +17,13 @@ from backend.agents.agents._support import (
     LlmClient,
     SystemBlock,
     UserLayer,
+    build_json_repair_prompt,
     clean_sr_levels,
     filter_valid_prices,
     find_psychological_levels,
     get_logger,
     get_symbol_profile,
-    safe_parse_response,
+    parse_json_with_error,
     select_indicator,
     stable_stringify,
     validate_technical_analysis,
@@ -355,23 +355,39 @@ def normalize_enums(data: Any) -> Any:
     return obj
 
 
+_TECHNICAL_JSON_SCHEMA_HINT = """{
+  "bias": "bullish" | "bearish" | "neutral",
+  "confidence": 0-100,
+  "phase": "trending" | "ranging" | "breakout" | "reversal" | "consolidation",
+  "indicators_summary": "<string>",
+  "support_levels": [
+    {"price": 3650.0, "type": "support", "strength": "strong", "timeframe": "H1", "touches": 3}
+  ],
+  "resistance_levels": [
+    {"price": 3700.0, "type": "resistance", "strength": "moderate", "timeframe": "H4", "touches": 2}
+  ],
+  "recommendation": "hold" | "close" | "partial_close" | "trail_stop" | "none",
+  "rationale": "<string>"
+}"""
+
+
+def parse_response_with_error(raw: str) -> tuple[JSONDict | None, str | None]:
+    """解析技术分析 JSON；失败时返回具体错误信息供 AI 修复。"""
+    parsed, err = parse_json_with_error(
+        raw,
+        validate_technical_analysis,
+        lambda obj: clean_sr_levels(normalize_enums(obj)),
+    )
+    if parsed is not None:
+        return parsed, None
+    get_logger().warn({"raw": (raw or "")[:200], "err": err}, "technicalAnalyst: parse failed")
+    return None, err or "invalid technical JSON"
+
+
 def parse_response(raw: str) -> JSONDict | None:
     """镜像 parseResponse:JSON 提取 -> normalizeEnums -> cleanSRLevels -> 校验。"""
-    json_match = re.search(r"\{[\s\S]*\}", raw)
-    if not json_match:
-        get_logger().warn({"raw": raw[:200]}, "technicalAnalyst: no JSON found")
-        return None
-    try:
-        parsed = json.loads(json_match.group(0))
-    except (TypeError, ValueError) as err:
-        get_logger().warn(
-            {"raw": raw[:200], "err": str(err)},
-            "technicalAnalyst: JSON.parse failed",
-        )
-        return None
-    normalized = normalize_enums(parsed)
-    cleaned = clean_sr_levels(normalized)
-    return safe_parse_response(json.dumps(cleaned), validate_technical_analysis, {"agent": "technical"})
+    result, _ = parse_response_with_error(raw)
+    return result
 
 
 NEUTRAL_FALLBACK: JSONDict = {
@@ -416,7 +432,22 @@ class TechnicalAnalystService:
             )
             raw = None
 
-        result = parse_response(raw) if raw else None
+        result, parse_err = parse_response_with_error(raw) if raw else (None, None)
+
+        if not result and raw and parse_err:
+            logger.warn(
+                {"symbol": symbol, "err": parse_err},
+                "Technical analysis parse failed — requesting AI JSON repair",
+            )
+            repair_prompt = build_json_repair_prompt(raw, parse_err, _TECHNICAL_JSON_SCHEMA_HINT)
+            try:
+                repaired = await self.client.stream_layered(
+                    system_blocks, [UserLayer(text=repair_prompt, cacheable=False)]
+                )
+                result, _ = parse_response_with_error(repaired.content)
+            except Exception as err:  # noqa: BLE001
+                logger.warn({"symbol": symbol, "err": str(err)}, "Technical JSON repair call failed")
+                result = None
 
         if not result:
             logger.error({"symbol": symbol}, "Technical analysis parse failed — returning neutral fallback")

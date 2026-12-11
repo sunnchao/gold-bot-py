@@ -344,3 +344,48 @@ class TestMarketFilterParity:
 
         assert "spread.too_wide" in rejected["reason_codes"]
         assert rejected["blocked"] is True
+
+    def test_uses_balance_over_depressed_equity_for_risk_lots(self) -> None:
+        """订单创建不考虑账户浮亏：balance > 0 时按 balance 计算 2% 风险手数。"""
+        input_ = valid_input()
+        input_["runtime"]["balance"] = 10000.0
+        input_["runtime"]["equity"] = 200.0  # 严重浮亏下若用 equity 会导致 lots.below_min_after_clamp
+        input_["runtime"]["freeMargin"] = 1000.0
+
+        result = evaluate_risk_gate(input_)
+
+        assert result["status"] == "accepted"
+        assert result["allowedLots"] == pytest.approx(0.2)
+        assert result["maxRiskLots"] >= 0.2
+
+    def test_us100cash_close_window_allows_weekday_sessions_and_blocks_weekend_or_friday_close(self) -> None:
+        """US100Cash# 工作日正常时段（如周四 15:00 UTC）不得被误判为收盘窗口。"""
+        # 周四 15:00 UTC（美股正常开盘时段）
+        thu = valid_market_filter_input()
+        thu["symbol"] = "US100Cash#"
+        thu["now"] = "2026-06-04T15:00:00.000Z"
+        thu["runtime"]["lastTickAt"] = "2026-06-04T14:59:50.000Z"
+        thu["state"]["tick"] = {"symbol": "US100Cash#", "bid": 25000.0, "ask": 25001.5, "spread": 1.5}
+        res_thu = evaluate_market_filters(thu)
+        assert "session.friday_close_window" not in res_thu["reason_codes"]
+        assert res_thu["blocked"] is False
+
+        # 周五 20:30 UTC → 命中周五收盘窗口
+        fri = valid_market_filter_input()
+        fri["symbol"] = "US100Cash#"
+        fri["now"] = "2026-06-05T20:30:00.000Z"
+        fri["runtime"]["lastTickAt"] = "2026-06-05T20:29:50.000Z"
+        fri["state"]["tick"] = {"symbol": "US100Cash#", "bid": 25000.0, "ask": 25001.5, "spread": 1.5}
+        res_fri = evaluate_market_filters(fri)
+        assert "session.friday_close_window" in res_fri["reason_codes"]
+        assert res_fri["blocked"] is True
+
+        # 周六 12:00 UTC → 命中周末休市窗口
+        sat = valid_market_filter_input()
+        sat["symbol"] = "US100Cash#"
+        sat["now"] = "2026-06-06T12:00:00.000Z"
+        sat["runtime"]["lastTickAt"] = "2026-06-06T11:59:50.000Z"
+        sat["state"]["tick"] = {"symbol": "US100Cash#", "bid": 25000.0, "ask": 25001.5, "spread": 1.5}
+        res_sat = evaluate_market_filters(sat)
+        assert "session.friday_close_window" in res_sat["reason_codes"]
+        assert res_sat["blocked"] is True

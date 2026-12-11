@@ -384,6 +384,7 @@ test('strategic corrects a rejected proposal and returns the Python-approved pla
       assert.equal(body.reasoning_effort, 'max');
       assert.deepEqual(body.thinking, { type: 'enabled' });
       assert.ok(!body.tools.some(entry => entry.function.name.includes('order')));
+      assert.ok(!body.tools.some(entry => entry.function.name === 'run_arbitration_specialist'));
       turns += 1;
       if (turns === 1) {
         return sse(chunk({ tool_calls: [tool(0, 'memory', '{}', 'get_strategy_memory')] }, 'tool_calls'));
@@ -393,6 +394,7 @@ test('strategic corrects a rejected proposal and returns the Python-approved pla
       }
       assert.ok(turns < 4, 'validated submission should end the loop');
       return sse(chunk({ tool_calls: [tool(0, `submit${turns}`, JSON.stringify({
+        active_plan_status: 'invalidate',
         bias: 'hold', confidence: 72, summary: 'Wait for confirmation',
       }), 'submit_strategy_plan')] }, 'tool_calls'));
     },
@@ -509,4 +511,35 @@ test('structured logging emits startup and request metadata without leaking secr
   const serialized = JSON.stringify(logs);
   assert.ok(!serialized.includes(settings.apiKey), 'must never log API key');
   assert.ok(!serialized.includes(testSecret), 'must never log shared secret');
+});
+
+test('strategic supports active_plan_status keep when AI judges active plan still valid', async t => {
+  let submittedInput;
+  const kept = { active_plan_status: 'keep', kept_plan_id: 'plan-1', bias: 'buy', confidence: 80 };
+  const request = await start(t, {
+    fetch: async (_resource, init) => {
+      const body = JSON.parse(init.body);
+      const submitTool = body.tools.find(entry => entry.function.name === 'submit_strategy_plan');
+      assert.deepEqual(submitTool.function.parameters.properties.active_plan_status.enum, ['keep', 'invalidate', 'none']);
+      return sse(chunk({ tool_calls: [tool(0, 'keep1', JSON.stringify({
+        active_plan_status: 'keep',
+        bias: 'buy',
+        confidence: 80,
+        summary: 'Active plan thesis still holds',
+      }), 'submit_strategy_plan')] }, 'tool_calls'));
+    },
+    callbackFetch: async (url, init) => {
+      const { input } = JSON.parse(init.body);
+      if (new URL(url).pathname === '/_internal/pi/submit-strategy-plan') {
+        submittedInput = input;
+        return Response.json({ passed: true, plan: kept, terminate: true });
+      }
+      return Response.json({});
+    },
+  });
+
+  const response = await request('/v1/agent/strategic', strategy);
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { plan: kept, terminate: true });
+  assert.equal(submittedInput.active_plan_status, 'keep');
 });

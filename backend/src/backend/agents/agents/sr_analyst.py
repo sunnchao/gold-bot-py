@@ -9,11 +9,11 @@
 from __future__ import annotations
 
 import json
-import re
 from typing import Any
 
 from backend.agents.agents._support import (
     LlmClient,
+    build_json_repair_prompt,
     clean_sr_levels,
     detect_format,
     extract_fields,
@@ -23,8 +23,8 @@ from backend.agents.agents._support import (
     get_logger,
     get_string_field,
     get_symbol_profile,
+    parse_json_with_error,
     parse_sr_levels,
-    safe_parse_response,
     select_indicator,
     split_sections,
     validate_sr_levels,
@@ -37,15 +37,27 @@ __all__ = [
     "extract_strategy",
     "parse_markdown_sr",
     "parse_response",
+    "parse_response_with_error",
 ]
 
 JSONDict = dict[str, Any]
 
+_SR_JSON_SCHEMA_HINT = """{
+  "support_levels": [
+    {"price": 3650.0, "strength": "strong", "timeframe": "H4", "touches": 4}
+  ],
+  "resistance_levels": [
+    {"price": 3700.0, "strength": "strong", "timeframe": "H1", "touches": 5}
+  ],
+  "recommendation": "观望 (Hold)",
+  "rationale": "支撑阻力简评 (S/R summary)"
+}"""
+
 
 def build_system_prompt(profile: JSONDict) -> str:
-    """镜像 buildSystemPrompt:支撑/阻力分析专家系统提示。"""
+    """支撑/阻力分析专家系统提示：简易纯 JSON 输出。"""
     return f"""You are a support/resistance analysis specialist for {profile['name']} ({profile['symbol']}).
-Given market data and pre-computed S/R levels, produce a structured MARKDOWN analysis.
+Given market data and pre-computed S/R levels, output a concise JSON object.
 
 ## SYMBOL CHARACTERISTICS
 - Instrument: {profile['name']}
@@ -54,32 +66,21 @@ Given market data and pre-computed S/R levels, produce a structured MARKDOWN ana
 - Current asset class: {profile['asset_class']}
 
 ## CRITICAL OUTPUT RULES
-1. Output structured MARKDOWN text using ## SECTION headers and - Key: Value format.
-2. NEVER wrap output in ```code blocks```. Do NOT output JSON.
-3. ALL numeric fields MUST be valid numbers (never null, undefined, or empty string).
-4. For text fields, output bilingual: Chinese first, English in parentheses.
-5. Support/Resistance levels use pipe-delimited format: price | type | strength | timeframe | touches
+1. Output ONLY a single valid JSON object. NEVER wrap output in ```code blocks``` or add extra commentary.
+2. ALL price fields MUST be valid positive numbers (never null, undefined, or strings).
+3. strength MUST be one of "strong", "moderate", "weak"; touches MUST be an integer 0-20.
+4. For recommendation / rationale, output concise bilingual text: Chinese first, English in parentheses.
+5. Output at most 6 support_levels and 6 resistance_levels.
 
 ## PRICE VALIDATION
-- price MUST be extracted from provided Fibonacci/Pivot/Psychological levels.
+- price MUST be extracted from provided Fibonacci/Pivot/Psychological/EMA/BB levels.
 - If a level is not available, omit it entirely.
 - NEVER guess or hallucinate a price value.
 - All prices MUST be within ±50% of the current market price for THIS instrument.
 - NEVER output prices from a different instrument (e.g. do NOT output gold prices for GBPJPY).
 
-## REQUIRED OUTPUT MARKDOWN FORMAT
-
-## SUPPORT LEVELS
-- <price> | support | strong|moderate|weak | <timeframe e.g. H1> | <touches 1-10>
-- <price> | support | strong|moderate|weak | <timeframe e.g. H4> | <touches 1-10>
-
-## RESISTANCE LEVELS
-- <price> | resistance | strong|moderate|weak | <timeframe e.g. H1> | <touches 1-10>
-- <price> | resistance | strong|moderate|weak | <timeframe e.g. H4> | <touches 1-10>
-
-## SUMMARY
-- Recommendation: <bilingual string>
-- Rationale: <bilingual string>"""
+## REQUIRED SIMPLIFIED JSON FORMAT
+{_SR_JSON_SCHEMA_HINT}"""
 
 
 def build_prompt(payload: JSONDict, profile: JSONDict, strategy: str | None = None) -> str:
@@ -131,8 +132,7 @@ Pivot Points: {json.dumps(pivot_levels, ensure_ascii=False)}
 
 Psychological Levels (nearby): {json.dumps(psych_levels[:10], ensure_ascii=False)}
 
-Respond with structured MARKDOWN using ## SUPPORT LEVELS, ## RESISTANCE LEVELS, and ## SUMMARY sections.
-Use pipe-delimited format for levels: price | type | strength | timeframe | touches"""  # noqa: E501
+Respond with ONLY a valid JSON object matching: {{"support_levels": [...], "resistance_levels": [...], "recommendation": "...", "rationale": "..."}}"""  # noqa: E501
 
 
 def extract_strategy(payload: JSONDict) -> str | None:
@@ -169,32 +169,28 @@ def parse_markdown_sr(raw: str) -> JSONDict | None:
     }
 
 
-def parse_response(raw: str) -> JSONDict | None:
-    """镜像 parseResponse:Markdown 优先,JSON 提取 + cleanSRLevels 回退。"""
-    format_ = detect_format(raw)
-    if format_ == "markdown":
+def parse_response_with_error(raw: str) -> tuple[JSONDict | None, str | None]:
+    """解析 S/R 响应（优先 JSON，兼容 Markdown），失败返回详细错误供 AI 修复。"""
+    if detect_format(raw) == "markdown":
         md_result = parse_markdown_sr(raw)
         if md_result and (len(md_result["support_levels"]) > 0 or len(md_result["resistance_levels"]) > 0):
-            return md_result
+            return md_result, None
 
-    json_match = re.search(r"\{[\s\S]*\}", raw)
-    if not json_match:
-        get_logger().warn({"raw": raw[:200]}, "srAnalyst: no JSON found")
-        return None
-    try:
-        parsed = json.loads(json_match.group(0))
-    except (TypeError, ValueError) as err:
-        get_logger().warn(
-            {"raw": raw[:200], "err": str(err)},
-            "srAnalyst: JSON.parse failed",
-        )
-        return None
-    cleaned = clean_sr_levels(parsed)
-    return safe_parse_response(json.dumps(cleaned), validate_sr_levels, {"agent": "sr"})
+    parsed, err = parse_json_with_error(raw, validate_sr_levels, clean_sr_levels)
+    if parsed is not None:
+        return parsed, None
+    get_logger().warn({"raw": (raw or "")[:200], "err": err}, "srAnalyst: parse failed")
+    return None, err or "invalid S/R JSON"
+
+
+def parse_response(raw: str) -> JSONDict | None:
+    """解析 S/R 响应（JSON 优先，兼容 Markdown 回退）。"""
+    result, _ = parse_response_with_error(raw)
+    return result
 
 
 class SrAnalystService:
-    """镜像 SrAnalystService:单次 streamInvoke + 空 S/R 兜底 + 价格过滤。"""
+    """S/R 专家服务：简易 JSON 输出 + 解析失败时把错误与原始响应回传 AI 修复一次 + 空 S/R 兜底。"""
 
     def __init__(self, client: LlmClient) -> None:
         self.client = client
@@ -206,7 +202,20 @@ class SrAnalystService:
         strategy = extract_strategy(payload)
         prompt = build_prompt(payload, profile, strategy)
         raw = await self.client.stream_invoke(prompt, system_prompt)
-        result = parse_response(raw)
+        result, parse_err = parse_response_with_error(raw)
+
+        if not result and parse_err:
+            logger.warn(
+                {"symbol": symbol, "err": parse_err},
+                "S/R analysis parse failed — requesting AI JSON repair",
+            )
+            repair_prompt = build_json_repair_prompt(raw, parse_err, _SR_JSON_SCHEMA_HINT)
+            try:
+                repaired_raw = await self.client.stream_invoke(repair_prompt, system_prompt)
+                result, _ = parse_response_with_error(repaired_raw)
+            except Exception as err:  # noqa: BLE001 — 修复调用异常时安全退化到兜底
+                logger.warn({"symbol": symbol, "err": str(err)}, "S/R JSON repair call failed")
+                result = None
 
         if not result:
             logger.error({"symbol": symbol}, "S/R analysis parse failed — returning empty fallback")

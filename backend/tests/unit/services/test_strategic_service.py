@@ -153,10 +153,13 @@ async def test_internal_routes_auth_and_all_8_endpoints(store: EaStore) -> None:
             "specialists/technical",
             "specialists/sr",
             "specialists/risk",
-            "specialists/arbitration",
         ):
             resp = await client.post(f"/_internal/pi/{endpoint}", json=base_body, headers=headers)
             assert resp.status_code == 200, f"{endpoint} failed: {resp.text}"
+
+        # mao_arbitrator 仲裁环节已移除
+        removed = await client.post("/_internal/pi/specialists/arbitration", json=base_body, headers=headers)
+        assert removed.status_code == 404
 
         # 公式化拒绝（422）
         bad_submit = await client.post(
@@ -294,14 +297,13 @@ async def test_strategic_review_supersedes_cancels_pending_or_triggers_catchup(
     await f_client.close()
 
 
-async def test_plan_expires_at_is_converted_from_broker_server_time(store: EaStore) -> None:
-    """剧本 expires_at 必须换算成真实 UTC，否则 get_active_plan 用 time.time() 比较时
-    剧本会多活一个时区差（XM 服务器 UTC+2 → 90 分钟有效期变成 3.5 小时）。
-
-    生产事故 2026-12-10 00:30：GOLDM# 剧本按 UTC 早该在 00:30 过期，
-    但 bar_time 是服务器时间（UTC+2），到 02:30 才算过期。
+async def test_plan_expires_at_uses_three_trading_days_hard_cap(store: EaStore) -> None:
+    """战略剧本的过期由 AI 判定，硬上限为 3 个开盘日（跳过周六/周日），
+    且跨日切/周末休市时以 max(收线真实 UTC, 当前 UTC) 起算，避免提前过期。
     """
     from datetime import UTC, datetime
+
+    from backend.persistence.strategy_support import compute_plan_max_expires_at
 
     await _seed_multi_tf_bars(store, "acc-1", "XAUUSD")
     server_now = datetime.fromtimestamp(time.time() + 7200, UTC).strftime("%Y.%m.%d %H:%M")
@@ -328,14 +330,211 @@ async def test_plan_expires_at_is_converted_from_broker_server_time(store: EaSto
         store=store, state_manager=state_mgr, pi_client=s_client, htf_cache=htf
     )
 
-    bar_time = int(time.time())  # 服务器语义：代表 UTC+2 的现在
+    before = int(time.time())
+    # 模拟跨 1 小时日切：bar_time 对应 2 小时前的收线，不应导致剧本提前过期
+    bar_time = before + 7200 - 3 * 3600
     res = await svc.run_review("acc-1", "XAUUSD", "H1", str(bar_time))
+    after = int(time.time())
     assert res["status"] == "ok"
 
     plan = await store.get_strategy_plan(f"plan_ACC-1_XAUUSD_H1_{bar_time}")
     assert plan is not None
-    # 真实 UTC 过期 = 开盘时间换算 UTC + 整根 K 线 + 90min 有效期
-    assert int(plan["expires_at"]) == bar_time - 7200 + 3600 + 90 * 60
+    expected_min = compute_plan_max_expires_at(before, trading_days=3, utc_offset_seconds=7200)
+    expected_max = compute_plan_max_expires_at(after, trading_days=3, utc_offset_seconds=7200)
+    assert expected_min <= int(plan["expires_at"]) <= expected_max
+
+    await s_client.close()
+    await f_client.close()
+
+
+def test_compute_plan_max_expires_at_skips_weekends() -> None:
+    from datetime import UTC, datetime
+
+    from backend.persistence.strategy_support import compute_plan_max_expires_at
+
+    # 周一 10:00 UTC + 3 个开盘日 = 周四 10:00 UTC (+72h)
+    mon = int(datetime(2026, 12, 7, 10, 0, tzinfo=UTC).timestamp())
+    thu = int(datetime(2026, 12, 10, 10, 0, tzinfo=UTC).timestamp())
+    assert compute_plan_max_expires_at(mon, trading_days=3) == thu
+
+    # 周四 10:00 UTC + 3 个开盘日 = 下周二 10:00 UTC（跳过周六/周日，+120h）
+    tue = int(datetime(2026, 12, 15, 10, 0, tzinfo=UTC).timestamp())
+    assert compute_plan_max_expires_at(thu, trading_days=3) == tue
+
+    # 周日 23:05 UTC 在 UTC+2 券商时间已是周一 01:05 → +3 个开盘日 = 周三 23:05 UTC（+72h）
+    sun_open = int(datetime(2026, 12, 13, 23, 5, tzinfo=UTC).timestamp())
+    wed_open = int(datetime(2026, 12, 16, 23, 5, tzinfo=UTC).timestamp())
+    assert compute_plan_max_expires_at(sun_open, trading_days=3, utc_offset_seconds=7200) == wed_open
+
+
+async def test_strategic_review_submits_active_plan_and_keeps_when_ai_decides_keep(
+    store: EaStore,
+) -> None:
+    """每次 AI 分析把当前有效剧本提交给 AI；AI 判定仍有效(keep)时保留原剧本、不撤挂单、不延长 3 日上限，
+    且账户浮亏不传导至 live_state/AI 分析。"""
+    await _seed_multi_tf_bars(store, "acc-1", "XAUUSD")
+    await store.save_heartbeat(
+        {
+            "account_id": "acc-1",
+            "balance": 1874.45,
+            "equity": 755.55,
+            "margin": 6.4,
+            "free_margin": 749.15,
+            "market_open": True,
+            "is_trade_allowed": True,
+        }
+    )
+
+    state_mgr = StrategyPlanStateManager(store)
+    htf = HtfStructureRefreshService(store)
+    now = int(time.time())
+    orig_expires = now + 2 * 86400
+    existing_plan = {
+        "plan_id": "plan_ACC-1_XAUUSD_H1_keepme",
+        "account_id": "ACC-1",
+        "symbol": "XAUUSD",
+        "timeframe": "H1",
+        "bar_time": now - 3600,
+        "status": "active",
+        "bias": "buy",
+        "confidence": 82,
+        "entry_zone_low": 2980.0,
+        "entry_zone_high": 2995.0,
+        "allowed_order_types": ["BUY_LIMIT"],
+        "stop_loss": 2960.0,
+        "take_profit_1": 3030.0,
+        "take_profit_2": 3060.0,
+        "invalidation_price": 2955.0,
+        "sl_basis": "H1_SWING_LOW",
+        "tp_basis": "H1_SWING_HIGH",
+        "max_orders": 1,
+        "orders_placed": 1,
+        "active_tickets": [1001, 1002],
+        "expires_at": orig_expires,
+        "plan_payload_json": {"summary": "原看多结构有效"},
+    }
+    await store.save_strategy_plan(existing_plan)
+
+    captured_requests: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        captured_requests.append(body)
+        return httpx.Response(
+            200,
+            json={
+                "plan": {
+                    "active_plan_status": "keep",
+                    "bias": "buy",
+                    "confidence": 80,
+                    "summary": "结构未破，原多头剧本继续有效",
+                },
+                "terminate": True,
+            },
+        )
+
+    s_client = PiClient(
+        PiClientConfig(base_url="http://pi.local", main_model="qwen4-max"),
+        transport=httpx.MockTransport(handler),
+    )
+    svc = StrategicReviewService(
+        store=store, state_manager=state_mgr, pi_client=s_client, htf_cache=htf
+    )
+
+    # 校验 resolve_context 不传导浮亏且携带 active_plan
+    ctx_probe = await svc.resolve_context(
+        account_id="acc-1", symbol="XAUUSD", timeframe="H1", bar_time=now
+    )
+    assert ctx_probe.live_state["active_plan"]["plan_id"] == "plan_ACC-1_XAUUSD_H1_keepme"
+    assert ctx_probe.live_state["account"]["balance"] == 1874.45
+    assert ctx_probe.live_state["account"]["equity"] == 1874.45
+
+    res = await svc.run_review("acc-1", "XAUUSD", "H1", str(now))
+    assert res["status"] == "ok"
+    assert res["kept_existing_plan"] is True
+    assert res["plan"]["plan_id"] == "plan_ACC-1_XAUUSD_H1_keepme"
+    assert int(res["plan"]["expires_at"]) == orig_expires
+    assert res["cancelled_pending_tickets"] == []
+
+    # prompt 中已向 AI 提交有效剧本且指示不考虑浮亏
+    assert len(captured_requests) == 1
+    assert "plan_ACC-1_XAUUSD_H1_keepme" in captured_requests[0]["prompt"]
+    assert "不需要考虑账户浮亏" in captured_requests[0]["prompt"]
+
+    # DB 与缓存中旧剧本仍为 active，且未下发撤单指令
+    active = await state_mgr.get_active_plan("acc-1", "XAUUSD")
+    assert active is not None and active["plan_id"] == "plan_ACC-1_XAUUSD_H1_keepme"
+    assert active["status"] == "active"
+    assert await state_mgr.is_refreshing("acc-1", "XAUUSD") is False
+    assert [c for c in await store.list_commands("acc-1") if c.get("action") == "CANCEL_PENDING"] == []
+
+    await s_client.close()
+
+
+async def test_strategic_review_marks_plan_invalidated_when_ai_decides_invalidate(
+    store: EaStore,
+) -> None:
+    """AI 判定当前有效剧本已失效(invalidate)时，修改原剧本状态为 invalidated 并撤销残留挂单。"""
+    await _seed_multi_tf_bars(store, "acc-1", "XAUUSD")
+    state_mgr = StrategyPlanStateManager(store)
+    htf = HtfStructureRefreshService(store)
+    now = int(time.time())
+    old_plan = {
+        "plan_id": "plan_ACC-1_XAUUSD_H1_oldinv",
+        "account_id": "ACC-1",
+        "symbol": "XAUUSD",
+        "timeframe": "H1",
+        "bar_time": now - 7200,
+        "status": "active",
+        "bias": "buy",
+        "confidence": 75,
+        "entry_zone_low": 2980.0,
+        "entry_zone_high": 2995.0,
+        "allowed_order_types": ["BUY_LIMIT"],
+        "stop_loss": 2960.0,
+        "take_profit_1": 3030.0,
+        "take_profit_2": 3060.0,
+        "invalidation_price": 2955.0,
+        "sl_basis": "H1_SWING_LOW",
+        "tp_basis": "H1_SWING_HIGH",
+        "max_orders": 1,
+        "orders_placed": 1,
+        "active_tickets": [2001],
+        "expires_at": now + 86400,
+    }
+    await store.save_strategy_plan(old_plan)
+
+    s_client, f_client = _make_mock_clients(
+        strategic_plan_body={
+            "active_plan_status": "invalidate",
+            "bias": "hold",
+            "confidence": 70,
+            "summary": "多头结构已破坏，原剧本失效并转观望",
+        }
+    )
+    svc = StrategicReviewService(
+        store=store, state_manager=state_mgr, pi_client=s_client, htf_cache=htf
+    )
+    res = await svc.run_review("acc-1", "XAUUSD", "H1", str(now))
+    assert res["status"] == "ok"
+    assert res["kept_existing_plan"] is False
+    assert res["previous_plan_status"] == "invalidated"
+    assert res["cancelled_pending_tickets"] == [2001]
+
+    old_after = await store.get_strategy_plan("plan_ACC-1_XAUUSD_H1_oldinv")
+    assert old_after is not None and old_after["status"] == "invalidated"
+
+    active = await state_mgr.get_active_plan("acc-1", "XAUUSD")
+    assert active is not None and active["bias"] == "hold"
+
+    # 无有效剧本时，提交 active_plan_status=keep 必须被校验拒绝
+    await store.update_strategy_plan_status(active["plan_id"], "invalidated")
+    verdict = await svc.validate_submission(
+        account_id="acc-1",
+        symbol="XAUUSD",
+        proposal={"active_plan_status": "keep", "bias": "hold", "confidence": 60, "summary": "keep"},
+    )
+    assert verdict["passed"] is False
 
     await s_client.close()
     await f_client.close()

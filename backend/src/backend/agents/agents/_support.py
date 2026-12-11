@@ -46,6 +46,7 @@ __all__ = [
     "TradeValidation",
     "UserLayer",
     "atr_of",
+    "build_json_repair_prompt",
     "validate_arbitration_business",
     "validate_trade_recommendation_business",
     "clean_sr_levels",
@@ -64,6 +65,7 @@ __all__ = [
     "get_number_field",
     "get_string_field",
     "get_symbol_profile",
+    "parse_json_with_error",
     "parse_sr_level_line",
     "parse_sr_levels",
     "parse_warnings_line",
@@ -189,6 +191,48 @@ def safe_parse_response(
     return result
 
 
+def parse_json_with_error(
+    raw: str,
+    validator: Callable[[Any], Any],
+    preprocessor: Callable[[Any], Any] | None = None,
+) -> tuple[Any | None, str | None]:
+    """解析 LLM JSON 响应；失败时返回具体错误原因，供调用方回传 AI 修复。"""
+    source = raw or ""
+    text = extract_json(source)
+    if text is None:
+        brace_idx = source.find("{")
+        if brace_idx < 0:
+            return None, "no JSON object found in output"
+        text = source[brace_idx:]
+    try:
+        parsed = json.loads(text)
+    except (TypeError, ValueError) as err:
+        return None, f"JSON syntax error: {err}"
+    if preprocessor is not None:
+        try:
+            parsed = preprocessor(parsed)
+        except Exception as err:  # noqa: BLE001
+            return None, f"JSON preprocessing error: {err}"
+    result = validator(parsed)
+    if result is None:
+        issues = ", ".join(_schema_issues(parsed))
+        return None, f"JSON schema validation failed ({issues})"
+    return result, None
+
+
+def build_json_repair_prompt(raw: str, error: str, schema_hint: str) -> str:
+    """构造 JSON 修复提示词：把解析错误信息和原响应数据传给 AI 重新修复生成。"""
+    snippet = (raw or "").strip()[:4000]
+    return (
+        "Your previous JSON response failed to parse or validate. "
+        "Fix it based on the error below and output ONLY a single valid JSON object "
+        "(no markdown code fences, no extra text).\n\n"
+        f"## PARSE ERROR\n{error}\n\n"
+        f"## PREVIOUS OUTPUT\n{snippet}\n\n"
+        f"## REQUIRED JSON FORMAT\n{schema_hint}"
+    )
+
+
 def _schema_issues(data: Any) -> list[str]:
     """把校验失败描述为简短 issue 列表(仅用于日志,不参与语义)。"""
     if not isinstance(data, dict):
@@ -242,7 +286,7 @@ def extract_fields(section: str) -> dict[str, str]:
 def extract_list_items(section: str) -> list[str]:
     items: list[str] = []
     for line in section.split("\n"):
-        list_match = re.match(r"^\s{2,}-\s+(.+)", line)
+        list_match = re.match(r"^\s*[-*]\s+(.+)", line)
         if list_match:
             content = list_match.group(1).strip()
             if not re.match(r"^[^|]+:", content) or "|" in content:
@@ -684,10 +728,11 @@ _MICRO_BASE_ALIASES: dict[str, str] = {
 
 
 def _has_micro_contract_suffix(raw_symbol: str) -> bool:
-    normalized = raw_symbol.strip()
-    if "#" in normalized:
-        return True
-    return bool(re.match(r"m$", re.sub(r"[^A-Z0-9]", "", normalized), re.IGNORECASE))
+    """微合约后缀识别：去除 '#' 等符号后以 m/M 结尾（如 GOLDm#、SILVERm#、XAUUSDm）。
+    标准指数/商品 CFD 带 '#'（如 US100Cash#、USOilCash#）不视为微合约。
+    """
+    alnum = re.sub(r"[^A-Za-z0-9]", "", raw_symbol.strip())
+    return bool(re.search(r"m$", alnum, re.IGNORECASE))
 
 
 def _with_lot_bounds(profile: dict[str, Any], raw_symbol: str) -> dict[str, Any]:
@@ -703,11 +748,11 @@ def _with_lot_bounds(profile: dict[str, Any], raw_symbol: str) -> dict[str, Any]
 
 
 def get_symbol_profile(raw_symbol: str) -> dict[str, Any]:
-    """按 symbol 字符串解析 SymbolProfile;处理 base-symbol 剥离(GOLDm# -> GOLD)。"""
+    """按 symbol 字符串解析 SymbolProfile;处理 base-symbol 剥离(GOLDm# -> GOLD, US100Cash# -> US100CASH)。"""
     if raw_symbol in _PROFILES:
         return _with_lot_bounds(_PROFILES[raw_symbol], raw_symbol)
 
-    base = re.sub(r"[^A-Z0-9]", "", raw_symbol).upper()
+    base = re.sub(r"[^A-Za-z0-9]", "", raw_symbol).upper()
     alias = _MICRO_BASE_ALIASES.get(base)
     if alias and alias in _PROFILES:
         return _with_lot_bounds(_PROFILES[alias], raw_symbol)
@@ -1571,20 +1616,55 @@ def validate_comprehensive_data(data: Any) -> dict[str, Any] | None:
 
 
 def clean_sr_levels(data: Any) -> Any:
-    """校验前清理 S/R 数组:过滤 price 非数字或为 null/undefined 的 level。"""
+    """校验前清理并兼容简易 S/R JSON：过滤非法 price，补齐缺省 type/strength/timeframe/touches。"""
     if not isinstance(data, dict):
         return data
-    obj = data
-    for key in ("support_levels", "resistance_levels"):
-        if isinstance(obj.get(key), list):
-            obj[key] = [
-                level
-                for level in obj[key]
-                if isinstance(level, dict)
-                and level.get("price") is not None
-                and isinstance(level.get("price"), (int, float))
-                and not isinstance(level.get("price"), bool)
-            ]
+    obj = dict(data)
+    for key, default_type in (("support_levels", "support"), ("resistance_levels", "resistance")):
+        raw_levels = obj.get(key)
+        if isinstance(raw_levels, list):
+            cleaned_levels: list[dict[str, Any]] = []
+            for level in raw_levels:
+                if not isinstance(level, dict):
+                    continue
+                price_raw = level.get("price")
+                if isinstance(price_raw, bool) or price_raw is None:
+                    continue
+                if isinstance(price_raw, str):
+                    try:
+                        price_val = float(price_raw.strip())
+                    except ValueError:
+                        continue
+                elif isinstance(price_raw, (int, float)):
+                    price_val = float(price_raw)
+                else:
+                    continue
+                if not math.isfinite(price_val) or price_val <= 0:
+                    continue
+
+                item = dict(level)
+                item["price"] = price_val
+                sr_type = str(item.get("type") or default_type).strip().lower()
+                item["type"] = sr_type if sr_type in _SR_TYPE_VALUES else default_type
+                strength = str(item.get("strength") or "moderate").strip().lower()
+                item["strength"] = strength if strength in _STRENGTH_VALUES else "moderate"
+                tf = str(item.get("timeframe") or "H1").strip()
+                item["timeframe"] = tf or "H1"
+                touches_raw = item.get("touches", 1)
+                try:
+                    touches_num = int(round(float(touches_raw))) if not isinstance(touches_raw, bool) else 1
+                except (TypeError, ValueError):
+                    touches_num = 1
+                item["touches"] = max(0, min(20, touches_num))
+                cleaned_levels.append(item)
+            obj[key] = cleaned_levels[:6]
+    if "support_levels" in obj or "resistance_levels" in obj:
+        obj.setdefault("support_levels", [])
+        obj.setdefault("resistance_levels", [])
+        if obj.get("recommendation") is None:
+            obj["recommendation"] = ""
+        if obj.get("rationale") is None:
+            obj["rationale"] = ""
     return obj
 
 

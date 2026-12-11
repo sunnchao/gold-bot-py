@@ -212,13 +212,15 @@ def max_spread_limit(configured: Any, fallback: float) -> float:
 
 
 def is_symbol_close_window(now: datetime, symbol: str) -> bool:
-    """镜像 isSymbolCloseWindow():周五收盘窗口(US100CASH 另按 UTC 4 点)。"""
+    """镜像 isSymbolCloseWindow():周五收盘窗口与指数周末休市窗口。"""
+    day = _utc_day(now)
     if base_symbol(symbol) == "US100CASH":
-        day = _utc_day(now)
-        if day == 0 or day == 6:
+        if day == 6:
             return True
-        return now.hour >= 4
-    return _utc_day(now) == 5 and now.hour >= 20
+        if day == 0:
+            return now.hour < 22
+        return day == 5 and now.hour >= 20
+    return day == 5 and now.hour >= 20
 
 
 def is_symbol_rollover_window(now: datetime, symbol: str) -> bool:
@@ -417,8 +419,11 @@ def validate_expandable_risk(input_: dict[str, Any], meta: dict[str, Any]) -> di
             rejects.append("sl.too_close")
         if distance > meta.get("maxSLDistance", 0):
             rejects.append("sl.too_far")
+        # 订单创建不考虑账户浮亏：提供正值 balance 时按 balance 计算 2% 风险手数，缺省兼容回退 equity
+        balance_capital = _nullish_or(runtime.get("balance"), 0)
+        risk_capital = balance_capital if balance_capital > 0 else _nullish_or(runtime.get("equity"), 0)
         max_risk_lots = round_down_lot(
-            (_nullish_or(runtime.get("equity"), 0) * default_max_risk_pct) / (distance * meta.get("contractSize", 0)),
+            (risk_capital * default_max_risk_pct) / (distance * meta.get("contractSize", 0)),
             meta.get("lotStep", 0),
         )
     if requested_lots <= 0:

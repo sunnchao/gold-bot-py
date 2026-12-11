@@ -1007,7 +1007,7 @@ async def test_adverse_addon_rejects_when_total_lots_gt_max_total_lots() -> None
     assert result == {"accepted": False, "reason": "position.adverse_add_total_lots_exceeded"}
 
 
-async def test_adverse_addon_rejects_when_account_drawdown_gte_5_percent() -> None:
+async def test_adverse_addon_ignores_account_floating_loss_drawdown() -> None:
     store = create_in_memory_store()
     await seed_strong_trend_state(store)
     await store.save_positions(
@@ -1029,7 +1029,7 @@ async def test_adverse_addon_rejects_when_account_drawdown_gte_5_percent() -> No
         }
     )
     await store.save_heartbeat(
-        {"account_id": ACCOUNT_ID, "balance": 10000, "equity": 9400, "time": "2026-04-13T07:59:00.000Z"}
+        {"account_id": ACCOUNT_ID, "balance": 10000, "equity": 4000, "time": "2026-04-13T07:59:00.000Z"}
     )
 
     result = await evaluate(
@@ -1046,4 +1046,4 @@ async def test_adverse_addon_rejects_when_account_drawdown_gte_5_percent() -> No
             }
         ),
     )
-    assert result == {"accepted": False, "reason": "position.adverse_add_account_drawdown_exceeded"}
+    assert result["accepted"] is True

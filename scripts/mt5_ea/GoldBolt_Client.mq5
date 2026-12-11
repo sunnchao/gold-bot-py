@@ -12,7 +12,7 @@
 #include <Trade/Trade.mqh>
 
 // ============ 版本信息 ============
-#define EA_VERSION  "2.9.11"
+#define EA_VERSION  "2.9.12"
 #define EA_BUILD    21
 
 enum StrategicTimeframeOption

@@ -237,6 +237,68 @@ async def test_step4_inside_zone_allows_ai_call(store: EaStore) -> None:
     assert len(fake_ai.calls) == 1
 
 
+async def test_step4_adaptive_zone_buffer_for_us100cash_and_silver(store: EaStore) -> None:
+    """US100Cash# 缓冲区按指数波动自适应放大至 200 点（避免 20 点误过滤）；SILVERm# 收敛至 0.6。"""
+    us_plan = {
+        **_active_plan(
+            entry_zone_low=25000.0,
+            entry_zone_high=25100.0,
+            stop_loss=24800.0,
+            take_profit_1=25500.0,
+            take_profit_2=25800.0,
+            invalidation_price=24750.0,
+        ),
+        "plan_id": "plan_acc-1_US100CASH#_H1_123456",
+        "symbol": "US100CASH#",
+    }
+    await store.save_strategy_plan(us_plan)
+    pipeline, fake_ai = make_pipeline(store, [{"action": "HOLD"}])
+    # 距离入场区上沿 120 点：固定 20 点会被过滤，自适应 200 点应允许进入 AI 战术判定
+    res_near = await pipeline.run(
+        account_id="acc-1",
+        symbol="US100Cash#",
+        bar_time="2026-12-01T01:15:00Z",
+        current_price=25220.0,
+        closed_bar_close=25220.0,
+    )
+    assert len(fake_ai.calls) == 1
+    assert res_near["action"] == "HOLD"
+
+    # 距离入场区上沿 300 点 (> 200) → 0 token 跳过
+    res_far = await pipeline.run(
+        account_id="acc-1",
+        symbol="US100Cash#",
+        bar_time="2026-12-01T01:30:00Z",
+        current_price=25400.0,
+        closed_bar_close=25400.0,
+    )
+    assert res_far["action"] == "out_of_zone"
+    assert len(fake_ai.calls) == 1
+
+    # SILVERm# 距离入场区 2.0 (> 0.6) → 正确触发 out_of_zone，不再被 20.0 吞掉
+    ag_plan = {
+        **_active_plan(
+            entry_zone_low=42.5,
+            entry_zone_high=43.0,
+            stop_loss=42.0,
+            take_profit_1=44.0,
+            take_profit_2=45.0,
+            invalidation_price=41.8,
+        ),
+        "plan_id": "plan_acc-1_SILVERM#_H1_123456",
+        "symbol": "SILVERM#",
+    }
+    await store.save_strategy_plan(ag_plan)
+    res_ag = await pipeline.run(
+        account_id="acc-1",
+        symbol="SILVERm#",
+        bar_time="2026-12-01T01:45:00Z",
+        current_price=45.0,
+        closed_bar_close=45.0,
+    )
+    assert res_ag["action"] == "out_of_zone"
+
+
 # ── 步骤 5：AI schema 无 SL/TP 参数 ─────────────────────────────────────────
 
 def test_patrol_ai_schema_has_no_sl_tp_fields() -> None:

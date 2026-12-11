@@ -4,17 +4,24 @@
 与价格过滤。
 """
 
-from backend.agents.agents.sr_analyst import SrAnalystService, parse_markdown_sr, parse_response
+from backend.agents.agents._support import get_symbol_profile
+from backend.agents.agents.sr_analyst import (
+    SrAnalystService,
+    build_system_prompt,
+    parse_markdown_sr,
+    parse_response,
+)
 
 
 class FakeLlmClient:
     def __init__(self, response=""):
-        self._response = response
+        self._responses = list(response) if isinstance(response, list) else [response]
         self.calls = []
 
     async def stream_invoke(self, prompt, system_message=None):
+        idx = min(len(self.calls), len(self._responses) - 1)
         self.calls.append((prompt, system_message))
-        return self._response
+        return self._responses[idx]
 
     async def stream_layered(self, system_blocks, user_layers, opts=None):
         raise NotImplementedError
@@ -102,3 +109,49 @@ async def test_run_filters_levels_far_from_current_price():
     # 900 超出当前价 ±50% 区间被过滤,2280 保留
     assert [lvl["price"] for lvl in result["support_levels"]] == [2280]
     assert result["resistance_levels"][0]["price"] == 2310
+
+
+def test_parse_unindented_markdown_and_simplified_json():
+    unindented_md = """## SUPPORT LEVELS
+- 3674.14 | support | moderate | H1 | 3
+- 3650.00 | support | strong | H4 | 4
+
+## RESISTANCE LEVELS
+- 3700.00 | resistance | strong | H1 | 5
+"""
+    md_parsed = parse_response(unindented_md)
+    assert md_parsed is not None
+    assert [lvl["price"] for lvl in md_parsed["support_levels"]] == [3674.14, 3650.0]
+    assert [lvl["price"] for lvl in md_parsed["resistance_levels"]] == [3700.0]
+
+    simple_json = (
+        '{"support_levels": [{"price": 3650.0, "strength": "strong"}], '
+        '"resistance_levels": [{"price": 3700.0}]}'
+    )
+    json_parsed = parse_response(simple_json)
+    assert json_parsed is not None
+    assert json_parsed["support_levels"][0]["type"] == "support"
+    assert json_parsed["resistance_levels"][0]["type"] == "resistance"
+
+    prompt = build_system_prompt(get_symbol_profile("GOLDM#"))
+    assert "JSON" in prompt
+
+
+async def test_run_repairs_invalid_json_by_sending_error_and_raw_to_ai():
+    broken = '{"support_levels": [{"price": 2290, "strength": "strong",]'
+    repaired = (
+        '{"support_levels": [{"price": 2290, "strength": "strong", "timeframe": "H1", "touches": 3}], '
+        '"resistance_levels": [{"price": 2315, "strength": "moderate", "timeframe": "H1", "touches": 2}], '
+        '"recommendation": "观望 (Hold)", "rationale": "支撑有效 (Support holds)"}'
+    )
+    client = FakeLlmClient(response=[broken, repaired])
+    service = SrAnalystService(client)
+
+    result = await service.run(payload(market_price=2300.0), "XAUUSD")
+
+    assert len(client.calls) == 2
+    repair_prompt = client.calls[1][0]
+    assert "JSON syntax error" in repair_prompt
+    assert broken in repair_prompt
+    assert [lvl["price"] for lvl in result["support_levels"]] == [2290]
+    assert [lvl["price"] for lvl in result["resistance_levels"]] == [2315]

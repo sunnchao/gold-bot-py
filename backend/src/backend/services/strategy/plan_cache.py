@@ -126,9 +126,13 @@ class StrategyPlanStateManager:
             return None
         return plan
 
-    async def commit_new_plan(self, plan: EaRecord) -> list[EaRecord]:
+    async def commit_new_plan(
+        self, plan: EaRecord, *, previous_status: str = "superseded"
+    ) -> list[EaRecord]:
         """事务内替换旧剧本并 Write-Through 刷新 Redis，随后清除 refreshing 屏障。"""
-        superseded = await self._store.supersede_and_save_strategy_plan(plan)
+        superseded = await self._store.supersede_and_save_strategy_plan(
+            plan, previous_status=previous_status
+        )
         stored = await self._store.get_strategy_plan(str(plan["plan_id"])) or dict(plan)
         status = str(stored.get("status", "active")).strip().lower()
         if status == "active":

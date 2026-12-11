@@ -692,11 +692,14 @@ class InMemoryEaStore(EaStore):
             self._strategy_plans_seq.append(plan_id)
         self._strategy_plans[plan_id] = stored
 
-    async def supersede_and_save_strategy_plan(self, plan: EaRecord) -> list[EaRecord]:
+    async def supersede_and_save_strategy_plan(
+        self, plan: EaRecord, *, previous_status: str = "superseded"
+    ) -> list[EaRecord]:
         stored = self._normalize_plan_for_store(plan)
         account = stored["account_id"]
         symbol = stored["symbol"]
         plan_id = stored["plan_id"]
+        prev_status = (previous_status or "superseded").strip().lower()
         superseded: list[EaRecord] = []
         for other_id, other in self._strategy_plans.items():
             if (
@@ -706,7 +709,7 @@ class InMemoryEaStore(EaStore):
                 and str(other.get("status")).lower() in ("active", "refreshing")
             ):
                 superseded.append(clone_record(other))
-                other["status"] = "superseded"
+                other["status"] = prev_status
                 other["updated_at"] = stored["updated_at"]
         if plan_id not in self._strategy_plans:
             self._strategy_plans_seq.append(plan_id)

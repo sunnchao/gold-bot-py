@@ -33,7 +33,7 @@ __all__ = [
 
 _HEADER_RE = re.compile(r"^##\s+(.+)")
 _FIELD_RE = re.compile(r"^-\s+(.+?):\s+(.*)")
-_LIST_ITEM_RE = re.compile(r"^\s{2,}-\s+(.+)")
+_LIST_ITEM_RE = re.compile(r"^\s*[-*]\s+(.+)")
 _NUMBER_RE = re.compile(r"-?\d+\.?\d*")
 _TAG_RE = re.compile(r"<[^>]*>")
 
@@ -90,7 +90,7 @@ def extract_fields(section: str) -> dict[str, str]:
 
 
 def extract_list_items(section: str) -> list[str]:
-    """提取缩进列表项(2+ 空格 + '-' 的管道分隔行);排除非管道的 KV 行。"""
+    """提取列表项（兼容无缩进与缩进的 '-' / '*' 行）；排除非管道的 KV 行。"""
     items: list[str] = []
     for line in section.split("\n"):
         list_match = _LIST_ITEM_RE.match(line)

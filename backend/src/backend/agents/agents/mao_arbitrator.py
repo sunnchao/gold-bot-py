@@ -14,6 +14,7 @@ from typing import Any
 
 from backend.agents.agents._support import (
     LlmClient,
+    build_json_repair_prompt,
     detect_format,
     extract_fields,
     get_boolean_field,
@@ -22,7 +23,7 @@ from backend.agents.agents._support import (
     get_number_field,
     get_string_field,
     get_symbol_profile,
-    safe_parse_response,
+    parse_json_with_error,
     split_sections,
     validate_arbitration_business,
     validate_arbitration_result,
@@ -229,7 +230,7 @@ Technical Analysis: {json.dumps(technical, ensure_ascii=False) if technical else
 Risk Assessment: {json.dumps(risk, ensure_ascii=False) if risk else "unavailable"}
 Pending Signal: {json.dumps(pending_signal, ensure_ascii=False) if pending_signal else "none"}
 
-Account: Balance={account.get('balance')}, Equity={account.get('equity')}, Positions={len(positions)}
+Account: Balance={account.get('balance')}, Positions={len(positions)} (ignore account unrealized floating loss/drawdown)
 Market: Price={price:.{profile['price_precision']}f}, Spread={market.get('spread')}
 Market Status: {json.dumps(payload.get('market_status'), ensure_ascii=False)}
 Strategy: {json.dumps(payload.get('strategy_mapping'), ensure_ascii=False)}
@@ -337,14 +338,33 @@ def parse_markdown_arbitration(raw: str) -> JSONDict | None:
     }
 
 
-def parse_response(raw: str) -> JSONDict | None:
-    """镜像 parseResponse:Markdown 优先,JSON 回退。"""
-    format_ = detect_format(raw)
-    if format_ == "markdown":
+_MAO_JSON_SCHEMA_HINT = """{
+  "final_direction": "buy" | "sell" | "hold" | "close",
+  "confidence": 0-100,
+  "primary_contradiction": "<string>",
+  "phase": "<string>",
+  "reasoning": "<string>",
+  "action": "open" | "close" | "modify" | "hold",
+  "united_front_analysis": "<string>"
+}"""
+
+
+def parse_response_with_error(raw: str) -> tuple[JSONDict | None, str | None]:
+    """解析仲裁响应（兼容 Markdown 与 JSON），失败返回错误原因供 AI 修复。"""
+    if detect_format(raw) == "markdown":
         md_result = parse_markdown_arbitration(raw)
         if md_result:
-            return md_result
-    return safe_parse_response(raw, validate_arbitration_result, {"agent": "mao"})
+            return md_result, None
+    parsed, err = parse_json_with_error(raw, validate_arbitration_result)
+    if parsed is not None:
+        return parsed, None
+    return None, err or "invalid arbitration output"
+
+
+def parse_response(raw: str) -> JSONDict | None:
+    """镜像 parseResponse:Markdown 优先,JSON 回退。"""
+    result, _ = parse_response_with_error(raw)
+    return result
 
 
 class MaoArbitratorService:
@@ -359,7 +379,20 @@ class MaoArbitratorService:
         system_prompt = build_system_prompt(profile)
         prompt = build_prompt(input_, profile)
         raw = await self.client.stream_invoke(prompt, system_prompt)
-        result = parse_response(raw)
+        result, parse_err = parse_response_with_error(raw)
+
+        if not result and parse_err:
+            logger.warn(
+                {"symbol": symbol, "err": parse_err},
+                "MAO arbitration parse failed — requesting AI JSON repair",
+            )
+            repair_prompt = build_json_repair_prompt(raw, parse_err, _MAO_JSON_SCHEMA_HINT)
+            try:
+                repaired_raw = await self.client.stream_invoke(repair_prompt, system_prompt)
+                result, _ = parse_response_with_error(repaired_raw)
+            except Exception as err:  # noqa: BLE001
+                logger.warn({"symbol": symbol, "err": str(err)}, "MAO JSON repair call failed")
+                result = None
 
         if not result:
             logger.error({"symbol": symbol}, "MAO arbitration parse failed — returning hold fallback")

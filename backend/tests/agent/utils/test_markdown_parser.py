@@ -210,6 +210,19 @@ def test_extract_list_items_includes_pipe_delimited_lines_even_with_colons():
     assert len(items) == 1
     assert "4287.50" in items[0]
 
+
+def test_extract_list_items_supports_unindented_and_asterisk_bullets():
+    section = """- 3674.14 | support | moderate | H1 | 3
+* 3650.00 | support | strong | H4 | 4
+- Recommendation: hold
+- Plain unindented warning"""
+    items = extract_list_items(section)
+
+    assert len(items) == 3
+    assert items[0] == "3674.14 | support | moderate | H1 | 3"
+    assert items[1] == "3650.00 | support | strong | H4 | 4"
+    assert items[2] == "Plain unindented warning"
+
 # ── getEnumField ─────────────────────────────────────────────────────
 
 

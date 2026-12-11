@@ -239,6 +239,7 @@ class SchedulerService:
                     "leverage": _number_field(registration, "leverage"),
                 },
                 "runtime": {
+                    "balance": _number_field(heartbeat, "balance"),
                     "equity": _number_field(heartbeat, "equity"),
                     "freeMargin": _number_field(heartbeat, "free_margin"),
                     "marketOpen": _explicit_boolean(heartbeat, "market_open") is not False,

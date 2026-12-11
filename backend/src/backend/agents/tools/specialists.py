@@ -1,6 +1,6 @@
-"""4 大专员只读工具封装（Spec §2.2 存量子分析器收编）。
+"""3 大专员只读工具封装（Spec §2.2 存量子分析器收编）。
 
-将 technical / sr / risk / arbitration 4 个存量分析器绑定
+将 technical / sr / risk 3 个存量分析器绑定
 `pi-ai` 快模型（`deepseek-v4.1-flash`，`thinking=disabled`），
 封装为战略层 `pi-agent-core` 可并行调用的只读工具。
 
@@ -11,7 +11,6 @@ from __future__ import annotations
 
 from typing import Any
 
-from backend.agents.agents.mao_arbitrator import MaoArbitratorService
 from backend.agents.agents.risk_manager import RiskManagerService
 from backend.agents.agents.sr_analyst import SrAnalystService
 from backend.agents.agents.technical_analyst import TechnicalAnalystService
@@ -20,7 +19,6 @@ from backend.agents.tools.pi_client import PiClient, PiClientConfig
 __all__ = [
     "SPECIALIST_MODEL",
     "build_specialist_pi_client",
-    "run_arbitration_specialist",
     "run_risk_specialist",
     "run_sr_specialist",
     "run_technical_specialist",
@@ -71,16 +69,6 @@ async def run_risk_specialist(
     payload: dict[str, Any],
     symbol: str,
 ) -> dict[str, Any]:
-    """账户净值、持仓敞口、事件黑窗与风险等级评估（不以 ATR 算点位）。"""
+    """账户余额、持仓敞口、事件黑窗与风险等级评估（不以 ATR 算点位）。"""
     service = RiskManagerService(client)
     return await service.run(technical, payload, symbol)
-
-
-async def run_arbitration_specialist(
-    client: PiClient,
-    input_: dict[str, Any],
-    symbol: str,
-) -> dict[str, Any]:
-    """道氏/波浪/缠论冲突信号归并与持仓/观望倾向评估（只读研判）。"""
-    service = MaoArbitratorService(client)
-    return await service.run(input_, symbol)

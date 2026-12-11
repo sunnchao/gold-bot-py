@@ -17,15 +17,17 @@ import logging
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 from backend.agents.tools.pi_client import PiClient
 from backend.persistence.records import EaRecord
 from backend.persistence.store import EaStore
 from backend.persistence.strategy_support import (
+    MAX_PLAN_TRADING_DAYS,
     bar_close_utc,
     broker_clock_offset_seconds,
-    compute_plan_expires_at,
+    compute_plan_max_expires_at,
     normalize_bar_time,
 )
 from backend.services.strategy.htf_cache import HtfStructureRefreshService, load_bars_ascending
@@ -59,6 +61,53 @@ class RunContext:
     memory_prompt: str
     live_state: dict[str, Any]
     specialist_payload: dict[str, Any]
+    active_plan: EaRecord | None = None
+
+
+def _summarize_active_plan(plan: EaRecord | None) -> dict[str, Any] | None:
+    """提取当前有效剧本的核心字段供 AI 判断是否仍然有效。"""
+    if not isinstance(plan, dict) or not plan.get("plan_id"):
+        return None
+    raw_payload = plan.get("plan_payload_json")
+    payload: dict[str, Any] = {}
+    if isinstance(raw_payload, dict):
+        payload = raw_payload
+    elif isinstance(raw_payload, str) and raw_payload.strip():
+        try:
+            decoded = json.loads(raw_payload)
+            if isinstance(decoded, dict):
+                payload = decoded
+        except (TypeError, ValueError):
+            payload = {}
+    expires_at = int(plan.get("expires_at") or 0)
+    expires_iso = (
+        datetime.fromtimestamp(expires_at, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        if expires_at > 0
+        else ""
+    )
+    return {
+        "plan_id": str(plan.get("plan_id", "")),
+        "timeframe": str(plan.get("timeframe", "")),
+        "bias": str(plan.get("bias", "")).strip().lower(),
+        "confidence": int(plan.get("confidence", 0) or 0),
+        "entry_zone_low": float(plan.get("entry_zone_low", 0) or 0),
+        "entry_zone_high": float(plan.get("entry_zone_high", 0) or 0),
+        "allowed_order_types": list(plan.get("allowed_order_types") or []),
+        "stop_loss": plan.get("stop_loss"),
+        "take_profit_1": plan.get("take_profit_1"),
+        "take_profit_2": plan.get("take_profit_2"),
+        "invalidation_price": plan.get("invalidation_price"),
+        "sl_basis": str(plan.get("sl_basis", "") or ""),
+        "tp_basis": str(plan.get("tp_basis", "") or ""),
+        "orders_placed": int(plan.get("orders_placed", 0) or 0),
+        "max_orders": int(plan.get("max_orders", 1) or 1),
+        "active_tickets": list(plan.get("active_tickets") or []),
+        "created_at": str(plan.get("created_at", "") or ""),
+        "expires_at": expires_at,
+        "expires_at_utc": expires_iso,
+        "summary": str(payload.get("summary", "") or ""),
+        "conditions": str(payload.get("conditions", "") or ""),
+    }
 
 
 def format_strategy_memory(logs: list[EaRecord], *, max_chars: int = _MEMORY_CHAR_LIMIT) -> str:
@@ -201,12 +250,16 @@ class StrategicReviewService:
         bar_sec = int(bar_time) if isinstance(bar_time, int) else (
             normalize_bar_time(bar_time) if bar_time else int(time.time())
         )
+        active_plan = await self._state_manager.get_current_plan_for_invalidation(
+            account_id, symbol.strip().upper()
+        )
         return await self._build_run_context(
             run_id=run_id or f"ad_hoc_{account_id}_{symbol}",
             account_id=account_id,
             symbol=symbol,
             timeframe=timeframe,
             bar_time_sec=bar_sec,
+            active_plan=active_plan,
         )
 
     async def validate_submission(
@@ -222,6 +275,28 @@ class StrategicReviewService:
             ctx = await self.resolve_context(
                 run_id=run_id, account_id=account_id, symbol=symbol
             )
+        active_plan_status = str(proposal.get("active_plan_status") or "").strip().lower()
+        if active_plan_status == "keep":
+            active = ctx.active_plan if ctx is not None else None
+            expires_at = int(active.get("expires_at") or 0) if isinstance(active, dict) else 0
+            if active is None or expires_at <= int(time.time()):
+                return {
+                    "passed": False,
+                    "error": (
+                        "当前没有未超过 3 个开盘日上限的有效剧本可沿用，请重新评估市场并提交新剧本"
+                        "（active_plan_status 设为 'none' 或 'invalidate'）"
+                    ),
+                    "terminate": False,
+                }
+            kept_payload = {
+                "active_plan_status": "keep",
+                "kept_plan_id": str(active["plan_id"]),
+                "bias": str(active.get("bias") or "hold").strip().lower(),
+                "confidence": int(proposal.get("confidence", active.get("confidence", 0)) or 0),
+                "summary": str(proposal.get("summary") or "沿用当前有效剧本"),
+            }
+            return {"passed": True, "terminate": True, "error": None, "plan": kept_payload}
+
         candidates = ctx.candidate_structures if ctx is not None else None
         result = validate_strategy_plan(
             proposal,
@@ -263,6 +338,7 @@ class StrategicReviewService:
             symbol=sym_upper,
             timeframe=tf_upper,
             bar_time_sec=bar_time_sec,
+            active_plan=previous_active,
         )
         self._runs[run_id] = ctx
 
@@ -282,8 +358,51 @@ class StrategicReviewService:
             if not isinstance(raw_plan, dict):
                 raise RuntimeError("pi-runtime did not return a valid strategy plan")
 
+            active_plan_status = str(raw_plan.get("active_plan_status") or "").strip().lower()
+            if active_plan_status == "keep" and previous_active is not None and previous_id is not None:
+                prev_expires = int(previous_active.get("expires_at") or 0)
+                if prev_expires <= int(time.time()):
+                    await self._store.update_strategy_plan_status(previous_id, "expired")
+                    raise RuntimeError("active plan exceeded 3-trading-day hard limit")
+
+                await self._store.update_strategy_plan_status(previous_id, "active")
+                kept_plan = await self._store.get_strategy_plan(previous_id) or {
+                    **previous_active,
+                    "status": "active",
+                }
+                kept_plan["status"] = "active"
+                await self._state_manager.sync_plan(kept_plan)
+                await self._state_manager.clear_refreshing(account_id, sym_upper)
+
+                review_summary = str(raw_plan.get("summary") or f"{tf_upper} 战略复盘沿用当前有效剧本")
+                await self._store.save_strategy_memory_log(
+                    {
+                        "account_id": account_id,
+                        "symbol": sym_upper,
+                        "plan_id": previous_id,
+                        "event_type": "strategic_review",
+                        "summary": f"[沿用有效剧本] {review_summary}"[:_MEMORY_ITEM_CHAR_LIMIT],
+                    }
+                )
+                return {
+                    "status": "ok",
+                    "plan": kept_plan,
+                    "kept_existing_plan": True,
+                    "superseded_count": 0,
+                    "cancelled_pending_tickets": [],
+                    "patrol_catchup_triggered": False,
+                }
+
             plan_record = self._build_plan_record(ctx, raw_plan, utc_offset_seconds=utc_offset_seconds)
-            superseded_plans = await self._state_manager.commit_new_plan(plan_record)
+            if previous_active is None:
+                prev_status = "expired"
+            elif active_plan_status == "invalidate":
+                prev_status = "invalidated"
+            else:
+                prev_status = "superseded"
+            superseded_plans = await self._state_manager.commit_new_plan(
+                plan_record, previous_status=prev_status
+            )
 
             review_summary = str(raw_plan.get("summary") or f"{tf_upper} 战略复盘生成 {plan_record['bias']} 剧本")
             await self._store.save_strategy_memory_log(
@@ -320,6 +439,8 @@ class StrategicReviewService:
             return {
                 "status": "ok",
                 "plan": plan_record,
+                "kept_existing_plan": False,
+                "previous_plan_status": prev_status if superseded_plans else None,
                 "superseded_count": len(superseded_plans),
                 "cancelled_pending_tickets": cancelled_tickets,
                 "patrol_catchup_triggered": catchup_triggered,
@@ -381,6 +502,7 @@ class StrategicReviewService:
         symbol: str,
         timeframe: str,
         bar_time_sec: int,
+        active_plan: EaRecord | None = None,
     ) -> RunContext:
         sym_upper = symbol.strip().upper()
         tf_upper = timeframe.strip().upper()
@@ -402,14 +524,20 @@ class StrategicReviewService:
         for tf in ("D1", "H4", "H1", "M30", "M15"):
             bars_payload[tf] = await load_bars_ascending(self._store, account_id, sym_upper, tf, limit=120)
 
+        # 战略分析不考虑账户浮亏情况：以 balance 作为资金基准，避免账户浮亏导致误判回撤拒单
+        balance = float(heartbeat.get("balance", 0) or 0)
+        effective_capital = balance if balance > 0 else float(heartbeat.get("equity", 0) or 0)
+        active_plan_summary = _summarize_active_plan(active_plan)
+
         live_state = {
             **live_summary,
+            "active_plan": active_plan_summary,
             "account": {
                 "account_id": account_id,
-                "balance": float(heartbeat.get("balance", 0) or 0),
-                "equity": float(heartbeat.get("equity", 0) or 0),
+                "balance": balance,
+                "equity": effective_capital,
                 "margin": float(heartbeat.get("margin", 0) or 0),
-                "free_margin": float(heartbeat.get("free_margin", 0) or 0),
+                "free_margin": effective_capital,
                 "market_open": heartbeat.get("market_open"),
                 "is_trade_allowed": heartbeat.get("is_trade_allowed"),
             },
@@ -440,6 +568,7 @@ class StrategicReviewService:
             memory_prompt=memory_prompt,
             live_state=live_state,
             specialist_payload=specialist_payload,
+            active_plan=active_plan,
         )
 
     async def _resolve_ea_symbol(
@@ -463,12 +592,32 @@ class StrategicReviewService:
 
     @staticmethod
     def _build_strategic_prompt(ctx: RunContext) -> str:
+        active_summary = _summarize_active_plan(ctx.active_plan)
+        if active_summary is not None:
+            active_block = (
+                "### ACTIVE_PLAN（当前有效剧本，最长有效至 3 个开盘日上限）\n"
+                f"{json.dumps(active_summary, ensure_ascii=False)}\n"
+                "剧本有效性判定规则：\n"
+                "1. 必须先基于最新结构判断上述 ACTIVE_PLAN 是否仍然有效；\n"
+                "2. 若原剧本逻辑、方向与结构位仍成立，调用 submit_strategy_plan 并设 "
+                "active_plan_status='keep'（沿用原剧本，保持原有效期上限与挂单）；\n"
+                "3. 若原剧本已失效或需切换新计划，设 active_plan_status='invalidate'，"
+                "系统将修改原剧本状态为 invalidated 并启用本次新剧本（无机会则 bias='hold'）。\n"
+            )
+        else:
+            active_block = (
+                "### ACTIVE_PLAN\n"
+                "(当前无有效剧本，或上一剧本已超 3 个开盘日硬上限自动失效；"
+                "提交新剧本时请设 active_plan_status='none')\n"
+            )
         return (
             f"请为账户 {ctx.account_id} 品种 {ctx.symbol} 执行 {ctx.timeframe} 战略复盘并产出结构化交易剧本。\n"
             f"收线时间戳：{ctx.bar_time}\n"
             f"当前实时盘口：{json.dumps(ctx.live_state['tick'], ensure_ascii=False)}\n"
+            f"{active_block}"
             f"{ctx.memory_prompt}\n"
-            "要求：先调用 get_market_structure / get_live_state（及按需并行调用 4 专员工具），"
+            "要求：先调用 get_market_structure / get_live_state（及按需并行调用 3 专员工具：technical / sr / risk），"
+            "战略分析与订单规划不需要考虑账户浮亏/净值回撤情况（仅基于市场结构、技术形态与盈亏比做决策），"
             "严格从候选结构槽位 ID 选取 SL/TP（禁用任何公式与 ATR/points），"
             "确保区间中点与最不利边界同时满足 TP1 R:R >= 1.0 且 TP2 R:R >= 1.5（否则提交 hold），"
             "最后调用 submit_strategy_plan 提交。"
@@ -505,11 +654,14 @@ class StrategicReviewService:
     ) -> EaRecord:
         bias = str(approved.get("bias", "hold")).strip().lower()
         plan_id = f"plan_{ctx.account_id.strip().upper()}_{ctx.symbol}_{ctx.timeframe}_{ctx.bar_time}"
-        # bar_time 是券商服务器时间的开盘时刻：先换算成收线的真实 UTC，
-        # 再加 90/270/1500 分钟有效期。否则 get_active_plan 用 time.time()
-        # 比较时会多活一个时区差（XM = 2 小时），陈旧剧本会继续参与决策。
-        expires_at = compute_plan_expires_at(
-            ctx.timeframe, bar_close_utc(ctx.timeframe, ctx.bar_time, utc_offset_seconds)
+        # 剧本过期交由后续战略层 AI 复盘判定，但硬上限不得超过 3 个开盘日。
+        # 取 max(收线真实 UTC, 当前 UTC) 作为起算点，避免跨日切/周末休市时缩短有效窗口。
+        close_utc = bar_close_utc(ctx.timeframe, ctx.bar_time, utc_offset_seconds)
+        anchor_utc = max(close_utc, int(time.time()))
+        expires_at = compute_plan_max_expires_at(
+            anchor_utc,
+            trading_days=MAX_PLAN_TRADING_DAYS,
+            utc_offset_seconds=utc_offset_seconds,
         )
         payload = {
             "summary": approved.get("summary", ""),

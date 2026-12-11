@@ -161,3 +161,26 @@ async def test_run_returns_neutral_fallback_when_response_is_unparseable():
     result = await service.run(payload(), "XAUUSD")
 
     assert result == NEUTRAL_FALLBACK
+
+
+async def test_run_repairs_malformed_json_with_error_and_raw_output():
+    broken = '{"bias": "bullish", "confidence": 70,'
+
+    class RepairLlmClient(FakeLlmClient):
+        async def stream_layered(self, system_blocks, user_layers, opts=None):
+            self.stream_calls.append((system_blocks, user_layers, opts))
+            if len(self.stream_calls) == 1:
+                return StreamResult(content=broken, cache_stats=CacheStats())
+            return StreamResult(content=VALID_TECHNICAL_JSON, cache_stats=CacheStats())
+
+    client = RepairLlmClient()
+    service = TechnicalAnalystService(client)
+
+    result = await service.run(payload(market_bid=2300.0), "XAUUSD")
+
+    assert len(client.stream_calls) == 2
+    repair_user_text = client.stream_calls[1][1][0].text
+    assert "JSON syntax error" in repair_user_text
+    assert broken in repair_user_text
+    assert result["bias"] == "bullish"
+    assert result["confidence"] == 65

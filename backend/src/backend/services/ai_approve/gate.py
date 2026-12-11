@@ -197,14 +197,7 @@ async def evaluate_ai_approve_pending_gate(gate_input: AIApprovePendingGateInput
             if max_total_lots > 0 and existing_lots + size_for_add_on_limit > max_total_lots:
                 return _reject("position.adverse_add_total_lots_exceeded")
 
-            heartbeat = await store.get_heartbeat(account_id)
-            heartbeat = {} if heartbeat is None else heartbeat
-            balance = _number_field(heartbeat, "balance")
-            equity = _number_field(heartbeat, "equity")
-            if balance > 0 and equity > 0:
-                drawdown_pct = ((balance - equity) / balance) * 100.0
-                if drawdown_pct >= 5.0:
-                    return _reject("position.adverse_add_account_drawdown_exceeded")
+            # 订单创建不考虑账户浮亏/净值回撤情况，此处不再按 (balance - equity) / balance 拦截加仓
 
     if await store.has_active_ai_approve_pending(account_id, tradable_symbol, side, now_iso):
         return _reject("pending.duplicate")

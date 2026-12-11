@@ -207,6 +207,47 @@ class TestCreateMetricsRegistry:
             {"account_id": "90011087", "symbol": "XAUUSD", "value": 2.0}
         ]
 
+    @pytest.mark.asyncio
+    async def test_collect_fetches_accounts_and_symbols_concurrently(self) -> None:
+        import asyncio
+        import time
+
+        delay = 0.04
+
+        class SlowStore:
+            async def list_account_ids(self) -> list[str]:
+                await asyncio.sleep(delay)
+                return ["acc-1", "acc-2", "acc-3", "acc-4"]
+
+            async def get_heartbeat(self, account_id: str) -> dict[str, Any]:
+                await asyncio.sleep(delay)
+                return {"account_id": account_id, "equity": 1000.0, "balance": 1000.0, "timestamp": 1751750000}
+
+            async def list_symbols(self, account_id: str) -> list[str]:
+                await asyncio.sleep(delay)
+                return ["GOLDM#", "SILVERM#"]
+
+            async def get_latest_tick(self, account_id: str, symbol: str) -> dict[str, Any]:
+                await asyncio.sleep(delay)
+                return {"spread": 10.0}
+
+            async def get_positions(self, account_id: str, symbol: str) -> list[dict[str, Any]]:
+                await asyncio.sleep(delay)
+                return [{"ticket": 1}]
+
+        metrics = create_metrics_registry(enable_default=False)
+        collector = create_store_metrics_collector({"metrics": metrics, "store": SlowStore(), "max_concurrency": 16})
+
+        started = time.perf_counter()
+        snapshot = await collector.collect()
+        elapsed = time.perf_counter() - started
+
+        assert snapshot.accounts == 4
+        assert snapshot.heartbeats == 4
+        assert snapshot.positions == 8
+        # 串行执行 1 + 4*2 + 8*2 = 25 次 sleep(0.04s) 至少 1.0s；并发执行应 <= 0.35s
+        assert elapsed < 0.35, f"expected concurrent collect (<0.35s), got {elapsed:.3f}s"
+
 
 # ---------------------------------------------------------------- httpStatusClass
 class TestHttpStatusClass:

@@ -1152,6 +1152,7 @@ async def ai_trade_plan_risk_gate(store: EaStore, account_id: str, symbol: str, 
                 "leverage": number_field(registration, "leverage"),
             },
             "runtime": {
+                "balance": number_field(heartbeat, "balance"),
                 "equity": number_field(heartbeat, "equity"),
                 "freeMargin": number_field(heartbeat, "free_margin"),
                 "marketOpen": boolean_field(heartbeat, "market_open"),

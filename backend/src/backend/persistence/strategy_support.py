@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import re
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 # ---------------------------------------------------------------- 时间戳归一
@@ -76,6 +76,7 @@ def normalize_market_bars(bars: list[dict]) -> dict[int, dict]:
 
 # ---------------------------------------------------------------- 剧本有效期
 PLAN_TTL_MINUTES: dict[str, int] = {"H1": 90, "H4": 270, "D1": 1500}
+MAX_PLAN_TRADING_DAYS: int = 3
 # bar_time 是 EA 上报的 K 线 *开盘* 时间，有效期必须从收线开始算
 TIMEFRAME_SECONDS: dict[str, int] = {"H1": 3600, "H4": 14400, "D1": 86400}
 
@@ -108,6 +109,32 @@ def compute_plan_expires_at(timeframe: str, bar_time: int) -> int:
     if minutes is None:
         raise ValueError(f"unknown strategic timeframe {timeframe!r}")
     return int(bar_time) + minutes * 60
+
+
+def compute_plan_max_expires_at(
+    start_utc: int,
+    *,
+    trading_days: int = MAX_PLAN_TRADING_DAYS,
+    utc_offset_seconds: int = 0,
+) -> int:
+    """战略剧本最长有效期硬上限：从起算时刻往后推 N 个开盘日（默认 3 个交易日，跳过周六/周日）。
+
+    按券商本地时间（UTC + utc_offset_seconds）判断开盘日（周一至周五），
+    若起算时刻落在周末，则从下周一 00:00（券商时间）开始计数。返回值仍为真实 UTC epoch。
+    """
+    days_left = max(1, int(trading_days))
+    offset = int(utc_offset_seconds)
+    local_dt = datetime.fromtimestamp(int(start_utc) + offset, tz=UTC)
+    if local_dt.weekday() >= 5:
+        days_to_monday = 7 - local_dt.weekday()
+        local_dt = (local_dt + timedelta(days=days_to_monday)).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+    while days_left > 0:
+        local_dt += timedelta(days=1)
+        if local_dt.weekday() < 5:
+            days_left -= 1
+    return int(local_dt.timestamp()) - offset
 
 
 def bar_close_utc(timeframe: str, bar_time: int, utc_offset_seconds: int = 0) -> int:

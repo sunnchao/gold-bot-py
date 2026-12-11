@@ -1449,10 +1449,13 @@ class SqliteEaStore:
             await conn.execute(text(self._UPSERT_PLAN_SQL), params)
             await conn.commit()
 
-    async def supersede_and_save_strategy_plan(self, plan: EaRecord) -> list[EaRecord]:
-        """同一事务内将同 (account_id, symbol) 旧非终态剧本置 superseded 并写入新剧本。"""
+    async def supersede_and_save_strategy_plan(
+        self, plan: EaRecord, *, previous_status: str = "superseded"
+    ) -> list[EaRecord]:
+        """同一事务内将同 (account_id, symbol) 旧非终态剧本置 previous_status 并写入新剧本。"""
         params = self._strategy_plan_params(plan)
         params["status"] = str(plan.get("status", "active") or "active").strip().lower()
+        prev_status = (previous_status or "superseded").strip().lower()
         async with self._connect() as conn:
             existing = await conn.execute(
                 text(
@@ -1469,11 +1472,12 @@ class SqliteEaStore:
             if superseded_rows:
                 await conn.execute(
                     text(
-                        "UPDATE strategy_plans SET status = 'superseded', updated_at = :updated "
+                        "UPDATE strategy_plans SET status = :prev_status, updated_at = :updated "
                         "WHERE account_id = :account AND symbol = :symbol "
                         "AND status IN ('active', 'refreshing') AND plan_id != :plan_id"
                     ),
                     {
+                        "prev_status": prev_status,
                         "updated": params["updated_at"],
                         "account": params["account"],
                         "symbol": params["symbol"],

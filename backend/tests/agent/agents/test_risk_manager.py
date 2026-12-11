@@ -131,3 +131,26 @@ async def test_run_raises_without_duplicate_invoke_layered_retry(caplog):
     assert len(client.stream_calls) == 1
     assert len(client.invoke_calls) == 0
     assert any("Risk manager LLM call failed" in rec.message for rec in caplog.records)
+
+
+def test_risk_manager_prompts_ignore_account_floating_loss_and_equity():
+    from backend.agents.agents._support import get_symbol_profile
+    from backend.agents.agents.risk_manager import (
+        build_dynamic_data,
+        build_prompt,
+        build_system_prompt,
+    )
+
+    profile = get_symbol_profile("GOLDM#")
+    p = payload(market_price=3680.0)
+    p["account"] = {"balance": 1874.45, "equity": 755.55, "currency": "USD", "leverage": 500}
+
+    sys_prompt = build_system_prompt(profile)
+    dyn_prompt = build_dynamic_data(p, profile)
+    flat_prompt = build_prompt(None, p, profile)
+
+    assert "floating loss" in sys_prompt.lower()
+    assert "755.55" not in dyn_prompt
+    assert "1874.45" in dyn_prompt
+    assert "755.55" not in flat_prompt
+    assert "1874.45" in flat_prompt

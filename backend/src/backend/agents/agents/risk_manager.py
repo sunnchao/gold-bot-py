@@ -14,6 +14,7 @@ from backend.agents.agents._support import (
     LlmClient,
     SystemBlock,
     UserLayer,
+    build_json_repair_prompt,
     detect_format,
     extract_fields,
     extract_list_items,
@@ -23,7 +24,7 @@ from backend.agents.agents._support import (
     get_logger,
     get_number_field,
     get_symbol_profile,
-    safe_parse_response,
+    parse_json_with_error,
     select_indicator,
     split_sections,
     stable_stringify,
@@ -88,7 +89,8 @@ CRITICAL: Before outputting ANY price value, you MUST verify it matches the ACTU
 - suggestedSL should be placed below the nearest support (for long) or above nearest resistance (for short), outside the valid structure
 - CRITICAL: For a LONG position, suggestedSL MUST be BELOW the current price. For a SHORT position, suggestedSL MUST be ABOVE the current price.
 - suggestedTP should target the next significant resistance (for long) or support (for short)
-- maxPositionSize should ensure that a stop-loss hit does not exceed 2% of account equity
+- maxPositionSize should ensure that a stop-loss hit does not exceed 2% of account balance
+- CRITICAL: Do NOT consider account unrealized floating loss or equity-vs-balance drawdown when assessing risk or sizing positions; base risk assessment strictly on account balance and market structure.
 - Risk/reward ratio should be at least 1:2 for the suggested SL/TP
 - All prices MUST be within ±50% of the current market price for THIS instrument
 - NEVER output prices from a different instrument
@@ -111,7 +113,7 @@ You MUST reference them directly without recalculating.
   - Use S/R levels directly for SL/TP placement
   - Do NOT re-analyze technical structure
 - {{{{ACCOUNT_STATE}}}}: Real-time account snapshot
-  - Contains: balance, equity, leverage, open positions
+  - Contains: balance, leverage, open positions (ignore unrealized floating loss/drawdown)
 - {{{{MARKET_STATE}}}}: Real-time market snapshot
   - Contains: current price, spread, ATR(H1)"""  # noqa: E501
 
@@ -132,7 +134,7 @@ Technical Analysis Structure:
 Risk Rules Reference:
 - suggestedSL below nearest support (long) or above nearest resistance (short), outside the valid structure
 - suggestedTP targets next significant resistance (long) or support (short)
-- maxPositionSize: stop-loss hit <= 2% of account equity
+- maxPositionSize: stop-loss hit <= 2% of account balance (ignore unrealized floating loss/drawdown)
 - Risk/reward ratio >= 1:2
 - All prices within +-50% of current market price"""  # noqa: E501
 
@@ -164,8 +166,8 @@ Current Price: {current_price:.{profile['price_precision']}f}
 
 Account:
 - Balance: {account.get('balance')} {account.get('currency')}
-- Equity: {account.get('equity')}
 - Leverage: 1:{account.get('leverage')}
+- Rule: Ignore account unrealized floating loss or equity drawdown; size risk strictly against Balance.
 
 Positions:
 {position_summary}
@@ -214,7 +216,7 @@ def build_prompt(
 - Volatility: {profile['volatility_level']}
 
 ## Account
-Balance: {account.get('balance')} {account.get('currency')}, Equity: {account.get('equity')}, Leverage: 1:{account.get('leverage')}
+Balance: {account.get('balance')} {account.get('currency')}, Leverage: 1:{account.get('leverage')} (ignore account unrealized floating loss/drawdown)
 
 ## Positions
 {position_summary}
@@ -251,14 +253,32 @@ def parse_markdown_risk(raw: str) -> JSONDict | None:
     return result
 
 
-def parse_response(raw: str) -> JSONDict | None:
-    """镜像 parseResponse:Markdown 优先,JSON 回退。"""
-    format_ = detect_format(raw)
-    if format_ == "markdown":
+_RISK_JSON_SCHEMA_HINT = """{
+  "riskLevel": "low" | "medium" | "high" | "extreme",
+  "maxPositionSize": 0.1,
+  "suggestedSL": 3650.0,
+  "suggestedTP": 3720.0,
+  "warnings": ["提示 (Warning)"],
+  "addOn": false
+}"""
+
+
+def parse_response_with_error(raw: str) -> tuple[JSONDict | None, str | None]:
+    """解析风控响应（兼容 Markdown 与 JSON），失败返回错误原因供 AI 修复。"""
+    if detect_format(raw) == "markdown":
         md_result = parse_markdown_risk(raw)
         if md_result:
-            return md_result
-    return safe_parse_response(raw, validate_risk_assessment, {"agent": "risk"})
+            return md_result, None
+    parsed, err = parse_json_with_error(raw, validate_risk_assessment)
+    if parsed is not None:
+        return parsed, None
+    return None, err or "invalid risk assessment output"
+
+
+def parse_response(raw: str) -> JSONDict | None:
+    """镜像 parseResponse:Markdown 优先,JSON 回退。"""
+    result, _ = parse_response_with_error(raw)
+    return result
 
 
 class RiskManagerService:
@@ -292,7 +312,22 @@ class RiskManagerService:
             logger.error({"err": str(err), "symbol": symbol}, "Risk manager LLM call failed")
             raise
 
-        assessment = parse_response(raw)
+        assessment, parse_err = parse_response_with_error(raw)
+
+        if not assessment and parse_err:
+            logger.warn(
+                {"symbol": symbol, "err": parse_err},
+                "Risk assessment parse failed — requesting AI JSON repair",
+            )
+            repair_prompt = build_json_repair_prompt(raw, parse_err, _RISK_JSON_SCHEMA_HINT)
+            try:
+                repaired = await self.client.stream_layered(
+                    system_blocks, [UserLayer(text=repair_prompt, cacheable=False)]
+                )
+                assessment, _ = parse_response_with_error(repaired.content)
+            except Exception as err:  # noqa: BLE001
+                logger.warn({"symbol": symbol, "err": str(err)}, "Risk JSON repair call failed")
+                assessment = None
 
         if not assessment:
             logger.error({"symbol": symbol}, "Risk assessment parse failed — returning high-risk fallback")

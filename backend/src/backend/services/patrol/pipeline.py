@@ -18,6 +18,7 @@ import os
 import time
 from typing import Any
 
+from backend.agents.agents._support import get_symbol_profile
 from backend.persistence.helpers import timestamp_millis
 from backend.persistence.store import EaStore
 from backend.persistence.strategy_support import broker_clock_offset_seconds
@@ -86,6 +87,24 @@ def _env_float(name: str, default: float) -> float:
         return val if val >= 0 else default
     except ValueError:
         return default
+
+
+def _resolve_adaptive_zone_buffer(symbol: str, base_buf: float) -> float:
+    """按品种量级自适应巡检近区缓冲区（黄金沿用 base_buf；指数放大；白银/外汇按 H1 波动收敛）。"""
+    if base_buf <= 0:
+        return 0.0
+    profile = get_symbol_profile(symbol)
+    canonical = str(profile.get("symbol") or "").upper()
+    if canonical in ("XAUUSD", "GOLD"):
+        return base_buf
+    atr_ranges = profile.get("typical_atr_range") or {}
+    if profile.get("asset_class") == "index":
+        m15_max = float((atr_ranges.get("M15") or {}).get("max") or 0)
+        return max(base_buf, m15_max) if m15_max > 0 else base_buf
+    h1_max = float((atr_ranges.get("H1") or {}).get("max") or 0)
+    if 0 < h1_max < base_buf:
+        return h1_max
+    return base_buf
 
 
 def _is_ai_position(position: dict[str, Any]) -> bool:
@@ -456,11 +475,11 @@ class PatrolPipeline:
         prefilter_enabled = _env_bool(
             "GB_PATROL_PREFILTER_ENABLED", True, fallback_name="GB_M5_PREFILTER_ENABLED"
         )
-        buf = (
-            float(self._zone_buffer)
-            if self._zone_buffer is not None
-            else _env_float("GB_PATROL_ZONE_BUFFER", _ZONE_BUFFER_DEFAULT)
-        )
+        if self._zone_buffer is not None:
+            buf = float(self._zone_buffer)
+        else:
+            base_buf = _env_float("GB_PATROL_ZONE_BUFFER", _ZONE_BUFFER_DEFAULT)
+            buf = _resolve_adaptive_zone_buffer(sym_upper, base_buf)
         if prefilter_enabled and (current_price < zone_low - buf or current_price > zone_high + buf):
             return await self._log_patrol(
                 account_id=acct_upper,
@@ -470,7 +489,7 @@ class PatrolPipeline:
                 bar_time=bar_time,
                 action_taken="out_of_zone",
                 summary=(
-                    f"现价 {current_price:.2f} 不在入场区 [{zone_low:.2f}, {zone_high:.2f}]±{buf:.1f}，"
+                    f"现价 {current_price:.2f} 不在入场区 [{zone_low:.2f}, {zone_high:.2f}]±{buf:g}，"
                     "0 token 退出"
                 ),
                 details={"current_price": current_price, "zone_low": zone_low, "zone_high": zone_high, "buffer": buf},

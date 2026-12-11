@@ -1,13 +1,12 @@
 """Pi Runtime 战略层内网回调路由（Spec §2.1 & §4）。
 
-对接 `pi-runtime/src/strategic.mjs` 发起的 8 个内网只读与提交端点：
+对接 `pi-runtime/src/strategic.mjs` 发起的 7 个内网只读与提交端点：
 - POST /_internal/pi/market-context
 - POST /_internal/pi/memory
 - POST /_internal/pi/live-state
 - POST /_internal/pi/specialists/technical
 - POST /_internal/pi/specialists/sr
 - POST /_internal/pi/specialists/risk
-- POST /_internal/pi/specialists/arbitration
 - POST /_internal/pi/submit-strategy-plan
 """
 
@@ -21,7 +20,6 @@ from fastapi.responses import JSONResponse
 
 from backend.agents.tools.pi_client import PiClient
 from backend.agents.tools.specialists import (
-    run_arbitration_specialist,
     run_risk_specialist,
     run_sr_specialist,
     run_technical_specialist,
@@ -114,21 +112,6 @@ def create_pi_internal_router(
             return err or JSONResponse(status_code=400, content={"error": "invalid"})
         ctx = await _get_ctx(body)
         res = await run_risk_specialist(specialist_client, None, ctx.specialist_payload, ctx.symbol)
-        return JSONResponse(status_code=200, content=res)
-
-    @router.post("/specialists/arbitration")
-    async def specialist_arbitration(request: Request) -> JSONResponse:
-        body, err = await _parse_and_auth(request)
-        if err is not None or body is None:
-            return err or JSONResponse(status_code=400, content={"error": "invalid"})
-        ctx = await _get_ctx(body)
-        arb_input = {
-            **ctx.specialist_payload,
-            "wave": ctx.market_context.get("wave", {}),
-            "chanlun": ctx.market_context.get("chanlun", {}),
-            "harmonic": ctx.market_context.get("harmonic", {}),
-        }
-        res = await run_arbitration_specialist(specialist_client, arb_input, ctx.symbol)
         return JSONResponse(status_code=200, content=res)
 
     @router.post("/submit-strategy-plan")
