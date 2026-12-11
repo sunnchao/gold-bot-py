@@ -1,5 +1,5 @@
 {
   "version": "2.9.12",
   "build": 22,
-  "changelog": "HTTP 重试加固：K线上送（含收线事件）失败自动重试，连接失败/5xx 最多重试 2 次并带退避，4xx 不重试；单请求重试总预算 20s，避免阻塞轮询；心跳上报 comm{timeout_ms,retries,backoff_ms,budget_ms,fails,last_err} 便于远程确认实际生效参数。"
+  "changelog": "HTTP 重试加固：K线上送（含收线事件）失败自动重试，连接失败/5xx 最多重试 2 次并带退避，4xx 不重试；单请求重试总预算 20s，避免阻塞轮询；HTTP 超时默认 15s → 60s；心跳上报 comm{timeout_ms,retries,backoff_ms,budget_ms,fails,last_err} 便于远程确认实际生效参数。"
 }

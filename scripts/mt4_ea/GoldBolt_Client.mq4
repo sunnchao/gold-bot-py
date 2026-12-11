@@ -90,7 +90,7 @@ extern int      ScaleInMagic        = 20250239; // 浮亏加仓 Magic
 extern int      PollInterval    = 5;        // 轮询间隔（秒）
 extern int      BarInterval     = 60;       // K 线发送间隔（秒）
 extern int      BarCount        = 50;  // K 线数量      // K 线数量
-input int      HttpTimeoutMs   = 15000;  // 单次 HTTP 超时（毫秒）：K线上送是大 payload，2 秒会超时
+input int      HttpTimeoutMs   = 60000;  // 单次 HTTP 超时（毫秒）：K线上送是大 payload，2 秒会超时
 input int      HttpRetries     = 2;      // 失败重试次数（0=只发一次）；仅对连接失败/5xx 生效
 input int      HttpRetryBackoffMs = 250; // 重试退避基数（毫秒）：第 n 次失败后等 n*基数
 input int      HttpRetryBudgetMs  = 20000; // 单个请求的重试总预算（毫秒）：超预算即放弃，避免阻塞轮询
@@ -125,7 +125,7 @@ datetime lastPollTime    = 0;
 datetime lastBarTime     = 0;
 datetime lastHistoryTime = 0;   // 上次上报已平仓成交的时间戳（服务端 /api/trade_history）
 double   dailyStartEquity = 0;
-int      httpTimeout    = 15000;
+int      httpTimeout    = 60000;
 int      g_httpLastErr   = 0;      // 最近一次 HTTP 失败的错误码（随心跳上报）
 int      g_httpFailTotal = 0;      // 连续失败次数（任一次成功即清零）
 
@@ -760,7 +760,7 @@ double NormalizeCloseVolume(string sym, double lots)
 //+------------------------------------------------------------------+
 int OnInit()
 {
-   httpTimeout = HttpTimeoutMs > 0 ? HttpTimeoutMs : 15000;
+   httpTimeout = HttpTimeoutMs > 0 ? HttpTimeoutMs : 60000;
    Print("=== Gold Bolt Client v", EA_VERSION, " (Build ", EA_BUILD, ") ===");
    Print("服务器：", ServerURL);
    Print("账户 ID: ", AccountID);
