@@ -1,5 +1,5 @@
 {
-  "version": "2.9.11",
-  "build": 21,
-  "changelog": "收线事件不再丢失：重基线（重连/终端短暂断线）后的第一根收盘也上报（服务端按 bar_time 幂等）；终端断线抑制事件时同步冻结水位，避免该根收线被永久吞掉；服务端对丢弃的 bar_close_event 打点。"
+  "version": "2.9.12",
+  "build": 22,
+  "changelog": "HTTP 重试加固：K线上送（含收线事件）失败自动重试，连接失败/5xx 最多重试 2 次并带退避，4xx 不重试；单请求重试总预算 20s，避免阻塞轮询；心跳上报 comm{timeout_ms,retries,backoff_ms,budget_ms,fails,last_err} 便于远程确认实际生效参数。"
 }

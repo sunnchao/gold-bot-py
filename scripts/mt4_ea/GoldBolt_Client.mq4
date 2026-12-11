@@ -5,7 +5,7 @@
 //| v2.5: 服务器重启自动恢复连接                                        |
 //+------------------------------------------------------------------+
 #property copyright "Gold Bolt"
-#property version   "2.9.5"
+#property version   "2.9.12"
 #property strict
 
 // 引入标准库
@@ -91,6 +91,9 @@ extern int      PollInterval    = 5;        // 轮询间隔（秒）
 extern int      BarInterval     = 60;       // K 线发送间隔（秒）
 extern int      BarCount        = 50;  // K 线数量      // K 线数量
 input int      HttpTimeoutMs   = 15000;  // 单次 HTTP 超时（毫秒）：K线上送是大 payload，2 秒会超时
+input int      HttpRetries     = 2;      // 失败重试次数（0=只发一次）；仅对连接失败/5xx 生效
+input int      HttpRetryBackoffMs = 250; // 重试退避基数（毫秒）：第 n 次失败后等 n*基数
+input int      HttpRetryBudgetMs  = 20000; // 单个请求的重试总预算（毫秒）：超预算即放弃，避免阻塞轮询
 input StrategicTimeframeOption StrategicTimeframe = Strategic_H1;
 input PatrolTimeframeOption    PatrolTimeframe = Patrol_M15;
 input string   BarCloseTriggerTimeframes = "M1,M5,M15,M30,H1,H4,D1";
@@ -123,6 +126,8 @@ datetime lastBarTime     = 0;
 datetime lastHistoryTime = 0;   // 上次上报已平仓成交的时间戳（服务端 /api/trade_history）
 double   dailyStartEquity = 0;
 int      httpTimeout    = 15000;
+int      g_httpLastErr   = 0;      // 最近一次 HTTP 失败的错误码（随心跳上报）
+int      g_httpFailTotal = 0;      // 连续失败次数（任一次成功即清零）
 
 // ========== 初始化分批发送（避免 OnInit 同步阻塞图表线程）==========
 // OnInit 只做 RegisterAccount；心跳 / K线 / 持仓 拆分到 OnTick 首批 tick 内逐项发送
@@ -1085,7 +1090,8 @@ void SendHeartbeat()
       "\"range\":{\"enabled\":%s,\"magic\":%d,\"positions\":%d},"
       "\"momentum_scalp\":{\"enabled\":%s,\"magic\":%d,\"positions\":%d}"
       "},"
-      "\"ai_symbols\":%s,%s"
+      "\"ai_symbols\":%s,%s,"
+      "\"comm\":{\"timeout_ms\":%d,\"retries\":%d,\"backoff_ms\":%d,\"budget_ms\":%d,\"fails\":%d,\"last_err\":%d}"
       "}",
       AccountID, g_symbols[0], PullbackMagic, AccountBalance(), AccountEquity(), 
       AccountMargin(), AccountFreeMargin(), AccountCurrency(), serverTime,
@@ -1100,7 +1106,8 @@ void SendHeartbeat()
       (EnableCounter ? "true" : "false"), CounterMagic, counterPos,
       (EnableRange ? "true" : "false"), RangeMagic, rangePos,
       (EnableMomentumScalp ? "true" : "false"), MomentumScalpMagic, momentumScalpPos,
-      aiSymbolsJson, BuildAITimeframesJson()
+      aiSymbolsJson, BuildAITimeframesJson(),
+      httpTimeout, HttpRetries, HttpRetryBackoffMs, HttpRetryBudgetMs, g_httpFailTotal, g_httpLastErr
    );
    
    HttpPost("/heartbeat", json);
@@ -1250,7 +1257,8 @@ void SendBars(int symbolIndex, int timeframeIndex, bool historyDue)
            ",\"cbt\":" + IntegerToString((long)closedBarTime) + "}";
    json += ",\"bars\":[" + bars + "]}";
 
-   string postResult = HttpPost("/bars", json, !barCloseEvent);
+   // 收线事件同样重试：服务端按 (symbol,timeframe,bar_time) 幂等，重复上送不会产生重复事件
+   string postResult = HttpPost("/bars", json, true);
    if(postResult == "" && stateIndex < ArraySize(g_barPostWarned))
    {
       // 上送失败：每 5 分钟每周期只告警一次，水位不推进，下轮重试
@@ -2387,17 +2395,43 @@ string HttpPost(string path, string data, bool allowRetry = true)
    if(ApiToken != "")
       request_headers += "X-API-Token: " + ApiToken + "\r\n";
 
-   string response_headers = "";
    int timeout = httpTimeout;
 
-   int code = WebRequest("POST", url, request_headers, timeout, post_data, result_data, response_headers);
-   bool interrupted = code < 0 || code >= 500;
-   if(allowRetry && (code < 200 || code >= 300))
+   // 重试策略：仅连接层失败（code<0，如 5203 request failed）或 5xx 才重发；
+   // 4xx 是请求本身有问题（参数/鉴权），重发只会重复失败。
+   int maxAttempts = allowRetry ? (HttpRetries + 1) : 1;
+   if(maxAttempts < 1) maxAttempts = 1;
+
+   int code = -1;
+   bool interrupted = false;
+   int attempt = 0;
+   int budgetStart = GetTickCount();
+   while(attempt < maxAttempts)
    {
-      response_headers = "";
+      // 总预算护栏：超时类失败每次要吃掉一整个 timeout，不能无限重试
+      if(attempt > 0 && (int)(GetTickCount() - budgetStart) >= HttpRetryBudgetMs)
+         break;
+      attempt++;
+      string response_headers = "";
+      ArrayResize(result_data, 0);
       code = WebRequest("POST", url, request_headers, timeout, post_data, result_data, response_headers);
-      interrupted = interrupted || code < 0 || code >= 500;
+      if(code >= 200 && code < 300)
+         break;
+
+      g_httpLastErr = GetLastError();
+      bool retryable = (code < 0 || code >= 500);
+      if(retryable)
+         interrupted = true;
+      if(!retryable || attempt >= maxAttempts)
+         break;
+
+      // 退避后再试：避开瞬时断连/网关抖动，第 n 次失败等 n*基数（上限 2 秒）
+      int backoff = HttpRetryBackoffMs * attempt;
+      if(backoff > 2000) backoff = 2000;
+      if(backoff > 0)
+         Sleep(backoff);
    }
+
    if(interrupted)
       g_barBaselinePending = true;
 
@@ -2406,8 +2440,11 @@ string HttpPost(string path, string data, bool allowRetry = true)
       gbConnected = true;
       lastSuccessTime = TimeCurrent();
       failCount = 0;
+      g_httpFailTotal = 0;
       return CharArrayToString(result_data);
    }
+
+   g_httpFailTotal++;
 
    failCount++;
    if(failCount >= 3 && gbConnected)
