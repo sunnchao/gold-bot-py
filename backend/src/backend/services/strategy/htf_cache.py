@@ -17,7 +17,7 @@ from backend.agents.tools.sr_calculator import calculate_pivot_points, calculate
 from backend.agents.types.goldbot import BarData
 from backend.persistence.records import EaRecord
 from backend.persistence.store import EaStore
-from backend.trading_core.harmonic.detector import detect_patterns
+from backend.trading_core.harmonic.detector import detect_forming_patterns, detect_patterns
 from backend.trading_core.indicators.index import (
     adx as _adx,
 )
@@ -211,7 +211,7 @@ class HtfStructureRefreshService:
                             }
                         )
 
-            # 3) 谐波形态 PRZ 与失效位
+            # 3) 谐波形态 PRZ 与失效位（含已完成与待形成提示）
             harmonic_bars = [
                 {
                     "open": float(b.get("open", 0) or 0),
@@ -219,10 +219,26 @@ class HtfStructureRefreshService:
                     "low": float(b.get("low", 0) or 0),
                     "close": float(b.get("close", 0) or 0),
                 }
-                for b in tf_bars[-150:]
+                for b in tf_bars[-250:]
             ]
-            patterns = detect_patterns(harmonic_bars, tf)
-            harmonic_summary[tf] = patterns[:2]
+            patterns = detect_patterns(harmonic_bars[-150:], tf)
+            forming_patterns = detect_forming_patterns(harmonic_bars, tf, max_patterns=3)
+            harmonic_summary[tf] = {
+                "completed": patterns[:2],
+                "forming": [
+                    {
+                        "type": fp["type"],
+                        "direction": fp["direction"],
+                        "stage": fp["stage"],
+                        "cConfirmed": fp["cConfirmed"],
+                        "przLow": fp["przLow"],
+                        "przHigh": fp["przHigh"],
+                        "distancePct": fp["distancePct"],
+                        "score": fp["score"],
+                    }
+                    for fp in forming_patterns
+                ],
+            }
             for p_idx, pat in enumerate(patterns[:2], start=1):
                 sl_val = _safe_float(pat.get("stopLoss"))
                 if sl_val > 0:
@@ -235,7 +251,10 @@ class HtfStructureRefreshService:
                             "description": f"{tf} {pat.get('type', 'harmonic')} 失效位 @ {sl_val}",
                         }
                     )
-                for tp_idx, tp_val in enumerate(pat.get("takeProfits") or [], start=1):
+                raw_targets = pat.get("takeProfits")
+                if not raw_targets:
+                    raw_targets = [pat.get("target1"), pat.get("target2")]
+                for tp_idx, tp_val in enumerate(raw_targets or [], start=1):
                     tp_price = _safe_float(tp_val)
                     if tp_price > 0:
                         candidate_structures.append(

@@ -286,6 +286,10 @@ class LLMClient:
             opts["tools"] = openai_tools
             opts["tool_choice"] = self._resolve_tool_choice(tools_opts)
 
+        for passthrough_key in ("text", "response_format", "max_output_tokens", "reasoning"):
+            if tools_opts.get(passthrough_key) is not None:
+                opts[passthrough_key] = tools_opts[passthrough_key]
+
         return opts
 
     # ------------------------------------------------------------------ 工具映射
@@ -334,10 +338,13 @@ class LLMClient:
         deepseek_hit_tokens = _as_number(usage.get("prompt_cache_hit_tokens"))
         deepseek_miss_tokens = _as_number(usage.get("prompt_cache_miss_tokens"))
 
-        # OpenAI-style cached tokens
+        # OpenAI-style cached tokens (Chat Completions prompt_tokens_details + Responses input_tokens_details)
         prompt_details = usage.get("prompt_tokens_details")
+        input_details = usage.get("input_tokens_details")
         openai_cached_tokens = (
-            _as_number(prompt_details.get("cached_tokens")) if isinstance(prompt_details, dict) else None
+            _as_number(input_details.get("cached_tokens"))
+            if isinstance(input_details, dict) and _as_number(input_details.get("cached_tokens")) is not None
+            else (_as_number(prompt_details.get("cached_tokens")) if isinstance(prompt_details, dict) else None)
         )
         billing_usage = usage.get("billing_usage")
         openai_usage = billing_usage.get("openai_usage") if isinstance(billing_usage, dict) else None
@@ -379,12 +386,23 @@ class LLMClient:
         )
 
     def _cache_stats_from_pi_usage(self, usage: Any) -> CacheStats:
-        """从 pi-runtime 响应的 usage 对象提取 CacheStats。"""
+        """从 pi-runtime 响应的 usage 对象提取 CacheStats（兼容 Responses input_tokens_details）。"""
         if usage is None or not isinstance(usage, dict):
             return CacheStats()
+        input_details = usage.get("input_tokens_details") if isinstance(usage.get("input_tokens_details"), dict) else {}
         input_tokens = int(usage.get("inputTokens") or usage.get("input_tokens") or 0)
-        cache_read = int(usage.get("cacheReadTokens") or usage.get("cache_read_input_tokens") or 0)
-        cache_creation = int(usage.get("cacheCreationTokens") or usage.get("cache_creation_input_tokens") or 0)
+        cache_read = int(
+            usage.get("cacheReadTokens")
+            or usage.get("cache_read_input_tokens")
+            or input_details.get("cached_tokens")
+            or 0
+        )
+        cache_creation = int(
+            usage.get("cacheCreationTokens")
+            or usage.get("cache_creation_input_tokens")
+            or input_details.get("cache_write_tokens")
+            or 0
+        )
         return CacheStats(
             readTokens=cache_read,
             creationTokens=cache_creation,
@@ -422,12 +440,18 @@ class LLMClient:
 
     # ------------------------------------------------------------------ 对外方法
 
-    async def invoke(self, prompt: str, system_message: str | None = None) -> str:
+    async def invoke(
+        self,
+        prompt: str,
+        system_message: str | None = None,
+        opts: dict[str, Any] | None = None,
+    ) -> str:
         """非流式 invoke：发送 /v1/complete 请求返回文本；主模型失败时回退 fallback。"""
         messages = self._build_messages(prompt, system_message)
+        extra = opts or {}
 
         def opts_factory(model: str) -> dict[str, Any]:
-            return self._build_complete_opts(model, {})
+            return self._build_complete_opts(model, extra)
 
         try:
             result = await self._pi._complete_with_fallback(messages, opts_factory)
@@ -435,9 +459,14 @@ class LLMClient:
             raise RuntimeError(str(err)) from err
         return result.get("content") or ""
 
-    async def stream_invoke(self, prompt: str, system_message: str | None = None) -> str:
+    async def stream_invoke(
+        self,
+        prompt: str,
+        system_message: str | None = None,
+        opts: dict[str, Any] | None = None,
+    ) -> str:
         """流式 invoke（pi-runtime 聚合端点等效非流式）；主模型失败时回退 fallback。"""
-        return await self.invoke(prompt, system_message)
+        return await self.invoke(prompt, system_message, opts)
 
     async def stream_layered(
         self,

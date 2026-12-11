@@ -947,7 +947,7 @@ class PatrolPipeline:
                     "parameters": PATROL_ACTION_SCHEMA,
                 }
             ],
-            "tool_choice": {"type": "function", "function": {"name": "patrol_decision"}},
+            "tool_choice": {"type": "function", "name": "patrol_decision"},
             "temperature": 0.1,
         }
         try:

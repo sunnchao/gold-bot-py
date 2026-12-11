@@ -114,6 +114,17 @@ def create_pi_internal_router(
         res = await run_risk_specialist(specialist_client, None, ctx.specialist_payload, ctx.symbol)
         return JSONResponse(status_code=200, content=res)
 
+    @router.post("/strategy-tools/{tool_name}")
+    async def strategy_tool(tool_name: str, request: Request) -> JSONResponse:
+        body, err = await _parse_and_auth(request)
+        if err is not None or body is None:
+            return err or JSONResponse(status_code=400, content={"error": "invalid"})
+        ctx = await _get_ctx(body)
+        raw_input = body.get("input")
+        tool_args: dict[str, Any] = raw_input if isinstance(raw_input, dict) else {}
+        res = await strategic_service.execute_strategy_tool(ctx, tool_name, tool_args)
+        return JSONResponse(status_code=200, content=res)
+
     @router.post("/submit-strategy-plan")
     async def submit_strategy_plan(request: Request) -> JSONResponse:
         body, err = await _parse_and_auth(request)

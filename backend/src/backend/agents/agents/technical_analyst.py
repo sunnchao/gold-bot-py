@@ -28,6 +28,7 @@ from backend.agents.agents._support import (
     stable_stringify,
     validate_technical_analysis,
 )
+from backend.agents.tools.pi_client import build_json_schema_text_format
 
 __all__ = [
     "NEUTRAL_FALLBACK",
@@ -402,6 +403,70 @@ NEUTRAL_FALLBACK: JSONDict = {
 }
 
 
+_TECHNICAL_RESPONSE_TEXT_FORMAT = build_json_schema_text_format(
+    "technical_analysis",
+    {
+        "type": "object",
+        "additionalProperties": False,
+        "required": [
+            "bias",
+            "confidence",
+            "phase",
+            "indicators_summary",
+            "support_levels",
+            "resistance_levels",
+            "recommendation",
+            "rationale",
+        ],
+        "properties": {
+            "bias": {"type": "string", "enum": ["bullish", "bearish", "neutral"]},
+            "confidence": {"type": "number"},
+            "phase": {
+                "type": "string",
+                "enum": ["trending", "ranging", "breakout", "reversal", "consolidation"],
+            },
+            "indicators_summary": {"type": "string"},
+            "support_levels": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["price", "type", "strength", "timeframe", "touches"],
+                    "properties": {
+                        "price": {"type": "number"},
+                        "type": {"type": "string", "enum": ["support"]},
+                        "strength": {"type": "string", "enum": ["strong", "moderate", "weak"]},
+                        "timeframe": {"type": "string"},
+                        "touches": {"type": "integer"},
+                    },
+                },
+            },
+            "resistance_levels": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["price", "type", "strength", "timeframe", "touches"],
+                    "properties": {
+                        "price": {"type": "number"},
+                        "type": {"type": "string", "enum": ["resistance"]},
+                        "strength": {"type": "string", "enum": ["strong", "moderate", "weak"]},
+                        "timeframe": {"type": "string"},
+                        "touches": {"type": "integer"},
+                    },
+                },
+            },
+            "recommendation": {
+                "type": "string",
+                "enum": ["hold", "close", "partial_close", "trail_stop", "none"],
+            },
+            "rationale": {"type": "string"},
+        },
+    },
+    strict=True,
+)
+
+
 class TechnicalAnalystService:
     """镜像 TechnicalAnalystService:分层 prompt + 主模型/回退模型 + neutral 兜底。"""
 
@@ -422,8 +487,9 @@ class TechnicalAnalystService:
             UserLayer(text=semi_static_prompt, cacheable=True),
             UserLayer(text=dynamic_prompt, cacheable=False),
         ]
+        text_opts = {"text": _TECHNICAL_RESPONSE_TEXT_FORMAT}
         try:
-            streamed = await self.client.stream_layered(system_blocks, user_layers)
+            streamed = await self.client.stream_layered(system_blocks, user_layers, text_opts)
             raw = streamed.content
         except Exception as err:
             logger.error(
@@ -442,7 +508,7 @@ class TechnicalAnalystService:
             repair_prompt = build_json_repair_prompt(raw, parse_err, _TECHNICAL_JSON_SCHEMA_HINT)
             try:
                 repaired = await self.client.stream_layered(
-                    system_blocks, [UserLayer(text=repair_prompt, cacheable=False)]
+                    system_blocks, [UserLayer(text=repair_prompt, cacheable=False)], text_opts
                 )
                 result, _ = parse_response_with_error(repaired.content)
             except Exception as err:  # noqa: BLE001

@@ -2,7 +2,7 @@ import { Agent } from '@earendil-works/pi-agent-core';
 import {
   createIdleWatchdog,
   DEFAULT_IDLE_TIMEOUT_MS,
-  hasContentActivity,
+  hasProviderEventActivity,
   isObject,
   STRATEGIC_MODEL,
 } from './completion.mjs';
@@ -41,22 +41,48 @@ const submission = {
   },
 };
 
+const builtinToolNames = new Set([...readTools.map(([name]) => name), 'submit_strategy_plan']);
+
 const systemPrompt = `You review a single symbol and never place, modify or cancel orders.
-Read market structure and live exposure before proposing a directional plan. The specialist tools can run in parallel.
+Read market structure and live exposure before proposing a directional plan. The specialist tools and strategy skill tools can run in parallel.
 Ignore account unrealized floating loss or equity drawdown; judge setups solely on market structure, technical context, and R:R.
 When an active plan is provided, first judge whether its thesis and structure remain valid (within its 3-trading-day hard limit):
 - If still valid, call submit_strategy_plan with active_plan_status="keep", bias matching the active plan, confidence, and summary explaining why it stays valid.
 - If invalidated, call submit_strategy_plan with active_plan_status="invalidate" and submit the replacement plan (or bias="hold" if no valid setup exists).
-Use absolute prices supported by the market structure IDs. Quote the ID and its exact price for each stop or target basis.
+Use absolute prices supported by the market structure IDs (including structure IDs registered by strategy scan tools). Quote the ID and its exact price for each stop or target basis.
 A stop must lie beyond the referenced structure. The two targets must match candidate structural levels.
 Never derive SL or TP from ATR, fixed points, percentages or rounding. At the midpoint and the worst entry edge,
 TP1 must achieve at least 1.0R and TP2 at least 1.5R. Propose hold when there is no valid setup.
 Submit with submit_strategy_plan. If Python rejects it, correct the proposal or submit hold. Use the submit tool on its own.`;
 
+function validExtraTools(extraTools) {
+  if (extraTools === undefined) return true;
+  if (!Array.isArray(extraTools) || extraTools.length > 16) return false;
+  const seen = new Set();
+  for (const item of extraTools) {
+    if (!isObject(item)) return false;
+    const { name, description, parameters } = item;
+    if (typeof name !== 'string' || !/^[\w-]{1,64}$/.test(name)) return false;
+    if (name.toLowerCase().includes('order') || builtinToolNames.has(name) || seen.has(name)) return false;
+    if (typeof description !== 'string' || description.length > 1000) return false;
+    if (!isObject(parameters) || parameters.type !== 'object') return false;
+    seen.add(name);
+  }
+  return true;
+}
+
 export function validStrategicRequest(body) {
-  const fields = ['account_id', 'symbol', 'timeframe', 'bar_time', 'run_id', 'prompt'];
-  return fields.every(key => Object.hasOwn(body, key)) && Object.keys(body).length === fields.length
-    && typeof body.account_id === 'string' && body.account_id.length > 0 && body.account_id.length <= 128
+  if (!isObject(body)) return false;
+  const required = ['account_id', 'symbol', 'timeframe', 'bar_time', 'run_id', 'prompt'];
+  const allowed = new Set([...required, 'system_prompt_appendix', 'extra_tools']);
+  if (!required.every(key => Object.hasOwn(body, key))) return false;
+  if (Object.keys(body).some(key => !allowed.has(key))) return false;
+  if (body.system_prompt_appendix !== undefined
+    && (typeof body.system_prompt_appendix !== 'string' || body.system_prompt_appendix.length > 32000)) {
+    return false;
+  }
+  if (!validExtraTools(body.extra_tools)) return false;
+  return typeof body.account_id === 'string' && body.account_id.length > 0 && body.account_id.length <= 128
     && typeof body.symbol === 'string' && body.symbol.length > 0 && body.symbol.length <= 32
     && ['H1', 'H4', 'D1'].includes(body.timeframe)
     && Number.isSafeInteger(body.bar_time) && body.bar_time > 0
@@ -70,7 +96,12 @@ export async function strategic(
   { callbackBaseUrl, sharedSecret, callbackFetch, maxTurns, idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS },
   signal,
 ) {
-  const { prompt, ...scope } = body;
+  const {
+    prompt,
+    system_prompt_appendix: systemPromptAppendix,
+    extra_tools: extraTools = [],
+    ...scope
+  } = body;
   const startedAt = Date.now();
   let firstContentAt = null;
   let approvedPlan;
@@ -98,6 +129,18 @@ export async function strategic(
       return { content: [{ type: 'text', text: JSON.stringify(result) }], details: result };
     },
   }));
+  for (const extra of extraTools) {
+    tools.push({
+      name: extra.name,
+      label: extra.name,
+      description: extra.description,
+      parameters: extra.parameters,
+      async execute(_id, input, toolSignal) {
+        const result = await callBackend(`strategy-tools/${extra.name}`, input, toolSignal);
+        return { content: [{ type: 'text', text: JSON.stringify(result) }], details: result };
+      },
+    });
+  }
   tools.push({
     name: 'submit_strategy_plan', label: 'Submit strategy plan',
     description: 'Validate one strategic plan. Returns actionable validation errors or terminates with the accepted plan.',
@@ -115,8 +158,12 @@ export async function strategic(
     },
   });
 
+  const resolvedSystemPrompt = typeof systemPromptAppendix === 'string' && systemPromptAppendix.trim()
+    ? `${systemPrompt}\n\n${systemPromptAppendix.trim()}`
+    : systemPrompt;
+
   const agent = new Agent({
-    initialState: { model: gateway.model(STRATEGIC_MODEL), systemPrompt, thinkingLevel: 'max', tools },
+    initialState: { model: gateway.model(STRATEGIC_MODEL), systemPrompt: resolvedSystemPrompt, thinkingLevel: 'max', tools },
     toolExecution: 'parallel',
     identity: { attribution: null },
     streamFn: (model, context, options) => {
@@ -128,8 +175,7 @@ export async function strategic(
         signal: turnWatchdog.signal,
         onProviderStreamEvent: frame => {
           upstreamOnEvent?.(frame);
-          const delta = frame?.choices?.[0]?.delta;
-          if (hasContentActivity(delta)) {
+          if (hasProviderEventActivity(frame)) {
             if (firstContentAt === null) firstContentAt = Date.now();
             turnWatchdog.touch();
           }

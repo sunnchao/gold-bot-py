@@ -13,6 +13,12 @@ from backend.services.strategy.plan_cache import (
     create_redis_client_if_configured,
 )
 from backend.services.strategy.service import StrategicReviewService
+from backend.services.strategy.skills_registry import StrategySkill, StrategySkillRegistry
+from backend.services.strategy.tool_registry import (
+    StrategyToolRegistry,
+    StrategyToolSpec,
+    create_default_strategy_tool_registry,
+)
 from backend.services.strategy.validator import validate_strategy_plan
 
 __all__ = [
@@ -22,6 +28,11 @@ __all__ = [
     "STRATEGIC_MODEL",
     "StrategicReviewService",
     "StrategyPlanStateManager",
+    "StrategySkill",
+    "StrategySkillRegistry",
+    "StrategyToolRegistry",
+    "StrategyToolSpec",
+    "create_default_strategy_tool_registry",
     "create_dual_layer_runtime",
     "create_pi_internal_router",
     "create_redis_client_if_configured",

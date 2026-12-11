@@ -28,7 +28,33 @@ from backend.agents.agents._support import (
     ToolUse as SupportToolUse,
 )
 
-__all__ = ["PiAbortedError", "PiClient", "PiClientConfig", "PiStopReasonError", "PiStreamResult"]
+__all__ = [
+    "PiAbortedError",
+    "PiClient",
+    "PiClientConfig",
+    "PiStopReasonError",
+    "PiStreamResult",
+    "build_json_schema_text_format",
+]
+
+
+def build_json_schema_text_format(
+    name: str,
+    schema: dict[str, Any],
+    *,
+    strict: bool = True,
+    description: str | None = None,
+) -> dict[str, Any]:
+    """构造 OpenAI Responses 原生结构化输出配置 (`text.format = json_schema`)。"""
+    fmt: dict[str, Any] = {
+        "type": "json_schema",
+        "name": name,
+        "strict": strict,
+        "schema": schema,
+    }
+    if description:
+        fmt["description"] = description
+    return {"format": fmt}
 
 _COMPLETE_PATH = "/v1/complete"
 _STRATEGIC_PATH = "/v1/agent/strategic"
@@ -122,13 +148,18 @@ class PiClient:
         return {"type": "auto_prefix"}
 
     # ------------------------------------------------------------------ 协议
-    async def invoke(self, prompt: str, system_message: str | None = None) -> str:
-        """单轮非流式调用（LlmClient 协议）。"""
+    async def invoke(
+        self,
+        prompt: str,
+        system_message: str | None = None,
+        opts: dict[str, Any] | None = None,
+    ) -> str:
+        """单轮调用（LlmClient 协议；支持透传 Responses `text` 结构化输出配置）。"""
         messages: list[dict[str, str]] = []
         if system_message:
             messages.append({"role": "system", "content": system_message})
         messages.append({"role": "user", "content": prompt})
-        result = await self._complete_with_fallback(messages)
+        result = await self._complete_with_fallback(messages, opts)
         return result.get("content") or ""
 
     async def invoke_layered(
@@ -155,10 +186,23 @@ class PiClient:
         reasoning = str(result.get("reasoning") or "")
         raw_usage = result.get("usage")
         usage: dict[str, Any] = raw_usage if isinstance(raw_usage, dict) else {}
+        input_details = usage.get("input_tokens_details") if isinstance(usage.get("input_tokens_details"), dict) else {}
+        cache_read = int(
+            usage.get("cacheReadTokens")
+            or usage.get("cache_read_input_tokens")
+            or input_details.get("cached_tokens")
+            or 0
+        )
+        cache_creation = int(
+            usage.get("cacheCreationTokens")
+            or usage.get("cache_creation_input_tokens")
+            or input_details.get("cache_write_tokens")
+            or 0
+        )
         cache_stats = SupportCacheStats(
-            read_tokens=int(usage.get("cacheReadTokens") or usage.get("cache_read_input_tokens") or 0),
-            creation_tokens=int(usage.get("cacheCreationTokens") or usage.get("cache_creation_input_tokens") or 0),
-            hit_tokens=int(usage.get("cacheReadTokens") or usage.get("cache_read_input_tokens") or 0),
+            read_tokens=cache_read,
+            creation_tokens=cache_creation,
+            hit_tokens=cache_read,
             miss_tokens=int(usage.get("cacheMissTokens") or 0),
             input_tokens=int(usage.get("inputTokens") or usage.get("input_tokens") or 0),
         )
@@ -191,9 +235,83 @@ class PiClient:
             model=str(result.get("model") or self._config.main_model),
         )
 
-    async def stream_invoke(self, prompt: str, system_message: str | None = None) -> str:
-        """流式单文本调用（LlmClient 协议）。"""
-        return await self.invoke(prompt, system_message)
+    async def stream_invoke(
+        self,
+        prompt: str,
+        system_message: str | None = None,
+        opts: dict[str, Any] | None = None,
+    ) -> str:
+        """流式单文本调用（LlmClient 协议；可选透传 Responses `text` 结构化输出配置）。"""
+        return await self.invoke(prompt, system_message, opts)
+
+    async def responses_complete(
+        self,
+        *,
+        instructions: str | None = None,
+        input_items: str | list[dict[str, Any]],
+        opts: dict[str, Any] | None = None,
+    ) -> PiStreamResult:
+        """原生 OpenAI Responses 结构化输入/输出调用（`instructions` + `input` + `text.format`）。"""
+        merged_opts: dict[str, Any] = dict(opts or {})
+        merged_opts["input"] = input_items
+        if instructions:
+            merged_opts["instructions"] = instructions
+        result = await self._complete_with_fallback([], merged_opts)
+        return self._to_stream_result(result)
+
+    def _to_stream_result(self, result: dict[str, Any]) -> PiStreamResult:
+        content = str(result.get("content") or "")
+        reasoning = str(result.get("reasoning") or "")
+        raw_usage = result.get("usage")
+        usage: dict[str, Any] = raw_usage if isinstance(raw_usage, dict) else {}
+        input_details = usage.get("input_tokens_details") if isinstance(usage.get("input_tokens_details"), dict) else {}
+        cache_read = int(
+            usage.get("cacheReadTokens")
+            or usage.get("cache_read_input_tokens")
+            or input_details.get("cached_tokens")
+            or 0
+        )
+        cache_creation = int(
+            usage.get("cacheCreationTokens")
+            or usage.get("cache_creation_input_tokens")
+            or input_details.get("cache_write_tokens")
+            or 0
+        )
+        cache_stats = SupportCacheStats(
+            read_tokens=cache_read,
+            creation_tokens=cache_creation,
+            hit_tokens=cache_read,
+            miss_tokens=int(usage.get("cacheMissTokens") or 0),
+            input_tokens=int(usage.get("inputTokens") or usage.get("input_tokens") or 0),
+        )
+        raw_tools = result.get("toolUse") or result.get("tool_uses")
+        tool_uses: list[Any]
+        if isinstance(raw_tools, dict):
+            tool_uses = [raw_tools]
+        elif isinstance(raw_tools, list):
+            tool_uses = raw_tools
+        else:
+            tool_uses = []
+        first_tool: SupportToolUse | None = None
+        for item in tool_uses:
+            if isinstance(item, dict) and isinstance(item.get("name"), str):
+                raw_input = item.get("input") or item.get("arguments") or {}
+                if isinstance(raw_input, dict):
+                    first_tool = SupportToolUse(
+                        id=str(item.get("id") or ""),
+                        name=item["name"],
+                        input=raw_input,
+                    )
+                    break
+        return PiStreamResult(
+            content=content,
+            reasoning=reasoning,
+            cache_stats=cache_stats,
+            tool_use=first_tool,
+            tool_uses=tool_uses,
+            usage=usage,
+            model=str(result.get("model") or self._config.main_model),
+        )
 
     # ------------------------------------------------------------- 战略层端点
     async def run_strategic_agent(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -277,15 +395,24 @@ class PiClient:
         messages: list[dict[str, str]],
         opts: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        body: dict[str, Any] = {"model": model, "messages": messages}
+        body: dict[str, Any] = {"model": model}
+        has_responses_input = bool(opts and opts.get("input") is not None)
+        if not has_responses_input:
+            body["messages"] = messages
         if opts:
             for key in (
+                "instructions",
+                "input",
                 "tools",
                 "tool_choice",
+                "text",
+                "response_format",
                 "max_tokens",
+                "max_output_tokens",
                 "temperature",
                 "system",
                 "prompt_cache_key",
+                "reasoning",
                 "reasoning_effort",
                 "thinking",
             ):

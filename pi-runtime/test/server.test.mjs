@@ -22,20 +22,91 @@ const strategy = {
   run_id: 'test-strategy-run', prompt: 'Review the latest closed candles.',
 };
 
-function chunk(delta, finish_reason = null) {
-  return { choices: [{ index: 0, delta, finish_reason }] };
+// ── OpenAI Responses SSE fixture helpers ──────────────────────────────────────
+
+function respCreated(id = 'resp_fixture') {
+  return { type: 'response.created', response: { id, object: 'response', status: 'in_progress', output: [] } };
+}
+function respInProgress(id = 'resp_fixture') {
+  return { type: 'response.in_progress', response: { id, object: 'response', status: 'in_progress', output: [] } };
+}
+function respReasoningAdded(output_index = 0, id = 'rs_0') {
+  return { type: 'response.output_item.added', output_index, item: { id, type: 'reasoning', status: 'in_progress', summary: [] } };
+}
+function respReasoningDelta(delta, output_index = 0, item_id = 'rs_0') {
+  return { type: 'response.reasoning_summary_text.delta', output_index, item_id, summary_index: 0, delta };
+}
+function respReasoningDone(text, output_index = 0, id = 'rs_0') {
+  return {
+    type: 'response.output_item.done',
+    output_index,
+    item: { id, type: 'reasoning', status: 'completed', summary: [{ type: 'summary_text', text }] },
+  };
+}
+function respTextAdded(output_index = 0, id = 'msg_0') {
+  return { type: 'response.output_item.added', output_index, item: { id, type: 'message', role: 'assistant', status: 'in_progress', content: [] } };
+}
+function respTextDelta(delta, output_index = 0, item_id = 'msg_0') {
+  return { type: 'response.output_text.delta', output_index, item_id, content_index: 0, delta };
+}
+function respTextDone(text, output_index = 0, id = 'msg_0') {
+  return {
+    type: 'response.output_item.done',
+    output_index,
+    item: { id, type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text }] },
+  };
+}
+function respToolAdded(output_index, call_id, name = 'submit_analysis', id = `fc_${call_id}`) {
+  return {
+    type: 'response.output_item.added',
+    output_index,
+    item: { id, type: 'function_call', call_id, name, arguments: '', status: 'in_progress' },
+  };
+}
+function respToolArgsDelta(output_index, delta, item_id) {
+  return { type: 'response.function_call_arguments.delta', output_index, item_id, delta };
+}
+function respToolDone(output_index, call_id, args, name = 'submit_analysis', id = `fc_${call_id}`) {
+  return {
+    type: 'response.output_item.done',
+    output_index,
+    item: { id, type: 'function_call', call_id, name, arguments: args, status: 'completed' },
+  };
+}
+function respCompleted(usage = undefined, id = 'resp_fixture') {
+  return {
+    type: 'response.completed',
+    response: { id, object: 'response', status: 'completed', output: [], ...(usage ? { usage } : {}) },
+  };
 }
 
-function tool(index, id, args, name = 'submit_analysis') {
-  return { index, id, type: 'function', function: { name, arguments: args } };
+function respSse(...events) {
+  const frames = events.map(ev => `event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`).join('');
+  return new Response(frames, { headers: { 'content-type': 'text/event-stream' } });
 }
 
-function sse(...chunks) {
-  const frames = chunks.map(frame => `data: ${JSON.stringify({ id: 'fixture', ...frame })}\n\n`).join('');
-  return new Response(frames + 'data: [DONE]\n\n', { headers: { 'content-type': 'text/event-stream' } });
+function simpleTextResp(text, usage = undefined) {
+  return respSse(
+    respCreated(),
+    respTextAdded(0),
+    respTextDelta(text, 0),
+    respTextDone(text, 0),
+    respCompleted(usage),
+  );
 }
 
-function delayedSse(steps, signal) {
+function simpleToolResp(callId, name, argsObj, usage = undefined) {
+  const args = typeof argsObj === 'string' ? argsObj : JSON.stringify(argsObj);
+  return respSse(
+    respCreated(),
+    respToolAdded(0, callId, name),
+    respToolArgsDelta(0, args, `fc_${callId}`),
+    respToolDone(0, callId, args, name),
+    respCompleted(usage),
+  );
+}
+
+function delayedRespSse(steps, signal) {
   const encoder = new TextEncoder();
   const stream = new ReadableStream({
     async start(controller) {
@@ -51,15 +122,12 @@ function delayedSse(steps, signal) {
         for (const step of steps) {
           if (step.waitMs) await delay(step.waitMs, undefined, { signal });
           if (signal?.aborted) return;
-          if (step.frame !== undefined) {
-            const line = `data: ${JSON.stringify({ id: 'fixture', ...step.frame })}\n\n`;
+          if (step.event !== undefined) {
+            const line = `event: ${step.event.type}\ndata: ${JSON.stringify(step.event)}\n\n`;
             controller.enqueue(encoder.encode(line));
-          } else if (step.raw !== undefined) {
-            controller.enqueue(encoder.encode(step.raw));
           }
         }
         if (!signal?.aborted) {
-          controller.enqueue(encoder.encode('data: [DONE]\n\n'));
           controller.close();
         }
       } catch {
@@ -134,17 +202,35 @@ test('thinking splitter handles native fields, chunk-split <think> tags, and unc
   assert.equal(content.join(''), 'hi  answer < 5');
 });
 
-test('complete preserves schema, chooses lowest valid stream index, and reports usage & timing', async t => {
+test('complete uses OpenAI Responses endpoint, flat tools/tool_choice, lowest output_index, and accurate usage', async t => {
   let upstream;
   const request = await start(t, { fetch: async (resource, init) => {
-    assert.equal(String(resource), 'https://gateway.invalid/v1/chat/completions');
+    assert.equal(String(resource), 'https://gateway.invalid/v1/responses');
     assert.equal(new Headers(init.headers).get('authorization'), 'Bearer offline-secret-key-12345');
     upstream = JSON.parse(init.body);
-    return sse(
-      chunk({ content: 'answer', tool_calls: [tool(3, 'third', '{"confidence":40}')] }),
-      chunk({ tool_calls: [tool(0, 'malformed', '{"confidence":'), tool(1, 'first', '{"confidence":')] }),
-      chunk({ tool_calls: [{ index: 1, function: { arguments: '80}' } }] }, 'tool_calls'),
-      { choices: [], usage: { prompt_tokens: 100, completion_tokens: 14, prompt_tokens_details: { cached_tokens: 25 } } },
+    return respSse(
+      respCreated(),
+      respTextAdded(0),
+      respTextDelta('answer', 0),
+      respTextDone('answer', 0),
+      // output_index 3 arrives before output_index 1 & malformed output_index 0-like tool (output_index 1)
+      respToolAdded(3, 'third', 'submit_analysis'),
+      respToolArgsDelta(3, '{"confidence":40}', 'fc_third'),
+      respToolDone(3, 'third', '{"confidence":40}', 'submit_analysis'),
+      respToolAdded(1, 'malformed', 'submit_analysis'),
+      respToolArgsDelta(1, '{"confidence":', 'fc_malformed'),
+      respToolDone(1, 'malformed', '{"confidence":', 'submit_analysis'),
+      respToolAdded(2, 'first', 'submit_analysis'),
+      respToolArgsDelta(2, '{"confidence":', 'fc_first'),
+      respToolArgsDelta(2, '80}', 'fc_first'),
+      respToolDone(2, 'first', '{"confidence":80}', 'submit_analysis'),
+      respCompleted({
+        input_tokens: 100,
+        output_tokens: 14,
+        total_tokens: 114,
+        input_tokens_details: { cached_tokens: 25 },
+        output_tokens_details: { reasoning_tokens: 4 },
+      }),
     );
   } });
   const response = await request('/v1/complete', completion);
@@ -153,69 +239,173 @@ test('complete preserves schema, chooses lowest valid stream index, and reports 
   assert.equal(result.content, 'answer');
   assert.equal(result.reasoning, '');
   assert.deepEqual(result.toolUse, { id: 'first', name: 'submit_analysis', input: { confidence: 80 } });
+  // input_tokens=100 already includes cached_tokens=25 — must NOT double-count!
   assert.equal(result.usage.inputTokens, 100);
+  assert.equal(result.usage.outputTokens, 14);
   assert.equal(result.usage.cacheReadTokens, 25);
-  assert.equal(result.rawUsage.completion_tokens, 14);
+  assert.equal(result.usage.reasoningTokens, 4);
+  assert.equal(result.usage.totalTokens, 114);
+  assert.equal(result.rawUsage.output_tokens, 14);
   assert.equal(typeof result.timing.durationMs, 'number');
   assert.equal(typeof result.timing.firstContentMs, 'number');
-  assert.deepEqual(upstream.messages, completion.messages);
-  assert.deepEqual(upstream.tools[0].function.parameters, schema);
-  assert.deepEqual(upstream.tool_choice, { type: 'function', function: { name: 'submit_analysis' } });
-  assert.equal(upstream.thinking, undefined);
-  assert.equal(upstream.reasoning_effort, undefined);
-  assert.equal(upstream.max_tokens, 32768);
+
+  // Verify OpenAI Responses wire format
+  assert.equal(upstream.store, false);
+  assert.equal(upstream.max_output_tokens, 32768);
   assert.equal(upstream.prompt_cache_key, 'gold-analysis');
+  assert.deepEqual(upstream.input, [
+    { role: 'system', content: 'Rules' },
+    { role: 'user', content: [{ type: 'input_text', text: 'Analyze' }] },
+  ]);
+  assert.deepEqual(upstream.tools[0], {
+    type: 'function',
+    name: 'submit_analysis',
+    description: 'Submit',
+    parameters: schema,
+  });
+  assert.deepEqual(upstream.tool_choice, { type: 'function', name: 'submit_analysis' });
+  assert.equal(upstream.reasoning, undefined);
 });
 
-test('complete handles all configured models uniformly without deepseek special overrides', async t => {
+test('complete supports native Responses structured input (instructions/input) and structured output (text.format json_schema)', async t => {
   const seen = [];
   const request = await start(t, { fetch: async (_resource, init) => {
     seen.push(JSON.parse(init.body));
-    return sse(chunk({ content: 'done' }, 'stop'));
+    return simpleTextResp('{"bias":"bullish","confidence":88}');
   } });
 
-  // No explicit thinking/reasoning_effort → neither model gets injected defaults or contradictory flags
+  const jsonSchemaFormat = {
+    format: {
+      type: 'json_schema',
+      name: 'technical_analysis',
+      strict: true,
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['bias', 'confidence'],
+        properties: { bias: { type: 'string' }, confidence: { type: 'integer' } },
+      },
+    },
+  };
+
+  // Native Responses instructions + structured input + text.format + max_output_tokens + reasoning
+  const r1 = await request('/v1/complete', {
+    model: deepseek,
+    instructions: 'Return strict JSON.',
+    input: [
+      { role: 'user', content: [{ type: 'input_text', text: 'Layer 1 context' }] },
+      { role: 'user', content: 'Layer 2 live' },
+    ],
+    text: jsonSchemaFormat,
+    max_output_tokens: 4096,
+    reasoning: { effort: 'none' },
+  });
+  assert.equal(r1.status, 200);
+  assert.equal((await r1.json()).content, '{"bias":"bullish","confidence":88}');
+  assert.deepEqual(seen[0].input, [
+    { role: 'system', content: 'Return strict JSON.' },
+    { role: 'user', content: [{ type: 'input_text', text: 'Layer 1 context' }] },
+    { role: 'user', content: [{ type: 'input_text', text: 'Layer 2 live' }] },
+  ]);
+  assert.deepEqual(seen[0].text, jsonSchemaFormat);
+  assert.equal(seen[0].max_output_tokens, 4096);
+  assert.deepEqual(seen[0].reasoning, { effort: 'none' });
+
+  // Alias response_format normalizes to Responses text.format
+  const r2 = await request('/v1/complete', {
+    model: strategic,
+    messages: [{ role: 'user', content: 'json please' }],
+    response_format: {
+      type: 'json_schema',
+      json_schema: {
+        name: 'sr_analysis',
+        strict: true,
+        schema: { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'], additionalProperties: false },
+      },
+    },
+  });
+  assert.equal(r2.status, 200);
+  assert.equal(seen[1].text.format.type, 'json_schema');
+  assert.equal(seen[1].text.format.name, 'sr_analysis');
+
+  // Reject conflicting input + messages, or invalid text.format
+  assert.equal((await request('/v1/complete', {
+    model: deepseek,
+    input: 'hi',
+    messages: [{ role: 'user', content: 'hi' }],
+  })).status, 400);
+  assert.equal((await request('/v1/complete', {
+    model: deepseek,
+    input: 'hi',
+    text: { format: { type: 'json_schema', name: 'bad name!', schema: {} } },
+  })).status, 400);
+});
+
+test('complete handles all configured models uniformly on Responses protocol', async t => {
+  const seen = [];
+  const request = await start(t, { fetch: async (_resource, init) => {
+    seen.push(JSON.parse(init.body));
+    return simpleTextResp('done');
+  } });
+
   for (const model of [strategic, deepseek]) {
     const res = await request('/v1/complete', {
       model,
       messages: [{ role: 'user', content: 'hi' }],
     });
     assert.equal(res.status, 200);
-    assert.equal(seen.at(-1).thinking, undefined);
-    assert.equal(seen.at(-1).reasoning_effort, undefined);
-    assert.equal(seen.at(-1).max_tokens, 32768);
+    assert.equal(seen.at(-1).reasoning, undefined);
+    assert.equal(seen.at(-1).max_output_tokens, 32768);
   }
 
-  // Explicit thinking / reasoning_effort / tool_choice / prompt_cache_key passed through uniformly
-  for (const [input, expected] of [['auto', 'auto'], ['none', 'none'], ['any', 'required']]) {
+  for (const [inputChoice, expected] of [['auto', 'auto'], ['none', 'none'], ['any', 'required']]) {
     const response = await request('/v1/complete', {
       ...completion,
       model: deepseek,
-      tool_choice: { type: input },
+      tool_choice: { type: inputChoice },
       thinking: { type: 'enabled' },
       reasoning_effort: 'medium',
     });
     assert.equal(response.status, 200);
     assert.equal(seen.at(-1).tool_choice, expected);
-    assert.deepEqual(seen.at(-1).thinking, { type: 'enabled' });
-    assert.equal(seen.at(-1).reasoning_effort, 'medium');
+    assert.deepEqual(seen.at(-1).reasoning, { effort: 'medium', summary: 'auto' });
     assert.equal(seen.at(-1).prompt_cache_key, 'gold-analysis');
   }
+
+  // thinking: disabled maps cleanly to Responses reasoning: { effort: 'none' }
+  const disabledRes = await request('/v1/complete', {
+    model: deepseek,
+    messages: [{ role: 'user', content: 'fast' }],
+    thinking: { type: 'disabled' },
+    reasoning_effort: 'max',
+  });
+  assert.equal(disabledRes.status, 200);
+  assert.deepEqual(seen.at(-1).reasoning, { effort: 'none' });
+  assert.equal(seen.at(-1).thinking, undefined);
 
   for (const invalid of [{ ...completion, baseUrl: 'https://other.invalid' }, { ...completion, model: 'unknown' }]) {
     assert.equal((await request('/v1/complete', invalid)).status, 400);
   }
-  assert.equal(seen.length, 5);
+  assert.equal(seen.length, 6);
 });
 
-test('complete streams SSE events and separates native reasoning, <think> tags, and visible content', async t => {
-  const request = await start(t, { fetch: async () => sse(
-    chunk({ reasoning_content: 'native-1 ' }),
-    chunk({ reasoning_details: [{ text: 'native-2 ' }] }),
-    chunk({ content: '<th' }),
-    chunk({ content: 'ink>tag-reason</thi' }),
-    chunk({ content: 'nk>visible ' }),
-    chunk({ content: 'body', tool_calls: [tool(0, 't1', '{"confidence":77}')] }, 'tool_calls'),
+test('complete streams SSE events and separates native Responses reasoning, <think> tags, and visible content', async t => {
+  const request = await start(t, { fetch: async () => respSse(
+    respCreated(),
+    respReasoningAdded(0),
+    respReasoningDelta('native-1 ', 0),
+    respReasoningDelta('native-2 ', 0),
+    respReasoningDone('native-1 native-2 ', 0),
+    respTextAdded(1),
+    respTextDelta('<th', 1),
+    respTextDelta('ink>tag-reason</thi', 1),
+    respTextDelta('nk>visible ', 1),
+    respTextDelta('body', 1),
+    respTextDone('<think>tag-reason</think>visible body', 1),
+    respToolAdded(2, 't1', 'submit_analysis'),
+    respToolArgsDelta(2, '{"confidence":77}', 'fc_t1'),
+    respToolDone(2, 't1', '{"confidence":77}', 'submit_analysis'),
+    respCompleted(),
   ) });
 
   const response = await request('/v1/complete', { ...completion, stream: true });
@@ -240,19 +430,23 @@ test('complete streams SSE events and separates native reasoning, <think> tags, 
   assert.equal(typeof doneEvent.data.timing.durationMs, 'number');
 });
 
-test('complete succeeds when total stream duration exceeds idleTimeoutMs as long as real content keeps arriving', async t => {
+test('complete succeeds when total stream duration exceeds idleTimeoutMs as long as real Responses deltas keep arriving', async t => {
   const request = await start(t, {
     idleTimeoutMs: 120,
-    fetch: async (_url, init) => delayedSse([
-      { waitMs: 50, frame: chunk({ reasoning_content: 'r1 ' }) },
-      { waitMs: 50, frame: chunk({ reasoning_content: 'r2 ' }) },
-      { waitMs: 50, frame: chunk({ content: 'part1 ' }) },
-      { waitMs: 50, frame: chunk({ content: 'part2' }) },
-      { waitMs: 50, frame: chunk({ content: '!' }, 'stop') },
+    fetch: async (_url, init) => delayedRespSse([
+      { waitMs: 10, event: respCreated() },
+      { waitMs: 40, event: respReasoningAdded(0) },
+      { waitMs: 50, event: respReasoningDelta('r1 ', 0) },
+      { waitMs: 50, event: respReasoningDelta('r2 ', 0) },
+      { waitMs: 10, event: respReasoningDone('r1 r2 ', 0) },
+      { waitMs: 10, event: respTextAdded(1) },
+      { waitMs: 50, event: respTextDelta('part1 ', 1) },
+      { waitMs: 50, event: respTextDelta('part2!', 1) },
+      { waitMs: 10, event: respTextDone('part1 part2!', 1) },
+      { waitMs: 10, event: respCompleted() },
     ], init.signal),
   });
 
-  // Total duration ~250ms > idleTimeoutMs (120ms), but each gap is 50ms < 120ms → MUST succeed!
   const response = await request('/v1/complete', {
     model: deepseek,
     messages: [{ role: 'user', content: 'long output' }],
@@ -261,19 +455,22 @@ test('complete succeeds when total stream duration exceeds idleTimeoutMs as long
   assert.equal(response.status, 200);
   const events = parseSseText(await response.text());
   const done = events.find(e => e.event === 'done');
-  assert.ok(done, 'active long stream must complete without idle timeout');
+  assert.ok(done, 'active long Responses stream must complete without idle timeout');
   assert.equal(done.data.reasoning, 'r1 r2 ');
   assert.equal(done.data.content, 'part1 part2!');
   assert.ok(done.data.timing.durationMs >= 200);
 });
 
-test('complete aborts with 504 when silence exceeds idleTimeoutMs and empty deltas do not reset timer', async t => {
+test('complete aborts with 504 when silence exceeds idleTimeoutMs and empty Responses events do not reset timer', async t => {
   // Case 1: consecutive silence after initial content (SSE mode)
   const silentReq = await start(t, {
     idleTimeoutMs: 90,
-    fetch: async (_url, init) => delayedSse([
-      { waitMs: 10, frame: chunk({ content: 'started' }) },
-      { waitMs: 300, frame: chunk({ content: 'too late' }, 'stop') },
+    fetch: async (_url, init) => delayedRespSse([
+      { waitMs: 10, event: respCreated() },
+      { waitMs: 5, event: respTextAdded(0) },
+      { waitMs: 5, event: respTextDelta('started', 0) },
+      { waitMs: 300, event: respTextDelta('too late', 0) },
+      { waitMs: 5, event: respCompleted() },
     ], init.signal),
   });
   const sseRes = await silentReq('/v1/complete', {
@@ -289,16 +486,17 @@ test('complete aborts with 504 when silence exceeds idleTimeoutMs and empty delt
   assert.equal(errEvt.data.status, 504);
   assert.equal(errEvt.data.error, 'deadline_exceeded');
 
-  // Case 2: empty delta: {} and usage-only frames every 25ms must NOT reset 90ms idle timer (JSON mode)
+  // Case 2: response.in_progress and empty deltas every 25ms must NOT reset 90ms idle timer
   const keepaliveReq = await start(t, {
     idleTimeoutMs: 90,
-    fetch: async (_url, init) => delayedSse([
-      { waitMs: 25, frame: chunk({}) },
-      { waitMs: 25, frame: chunk({ role: 'assistant', content: '' }) },
-      { waitMs: 25, frame: { choices: [], usage: { prompt_tokens: 10 } } },
-      { waitMs: 25, frame: chunk({ tool_calls: [] }) },
-      { waitMs: 25, frame: chunk({}) },
-      { waitMs: 25, frame: chunk({ content: 'never reached' }, 'stop') },
+    fetch: async (_url, init) => delayedRespSse([
+      { waitMs: 20, event: respCreated() },
+      { waitMs: 25, event: respInProgress() },
+      { waitMs: 25, event: respTextAdded(0) },
+      { waitMs: 25, event: respTextDelta('', 0) },
+      { waitMs: 25, event: respInProgress() },
+      { waitMs: 25, event: respTextDelta('never reached', 0) },
+      { waitMs: 5, event: respCompleted() },
     ], init.signal),
   });
   const jsonRes = await keepaliveReq('/v1/complete', {
@@ -309,10 +507,15 @@ test('complete aborts with 504 when silence exceeds idleTimeoutMs and empty delt
   assert.deepEqual(await jsonRes.json(), { error: 'deadline_exceeded' });
 });
 
-test('complete discards text and tool data when upstream stream terminates early (JSON and SSE)', async t => {
-  const request = await start(t, { fetch: async () => sse(chunk({
-    content: 'partial content', tool_calls: [tool(0, 'partial', '{"confidence":90}')],
-  })) });
+test('complete discards text and tool data when upstream Responses stream ends before response.completed', async t => {
+  const request = await start(t, { fetch: async () => respSse(
+    respCreated(),
+    respTextAdded(0),
+    respTextDelta('partial content', 0),
+    respToolAdded(1, 'partial', 'submit_analysis'),
+    respToolArgsDelta(1, '{"confidence":90}', 'fc_partial'),
+    // Intentionally missing response.completed!
+  ) });
 
   const jsonRes = await request('/v1/complete', completion);
   assert.equal(jsonRes.status, 502);
@@ -341,25 +544,20 @@ test('strategic and completion concurrency pools are isolated and never block ea
       if (body.model === strategic) {
         strategicEntered();
         await strategicGate;
-        return sse(chunk({ tool_calls: [tool(0, 'sub', JSON.stringify({
-          bias: 'hold', confidence: 70, summary: 'hold',
-        }), 'submit_strategy_plan')] }, 'tool_calls'));
+        return simpleToolResp('sub', 'submit_strategy_plan', { bias: 'hold', confidence: 70, summary: 'hold' });
       }
-      return sse(chunk({ content: 'fast ok' }, 'stop'));
+      return simpleTextResp('fast ok');
     },
     callbackFetch: async () => Response.json({ passed: true, terminate: true, plan: { bias: 'hold' } }),
   });
 
-  // Occupy 100% of strategic pool (1/1)
   const firstStrategic = request('/v1/agent/strategic', strategy);
   await strategicRunning;
 
-  // 2nd strategic request must get 503 from strategic pool
   const secondStrategic = await request('/v1/agent/strategic', strategy);
   assert.equal(secondStrategic.status, 503);
   assert.deepEqual(await secondStrategic.json(), { error: 'busy', pool: 'strategic' });
 
-  // Meanwhile /v1/complete MUST succeed because completion pool is isolated!
   const compRes = await request('/v1/complete', {
     model: deepseek,
     messages: [{ role: 'user', content: 'specialist while strategic full' }],
@@ -372,31 +570,31 @@ test('strategic and completion concurrency pools are isolated and never block ea
   assert.equal(firstRes.status, 200);
 });
 
-test('strategic corrects a rejected proposal and returns the Python-approved plan only', async t => {
+test('strategic corrects a rejected proposal over OpenAI Responses and returns the Python-approved plan only', async t => {
   let turns = 0;
   const callbacks = [];
   const accepted = { plan_id: 'plan-demo', bias: 'hold', confidence: 72 };
   const request = await start(t, {
-    fetch: async (_resource, init) => {
+    fetch: async (resource, init) => {
+      assert.equal(String(resource), 'https://gateway.invalid/v1/responses');
       const body = JSON.parse(init.body);
       assert.equal(body.model, strategic);
-      assert.equal(body.max_tokens, 32768);
-      assert.equal(body.reasoning_effort, 'max');
-      assert.deepEqual(body.thinking, { type: 'enabled' });
-      assert.ok(!body.tools.some(entry => entry.function.name.includes('order')));
-      assert.ok(!body.tools.some(entry => entry.function.name === 'run_arbitration_specialist'));
+      assert.equal(body.max_output_tokens, 32768);
+      assert.deepEqual(body.reasoning, { effort: 'max', summary: 'auto' });
+      assert.ok(!body.tools.some(entry => entry.name.includes('order')));
+      assert.ok(!body.tools.some(entry => entry.name === 'run_arbitration_specialist'));
       turns += 1;
       if (turns === 1) {
-        return sse(chunk({ tool_calls: [tool(0, 'memory', '{}', 'get_strategy_memory')] }, 'tool_calls'));
+        return simpleToolResp('memory', 'get_strategy_memory', {});
       }
       if (turns === 3) {
-        assert.ok(body.messages.some(message => message.role === 'tool' && /TP2 R:R/.test(message.content)));
+        assert.ok(body.input.some(item => item.type === 'function_call_output' && /TP2 R:R/.test(String(item.output))));
       }
       assert.ok(turns < 4, 'validated submission should end the loop');
-      return sse(chunk({ tool_calls: [tool(0, `submit${turns}`, JSON.stringify({
+      return simpleToolResp(`submit${turns}`, 'submit_strategy_plan', {
         active_plan_status: 'invalidate',
         bias: 'hold', confidence: 72, summary: 'Wait for confirmation',
-      }), 'submit_strategy_plan')] }, 'tool_calls'));
+      });
     },
     callbackFetch: async (url, init) => {
       assert.ok(init.headers['x-pi-runtime-secret'] === testSecret, 'callback must carry the test secret');
@@ -421,25 +619,31 @@ test('strategic corrects a rejected proposal and returns the Python-approved pla
     '/_internal/pi/submit-strategy-plan']);
 });
 
-test('strategic honors per-turn idle watchdog and bounds unsubmitted turns', async t => {
+test('strategic honors per-turn idle watchdog and bounds unsubmitted turns on Responses protocol', async t => {
   let turns = 0;
   const request = await start(t, { maxTurns: 2, fetch: async () => {
     turns += 1;
-    return sse(chunk({ content: 'I have not submitted a plan' }, 'stop'));
+    return simpleTextResp('I have not submitted a plan');
   } });
   const unsubmitted = await request('/v1/agent/strategic', strategy);
   assert.equal(unsubmitted.status, 422);
   assert.equal((await unsubmitted.json()).error, 'strategy_not_submitted');
   assert.equal(turns, 2);
 
-  // Active slow streaming turn (total duration > idleTimeoutMs, frame gap < idleTimeoutMs) succeeds
+  // Active slow Responses streaming turn succeeds even when total duration > idleTimeoutMs
   const slowActive = await start(t, {
     idleTimeoutMs: 120,
-    fetch: (_url, init) => delayedSse([
-      { waitMs: 45, frame: chunk({ reasoning_content: 'thinking 1 ' }) },
-      { waitMs: 45, frame: chunk({ reasoning_content: 'thinking 2 ' }) },
-      { waitMs: 45, frame: chunk({ tool_calls: [tool(0, 'sub1', '{"bias":"hold",', 'submit_strategy_plan')] }) },
-      { waitMs: 45, frame: chunk({ tool_calls: [{ index: 0, function: { arguments: '"confidence":75,"summary":"ok"}' } }] }, 'tool_calls') },
+    fetch: (_url, init) => delayedRespSse([
+      { waitMs: 10, event: respCreated() },
+      { waitMs: 20, event: respReasoningAdded(0) },
+      { waitMs: 45, event: respReasoningDelta('thinking 1 ', 0) },
+      { waitMs: 45, event: respReasoningDelta('thinking 2 ', 0) },
+      { waitMs: 10, event: respReasoningDone('thinking 1 thinking 2 ', 0) },
+      { waitMs: 20, event: respToolAdded(1, 'sub1', 'submit_strategy_plan') },
+      { waitMs: 45, event: respToolArgsDelta(1, '{"bias":"hold",', 'fc_sub1') },
+      { waitMs: 45, event: respToolArgsDelta(1, '"confidence":75,"summary":"ok"}', 'fc_sub1') },
+      { waitMs: 10, event: respToolDone(1, 'sub1', '{"bias":"hold","confidence":75,"summary":"ok"}', 'submit_strategy_plan') },
+      { waitMs: 10, event: respCompleted() },
     ], init.signal),
     callbackFetch: async () => Response.json({ passed: true, terminate: true, plan: { bias: 'hold', confidence: 75 } }),
   });
@@ -447,7 +651,6 @@ test('strategic honors per-turn idle watchdog and bounds unsubmitted turns', asy
   assert.equal(slowRes.status, 200);
   assert.equal((await slowRes.json()).terminate, true);
 
-  // Per-turn idle timeout triggers 504 even without strategicTimeoutMs
   const idleDeadline = await start(t, {
     idleTimeoutMs: 70,
     fetch: (_url, init) => new Promise((_resolve, reject) => {
@@ -456,7 +659,6 @@ test('strategic honors per-turn idle watchdog and bounds unsubmitted turns', asy
   });
   assert.equal((await idleDeadline('/v1/agent/strategic', strategy)).status, 504);
 
-  // Explicit strategicTimeoutMs still works when configured
   const explicitDeadline = await start(t, {
     idleTimeoutMs: 3000,
     strategicTimeoutMs: 60,
@@ -474,7 +676,16 @@ test('structured logging emits startup and request metadata without leaking secr
     sharedSecret: testSecret,
     host: '127.0.0.1',
     logger: (level, event, fields) => logs.push({ level, event, ...fields }),
-    fetch: async () => sse(chunk({ reasoning_content: 'r', content: 'ok' }, 'stop')),
+    fetch: async () => respSse(
+      respCreated(),
+      respReasoningAdded(0),
+      respReasoningDelta('r', 0),
+      respReasoningDone('r', 0),
+      respTextAdded(1),
+      respTextDelta('ok', 1),
+      respTextDone('ok', 1),
+      respCompleted(),
+    ),
   });
   server.listenInternal(0);
   await once(server, 'listening');
@@ -519,14 +730,14 @@ test('strategic supports active_plan_status keep when AI judges active plan stil
   const request = await start(t, {
     fetch: async (_resource, init) => {
       const body = JSON.parse(init.body);
-      const submitTool = body.tools.find(entry => entry.function.name === 'submit_strategy_plan');
-      assert.deepEqual(submitTool.function.parameters.properties.active_plan_status.enum, ['keep', 'invalidate', 'none']);
-      return sse(chunk({ tool_calls: [tool(0, 'keep1', JSON.stringify({
+      const submitTool = body.tools.find(entry => entry.name === 'submit_strategy_plan');
+      assert.deepEqual(submitTool.parameters.properties.active_plan_status.enum, ['keep', 'invalidate', 'none']);
+      return simpleToolResp('keep1', 'submit_strategy_plan', {
         active_plan_status: 'keep',
         bias: 'buy',
         confidence: 80,
         summary: 'Active plan thesis still holds',
-      }), 'submit_strategy_plan')] }, 'tool_calls'));
+      });
     },
     callbackFetch: async (url, init) => {
       const { input } = JSON.parse(init.body);
@@ -542,4 +753,98 @@ test('strategic supports active_plan_status keep when AI judges active plan stil
   assert.equal(response.status, 200);
   assert.deepEqual(await response.json(), { plan: kept, terminate: true });
   assert.equal(submittedInput.active_plan_status, 'keep');
+});
+
+test('strategic mounts extra_tools and system_prompt_appendix, dispatches strategy-tools, and rejects unsafe tools', async t => {
+  const callbacks = [];
+  let turn = 0;
+  const accepted = { plan_id: 'plan-skill', bias: 'sell', confidence: 84 };
+  const extraTools = [
+    {
+      name: 'load_skill',
+      description: 'Load strategy skill instructions',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['names'],
+        properties: { names: { type: 'array', items: { type: 'string' } } },
+      },
+    },
+    {
+      name: 'scan_harmonic_patterns',
+      description: 'Scan forming harmonic patterns',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: { timeframes: { type: 'array', items: { type: 'string' } } },
+      },
+    },
+  ];
+
+  const request = await start(t, {
+    fetch: async (_resource, init) => {
+      const body = JSON.parse(init.body);
+      const sysItem = body.input.find(m => m.role === 'system');
+      assert.ok(String(sysItem?.content || '').includes('SKILL_FRAMEWORK_MARKER'));
+      assert.ok(body.tools.some(entry => entry.name === 'load_skill'));
+      assert.ok(body.tools.some(entry => entry.name === 'scan_harmonic_patterns'));
+      assert.ok(!body.tools.some(entry => entry.name.includes('order')));
+      turn += 1;
+      if (turn === 1) {
+        return respSse(
+          respCreated(),
+          respToolAdded(0, 'sk1', 'load_skill'),
+          respToolDone(0, 'sk1', JSON.stringify({ names: ['harmonic-patterns'] }), 'load_skill'),
+          respToolAdded(1, 'hm1', 'scan_harmonic_patterns'),
+          respToolDone(1, 'hm1', JSON.stringify({ timeframes: ['H1'] }), 'scan_harmonic_patterns'),
+          respCompleted(),
+        );
+      }
+      return simpleToolResp('sub1', 'submit_strategy_plan', {
+        active_plan_status: 'none',
+        bias: 'sell',
+        confidence: 84,
+        summary: 'Bearish Bat PRZ ambush',
+      });
+    },
+    callbackFetch: async (url, init) => {
+      const path = new URL(url).pathname;
+      const { input, ...scope } = JSON.parse(init.body);
+      const { prompt: _prompt, ...expectedScope } = strategy;
+      assert.deepEqual(scope, expectedScope, 'extra_tools/appendix must not leak into callback scope');
+      callbacks.push({ path, input });
+      if (path === '/_internal/pi/strategy-tools/load_skill') {
+        return Response.json({ ok: true, skills: { 'harmonic-patterns': { instructions: 'Use PRZ' } } });
+      }
+      if (path === '/_internal/pi/strategy-tools/scan_harmonic_patterns') {
+        return Response.json({ ok: true, registered_structure_ids: ['H1_FORMING_BAT_1_SL'] });
+      }
+      assert.equal(path, '/_internal/pi/submit-strategy-plan');
+      return Response.json({ passed: true, terminate: true, plan: accepted });
+    },
+  });
+
+  const res = await request('/v1/agent/strategic', {
+    ...strategy,
+    system_prompt_appendix: '## Skill: strategic-framework\nSKILL_FRAMEWORK_MARKER',
+    extra_tools: extraTools,
+  });
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { plan: accepted, terminate: true });
+  assert.deepEqual(
+    callbacks.map(c => c.path).sort(),
+    [
+      '/_internal/pi/strategy-tools/load_skill',
+      '/_internal/pi/strategy-tools/scan_harmonic_patterns',
+      '/_internal/pi/submit-strategy-plan',
+    ],
+  );
+
+  for (const badTools of [
+    [{ name: 'place_order_tool', description: 'bad', parameters: { type: 'object', properties: {} } }],
+    [{ name: 'get_market_structure', description: 'dup', parameters: { type: 'object', properties: {} } }],
+  ]) {
+    const badRes = await request('/v1/agent/strategic', { ...strategy, extra_tools: badTools });
+    assert.equal(badRes.status, 400);
+  }
 });

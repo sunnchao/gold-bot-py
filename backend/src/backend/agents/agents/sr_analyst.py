@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 from typing import Any
 
@@ -29,6 +30,7 @@ from backend.agents.agents._support import (
     split_sections,
     validate_sr_levels,
 )
+from backend.agents.tools.pi_client import build_json_schema_text_format
 
 __all__ = [
     "SrAnalystService",
@@ -189,11 +191,69 @@ def parse_response(raw: str) -> JSONDict | None:
     return result
 
 
+_SR_RESPONSE_TEXT_FORMAT = build_json_schema_text_format(
+    "sr_analysis",
+    {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["support_levels", "resistance_levels", "recommendation", "rationale"],
+        "properties": {
+            "support_levels": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["price", "strength", "timeframe", "touches"],
+                    "properties": {
+                        "price": {"type": "number"},
+                        "strength": {"type": "string", "enum": ["strong", "moderate", "weak"]},
+                        "timeframe": {"type": "string"},
+                        "touches": {"type": "integer"},
+                    },
+                },
+            },
+            "resistance_levels": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["price", "strength", "timeframe", "touches"],
+                    "properties": {
+                        "price": {"type": "number"},
+                        "strength": {"type": "string", "enum": ["strong", "moderate", "weak"]},
+                        "timeframe": {"type": "string"},
+                        "touches": {"type": "integer"},
+                    },
+                },
+            },
+            "recommendation": {"type": "string"},
+            "rationale": {"type": "string"},
+        },
+    },
+    strict=True,
+)
+
+
+def _supports_opts_arg(fn: Any) -> bool:
+    try:
+        params = list(inspect.signature(fn).parameters.values())
+    except (TypeError, ValueError):
+        return False
+    return len(params) >= 3 or any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
+
+
 class SrAnalystService:
-    """S/R 专家服务：简易 JSON 输出 + 解析失败时把错误与原始响应回传 AI 修复一次 + 空 S/R 兜底。"""
+    """S/R 专家服务：原生 Responses JSON Schema 输出 + 解析失败自动 AI 修复 + 空 S/R 兜底。"""
 
     def __init__(self, client: LlmClient) -> None:
         self.client = client
+
+    async def _invoke(self, prompt: str, system_prompt: str) -> str:
+        if _supports_opts_arg(self.client.stream_invoke):
+            return await self.client.stream_invoke(  # type: ignore[call-arg]
+                prompt, system_prompt, {"text": _SR_RESPONSE_TEXT_FORMAT}
+            )
+        return await self.client.stream_invoke(prompt, system_prompt)
 
     async def run(self, payload: JSONDict, symbol: str) -> JSONDict:
         logger = get_logger()
@@ -201,7 +261,7 @@ class SrAnalystService:
         system_prompt = build_system_prompt(profile)
         strategy = extract_strategy(payload)
         prompt = build_prompt(payload, profile, strategy)
-        raw = await self.client.stream_invoke(prompt, system_prompt)
+        raw = await self._invoke(prompt, system_prompt)
         result, parse_err = parse_response_with_error(raw)
 
         if not result and parse_err:
@@ -211,7 +271,7 @@ class SrAnalystService:
             )
             repair_prompt = build_json_repair_prompt(raw, parse_err, _SR_JSON_SCHEMA_HINT)
             try:
-                repaired_raw = await self.client.stream_invoke(repair_prompt, system_prompt)
+                repaired_raw = await self._invoke(repair_prompt, system_prompt)
                 result, _ = parse_response_with_error(repaired_raw)
             except Exception as err:  # noqa: BLE001 — 修复调用异常时安全退化到兜底
                 logger.warn({"symbol": symbol, "err": str(err)}, "S/R JSON repair call failed")

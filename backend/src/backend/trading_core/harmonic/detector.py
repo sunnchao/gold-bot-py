@@ -39,6 +39,7 @@ PatternCandidate = dict[str, Any]
 DIRECTION_BULLISH = "bullish"
 DIRECTION_BEARISH = "bearish"
 STATUS_COMPLETED = "completed"
+STATUS_FORMING = "forming"
 STATUS_INVALID = "invalidated"
 STATUS_NEUTRAL = "neutral"
 
@@ -48,6 +49,7 @@ PATTERN_BUTTERFLY = "butterfly"
 PATTERN_CRAB = "crab"
 PATTERN_ABCD = "abcd"
 PATTERN_DEEP_CRAB = "deep_crab"
+PATTERN_SHARK = "shark"
 
 _TOLERANCE_BY_RATIO: dict[float, float] = {
     0.382: 0.04,
@@ -667,3 +669,391 @@ def _to_fixed(value: float, digits: int) -> str:
     if digits == 0:
         return f"{sign}{digit_str}"
     return f"{sign}{digit_str[:-digits]}.{digit_str[-digits:]}"
+
+
+# ---------------------------------------------------------------- 待形成谐波检测 (X-A-B-C → 预测 D/PRZ)
+
+_FORMING_SPECS: list[dict[str, Any]] = [
+    {
+        "type": PATTERN_BAT,
+        "abMin": 0.342,
+        "abMax": 0.550,
+        "abIdeal": (0.382, 0.500),
+        "bcMin": 0.382,
+        "bcMax": 0.886,
+        "xdTargets": (0.886,),
+        "cdRange": (1.468, 2.768),
+        "isShark": False,
+    },
+    {
+        "type": PATTERN_GARTLEY,
+        "abMin": 0.568,
+        "abMax": 0.668,
+        "abIdeal": (0.618,),
+        "bcMin": 0.382,
+        "bcMax": 0.886,
+        "xdTargets": (0.786,),
+        "cdRange": (1.172, 1.768),
+        "isShark": False,
+    },
+    {
+        "type": PATTERN_BUTTERFLY,
+        "abMin": 0.736,
+        "abMax": 0.836,
+        "abIdeal": (0.786,),
+        "bcMin": 0.382,
+        "bcMax": 0.886,
+        "xdTargets": (1.272, 1.618),
+        "cdRange": (1.468, 2.768),
+        "isShark": False,
+    },
+    {
+        "type": PATTERN_CRAB,
+        "abMin": 0.342,
+        "abMax": 0.668,
+        "abIdeal": (0.382, 0.618),
+        "bcMin": 0.382,
+        "bcMax": 0.886,
+        "xdTargets": (1.618,),
+        "cdRange": (2.090, 3.818),
+        "isShark": False,
+    },
+    {
+        "type": PATTERN_DEEP_CRAB,
+        "abMin": 0.836,
+        "abMax": 0.936,
+        "abIdeal": (0.886,),
+        "bcMin": 0.382,
+        "bcMax": 0.886,
+        "xdTargets": (1.618,),
+        "cdRange": (2.090, 3.818),
+        "isShark": False,
+    },
+    {
+        "type": PATTERN_SHARK,
+        "abMin": 0.350,
+        "abMax": 0.700,
+        "abIdeal": (0.500,),
+        "bcMin": 1.130,
+        "bcMax": 1.618,
+        "xdTargets": (0.886, 1.130),
+        "cdRange": (1.468, 2.400),
+        "isShark": True,
+    },
+]
+
+
+def _round_price(value: float, ref_price: float) -> float:
+    """按品种价格量级动态保留小数位（黄金/指数 2 位，白银 3 位，外汇 5 位）。"""
+    ref = abs(ref_price)
+    if ref >= 100:
+        return round(value, 2)
+    if ref >= 10:
+        return round(value, 3)
+    return round(value, 5)
+
+
+def _extract_zigzag_pivots(bars: list[HarmonicBar], pct: float) -> list[dict[str, Any]]:
+    """基于高低点百分比反转提取 ZigZag 摆动点，并在末尾附带当前未确认极值点（live=True）。"""
+    if len(bars) < 4 or pct <= 0:
+        return []
+    pivots: list[dict[str, Any]] = []
+    direction = 0  # 1=up, -1=down
+    ext_idx = 0
+    ext_high = float(bars[0]["high"])
+    ext_low = float(bars[0]["low"])
+
+    for i in range(1, len(bars)):
+        h = float(bars[i]["high"])
+        lo = float(bars[i]["low"])
+        if direction == 0:
+            if ext_low > 0 and (h - ext_low) / ext_low >= pct:
+                pivots.append({"index": ext_idx, "price": ext_low, "kind": "low", "live": False})
+                direction = 1
+                ext_idx, ext_high = i, h
+            elif ext_high > 0 and (ext_high - lo) / ext_high >= pct:
+                pivots.append({"index": ext_idx, "price": ext_high, "kind": "high", "live": False})
+                direction = -1
+                ext_idx, ext_low = i, lo
+            else:
+                if h > ext_high:
+                    ext_high, ext_idx = h, i
+                if lo < ext_low:
+                    ext_low, ext_idx = lo, i
+        elif direction == 1:
+            if h >= ext_high:
+                ext_high, ext_idx = h, i
+            elif ext_high > 0 and (ext_high - lo) / ext_high >= pct:
+                pivots.append({"index": ext_idx, "price": ext_high, "kind": "high", "live": False})
+                direction = -1
+                ext_idx, ext_low = i, lo
+        else:
+            if lo <= ext_low:
+                ext_low, ext_idx = lo, i
+            elif ext_low > 0 and (h - ext_low) / ext_low >= pct:
+                pivots.append({"index": ext_idx, "price": ext_low, "kind": "low", "live": False})
+                direction = 1
+                ext_idx, ext_high = i, h
+
+    if direction == 1:
+        pivots.append({"index": ext_idx, "price": ext_high, "kind": "high", "live": True})
+    elif direction == -1:
+        pivots.append({"index": ext_idx, "price": ext_low, "kind": "low", "live": True})
+    return pivots
+
+
+def _forming_window_direction(
+    x: dict[str, Any], a: dict[str, Any], b: dict[str, Any], c: dict[str, Any]
+) -> str | None:
+    if (
+        x["kind"] == "low"
+        and a["kind"] == "high"
+        and b["kind"] == "low"
+        and c["kind"] == "high"
+        and a["price"] > x["price"]
+        and b["price"] < a["price"]
+        and c["price"] > b["price"]
+    ):
+        return DIRECTION_BULLISH
+    if (
+        x["kind"] == "high"
+        and a["kind"] == "low"
+        and b["kind"] == "high"
+        and c["kind"] == "low"
+        and a["price"] < x["price"]
+        and b["price"] > a["price"]
+        and c["price"] < b["price"]
+    ):
+        return DIRECTION_BEARISH
+    return None
+
+
+def _after_c_extremes(
+    bars: list[HarmonicBar], c_index: int, ref_price: float
+) -> tuple[float, float]:
+    tail = bars[c_index + 1 :]
+    if not tail:
+        return ref_price, ref_price
+    highs = [float(b["high"]) for b in tail] + [ref_price]
+    lows = [float(b["low"]) for b in tail] + [ref_price]
+    return max(highs), min(lows)
+
+
+def _evaluate_forming_spec(
+    *,
+    spec: dict[str, Any],
+    direction: str,
+    x: dict[str, Any],
+    a: dict[str, Any],
+    b: dict[str, Any],
+    c: dict[str, Any],
+    ref_price: float,
+    max_after_c: float,
+    min_after_c: float,
+    timeframe: str,
+    zigzag_pct: float,
+) -> list[dict[str, Any]]:
+    xa = abs(a["price"] - x["price"])
+    ab = abs(b["price"] - a["price"])
+    bc = abs(c["price"] - b["price"])
+    if xa <= 0 or ab <= 0 or bc <= 0:
+        return []
+    ab_ratio = ab / xa
+    bc_ratio = bc / ab
+    if not (spec["abMin"] <= ab_ratio <= spec["abMax"]):
+        return []
+    if not (spec["bcMin"] <= bc_ratio <= spec["bcMax"]):
+        return []
+
+    is_shark = bool(spec["isShark"])
+    is_bull = direction == DIRECTION_BULLISH
+    # 校验 C 后行情尚未破坏 C/A 顶点边界
+    if is_bull:
+        c_limit = c["price"] * 1.001 if is_shark else a["price"]
+        if max_after_c > c_limit:
+            return []
+    else:
+        c_limit = c["price"] * 0.999 if is_shark else a["price"]
+        if min_after_c < c_limit:
+            return []
+
+    results: list[dict[str, Any]] = []
+    abcd_100 = (c["price"] - ab) if is_bull else (c["price"] + ab)
+    abcd_1272 = (c["price"] - 1.272 * ab) if is_bull else (c["price"] + 1.272 * ab)
+    xc = abs(c["price"] - x["price"])
+
+    for xd_val in spec["xdTargets"]:
+        if is_shark:
+            d_xd = (c["price"] - xd_val * xc) if is_bull else (c["price"] + xd_val * xc)
+        else:
+            d_xd = (a["price"] - xd_val * xa) if is_bull else (a["price"] + xd_val * xa)
+        if d_xd <= 0:
+            continue
+
+        cd_len = (c["price"] - d_xd) if is_bull else (d_xd - c["price"])
+        if cd_len <= 0:
+            continue
+        cd_bc = cd_len / bc
+        if not (spec["cdRange"][0] <= cd_bc <= spec["cdRange"][1]):
+            continue
+
+        # 判断是否与 1.0 或 1.272 AB=CD 共振
+        prz_points = [d_xd]
+        abcd_confluence: str | None = None
+        if not is_shark:
+            for label, abcd_price in (("1.0 AB=CD", abcd_100), ("1.272 AB=CD", abcd_1272)):
+                if abs(abcd_price - d_xd) <= xa * 0.08:
+                    prz_points.append(abcd_price)
+                    abcd_confluence = label
+        prz_low = min(prz_points)
+        prz_high = max(prz_points)
+        prz_mid = (prz_low + prz_high) / 2.0
+
+        # 过滤已触及/击穿 PRZ 的历史形态，仅保留真正“待形成”的形态
+        if is_bull and (min_after_c <= prz_high or ref_price <= prz_high):
+            continue
+        if (not is_bull) and (max_after_c >= prz_low or ref_price >= prz_low):
+            continue
+
+        dist = (ref_price - prz_high) if is_bull else (prz_low - ref_price)
+        dist_pct = (dist / ref_price * 100.0) if ref_price > 0 else 0.0
+        if dist_pct > 8.0:
+            continue
+
+        ad_range = abs(a["price"] - prz_mid)
+        if is_bull:
+            base_stop = min(x["price"], prz_low) if xd_val <= 1.0 else prz_low
+            sl = base_stop - xa * 0.08
+            tp1 = prz_mid + ad_range * 0.382
+            tp2 = prz_mid + ad_range * 0.618
+        else:
+            base_stop = max(x["price"], prz_high) if xd_val <= 1.0 else prz_high
+            sl = base_stop + xa * 0.08
+            tp1 = prz_mid - ad_range * 0.382
+            tp2 = prz_mid - ad_range * 0.618
+
+        c_confirmed = not bool(c.get("live", False))
+        stage = "awaiting_c_confirm" if not c_confirmed else ("approaching_prz" if dist_pct <= 0.8 else "cd_leg")
+        ab_err = min(abs(ab_ratio - ideal) for ideal in spec["abIdeal"])
+        ratio_pts = max(0.0, 42.0 - ab_err * 120.0)
+        confluence_pts = 16.0 if abcd_confluence else 0.0
+        confirm_pts = 15.0 if c_confirmed else 5.0
+        prox_pts = max(0.0, 15.0 - dist_pct * 3.0)
+        tf_pts = {"D1": 10.0, "H4": 10.0, "H1": 9.0, "M30": 7.0}.get(timeframe.upper(), 6.0)
+        score = clamp_int(_math_round(ratio_pts + confluence_pts + confirm_pts + prox_pts + tf_pts), 0, 100)
+
+        rp = lambda v: _round_price(v, ref_price)  # noqa: E731
+        results.append(
+            {
+                "type": spec["type"],
+                "direction": direction,
+                "timeframe": timeframe.upper(),
+                "status": STATUS_FORMING,
+                "stage": stage,
+                "cConfirmed": c_confirmed,
+                "zigzagPct": round(zigzag_pct * 100.0, 2),
+                "xIndex": int(x["index"]),
+                "aIndex": int(a["index"]),
+                "bIndex": int(b["index"]),
+                "cIndex": int(c["index"]),
+                "xPrice": rp(x["price"]),
+                "aPrice": rp(a["price"]),
+                "bPrice": rp(b["price"]),
+                "cPrice": rp(c["price"]),
+                "abRatio": _round3(ab_ratio),
+                "bcRatio": _round3(bc_ratio),
+                "projectedXdRatio": xd_val,
+                "projectedCdRatio": _round3(cd_bc),
+                "przLow": rp(prz_low),
+                "przHigh": rp(prz_high),
+                "abcd100Target": rp(abcd_100),
+                "abcd1272Target": rp(abcd_1272),
+                "abcdConfluence": abcd_confluence,
+                "bTriggerPrice": rp(b["price"]),
+                "cInvalidationPrice": rp(c["price"] if is_shark else a["price"]),
+                "stopLoss": rp(sl),
+                "target1": rp(tp1),
+                "target2": rp(tp2),
+                "distanceToPrz": rp(dist),
+                "distancePct": round(dist_pct, 2),
+                "score": score,
+                "confidence": _round3(score / 100.0),
+                "reason": (
+                    f"Forming {direction} {spec['type']} ({stage}): "
+                    f"AB/XA={_round3(ab_ratio)}, BC/AB={_round3(bc_ratio)}, "
+                    f"proj {'XC' if is_shark else 'XA'}={xd_val}, CD/BC={_round3(cd_bc)}"
+                    + (f" + {abcd_confluence}" if abcd_confluence else "")
+                ),
+            }
+        )
+    return results
+
+
+def detect_forming_patterns(
+    bars: list[HarmonicBar],
+    timeframe: str,
+    *,
+    zigzag_pcts: tuple[float, ...] = (0.008, 0.012, 0.025),
+    current_price: float | None = None,
+    max_patterns: int = 6,
+) -> list[dict[str, Any]]:
+    """扫描当前 K 线末端正在酝酿的待形成谐波形态（X-A-B-C → 预测 D / PRZ）。
+
+    同时检查：
+    1) C 点已确认、正在走 CD 段的形态（cConfirmed=True）；
+    2) C 点暂在最新摆动极值、等待受阻确认的条件候选（cConfirmed=False）。
+    """
+    if len(bars) < 10:
+        return []
+    ref_price = float(current_price) if (current_price and current_price > 0) else float(bars[-1]["close"])
+    if ref_price <= 0:
+        return []
+
+    dedup: dict[tuple[Any, ...], dict[str, Any]] = {}
+    for pct in zigzag_pcts:
+        pivots = _extract_zigzag_pivots(bars, pct)
+        if len(pivots) < 4:
+            continue
+        windows: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]] = []
+        if len(pivots) >= 5 and pivots[-1].get("live"):
+            windows.append((pivots[-5], pivots[-4], pivots[-3], pivots[-2]))
+        windows.append((pivots[-4], pivots[-3], pivots[-2], pivots[-1]))
+
+        for x, a, b, c in windows:
+            direction = _forming_window_direction(x, a, b, c)
+            if direction is None:
+                continue
+            max_after_c, min_after_c = _after_c_extremes(bars, int(c["index"]), ref_price)
+            for spec in _FORMING_SPECS:
+                matches = _evaluate_forming_spec(
+                    spec=spec,
+                    direction=direction,
+                    x=x,
+                    a=a,
+                    b=b,
+                    c=c,
+                    ref_price=ref_price,
+                    max_after_c=max_after_c,
+                    min_after_c=min_after_c,
+                    timeframe=timeframe,
+                    zigzag_pct=pct,
+                )
+                for item in matches:
+                    key = (
+                        item["type"],
+                        item["direction"],
+                        item["xPrice"],
+                        item["aPrice"],
+                        item["bPrice"],
+                        item["cPrice"],
+                        item["projectedXdRatio"],
+                    )
+                    existing = dedup.get(key)
+                    if existing is None or item["score"] > existing["score"]:
+                        dedup[key] = item
+
+    ranked = sorted(
+        dedup.values(),
+        key=lambda p: (not p["cConfirmed"], -p["score"], p["distancePct"]),
+    )
+    return ranked[:max_patterns]

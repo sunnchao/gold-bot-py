@@ -30,6 +30,7 @@ from backend.agents.agents._support import (
     stable_stringify,
     validate_risk_assessment,
 )
+from backend.agents.tools.pi_client import build_json_schema_text_format
 
 __all__ = [
     "RiskManagerService",
@@ -45,9 +46,9 @@ JSONDict = dict[str, Any]
 
 
 def build_system_prompt(profile: JSONDict) -> str:
-    """镜像 buildSystemPrompt:风控专家系统提示。"""
+    """风控专家系统提示：原生 Responses JSON Schema 结构化输出。"""
     return f"""You are a risk management specialist for all forex/commodity instruments.
-Given technical analysis, account data and market data, produce a structured MARKDOWN risk assessment.
+Given technical analysis, account data and market data, produce a concise JSON risk assessment object.
 
 ## SYMBOL CHARACTERISTICS
 - Instrument: {profile['name']}
@@ -57,12 +58,11 @@ Given technical analysis, account data and market data, produce a structured MAR
 - Volatility: {profile['volatility_level']}
 - 1 pip = {profile['pip_value']}
 ## CRITICAL OUTPUT RULES
-1. Output structured MARKDOWN text using ## RISK section header and - Key: Value format.
-2. NEVER wrap output in ```code blocks```. Do NOT output JSON.
-3. ALL numeric fields MUST be valid numbers (never null, undefined, or empty string).
-4. For text fields, output bilingual: Chinese first, English in parentheses.
-5. **CRITICAL: suggestedSL and suggestedTP MUST be absolute price values, NOT relative descriptions like "stop loss 50 points" or "take profit 100 points".**
-6. **suggestedSL/suggestedTP must be the ACTUAL price level on the chart, not a distance or point count from entry.**
+1. Output ONLY a single valid JSON object matching the required schema. NEVER wrap output in ```code blocks```.
+2. ALL numeric fields MUST be valid numbers (never null, undefined, or empty string).
+3. For text fields, output bilingual: Chinese first, English in parentheses.
+4. **CRITICAL: suggestedSL and suggestedTP MUST be absolute price values, NOT relative descriptions like "stop loss 50 points" or "take profit 100 points".**
+5. **suggestedSL/suggestedTP must be the ACTUAL price level on the chart, not a distance or point count from entry.**
 
 ## INSTRUMENT PRICE ACCURACY ENFORCEMENT
 CRITICAL: Before outputting ANY price value, you MUST verify it matches the ACTUAL instrument you are analyzing.
@@ -75,15 +75,15 @@ CRITICAL: Before outputting ANY price value, you MUST verify it matches the ACTU
 - If you catch yourself producing a price that doesn't match the instrument's typical range, CORRECT IT immediately
 - This is a HARD REQUIREMENT — mistakes in price magnitude are unacceptable
 
-## REQUIRED OUTPUT MARKDOWN FORMAT
-
-## RISK
-- Risk Level: low | medium | high | extreme
-- Max Position Size: <number lots>
-- Suggested SL: <absolute price number>
-- Suggested TP: <absolute price number>
-- Warnings: <semicolon-separated bilingual strings>
-- Add On: true | false
+## REQUIRED JSON FORMAT
+{{
+  "riskLevel": "low" | "medium" | "high" | "extreme",
+  "maxPositionSize": <number lots>,
+  "suggestedSL": <absolute price number>,
+  "suggestedTP": <absolute price number>,
+  "warnings": ["<bilingual warning>"],
+  "addOn": true | false
+}}
 
 ## RISK CALCULATION GUIDELINES
 - suggestedSL should be placed below the nearest support (for long) or above nearest resistance (for short), outside the valid structure
@@ -184,7 +184,7 @@ INSTRUMENT VERIFICATION CHECK:
 - STOP and recalculate using the CORRECT prices for {profile['symbol']}
 - **ABSOLUTE PRICE RULE: suggestedSL and suggestedTP MUST be actual price levels, NEVER relative descriptions like "50 points" or "100 points below"**
 
-Assess risk and respond with ## RISK section."""  # noqa: E501
+Assess risk and respond with a single valid JSON object matching the schema."""  # noqa: E501
 
 
 def build_prompt(
@@ -228,7 +228,7 @@ Spread: {market.get('spread')} points, ATR(H1): {h1.get('atr')}
 ## Technical Analysis
 {stable_stringify(technical) if technical else 'Unavailable'}
 
-Respond with structured MARKDOWN using ## RISK section.
+Respond with a single valid JSON object matching the schema.
 Remember: suggestedSL and suggestedTP MUST be prices appropriate for {profile['symbol']} (current price ~{current_price:.{profile['price_precision']}f}), NOT for any other instrument.
 **CRITICAL: suggestedSL and suggestedTP MUST be absolute price values, NEVER relative descriptions like "stop loss 50 points" or "take profit 100 points".**"""  # noqa: E501
 
@@ -281,6 +281,32 @@ def parse_response(raw: str) -> JSONDict | None:
     return result
 
 
+_RISK_RESPONSE_TEXT_FORMAT = build_json_schema_text_format(
+    "risk_assessment",
+    {
+        "type": "object",
+        "additionalProperties": False,
+        "required": [
+            "riskLevel",
+            "maxPositionSize",
+            "suggestedSL",
+            "suggestedTP",
+            "warnings",
+            "addOn",
+        ],
+        "properties": {
+            "riskLevel": {"type": "string", "enum": ["low", "medium", "high", "extreme"]},
+            "maxPositionSize": {"type": "number"},
+            "suggestedSL": {"type": "number"},
+            "suggestedTP": {"type": "number"},
+            "warnings": {"type": "array", "items": {"type": "string"}},
+            "addOn": {"type": "boolean"},
+        },
+    },
+    strict=True,
+)
+
+
 class RiskManagerService:
     """镜像 RiskManagerService:分层 prompt + 主/回退模型 + high-risk 兜底。"""
 
@@ -305,8 +331,9 @@ class RiskManagerService:
             UserLayer(text=semi_static_data, cacheable=True),
             UserLayer(text=dynamic_data, cacheable=False),
         ]
+        text_opts = {"text": _RISK_RESPONSE_TEXT_FORMAT}
         try:
-            result = await self.client.stream_layered(system_blocks, user_layers)
+            result = await self.client.stream_layered(system_blocks, user_layers, text_opts)
             raw = result.content
         except Exception as err:
             logger.error({"err": str(err), "symbol": symbol}, "Risk manager LLM call failed")
@@ -322,7 +349,7 @@ class RiskManagerService:
             repair_prompt = build_json_repair_prompt(raw, parse_err, _RISK_JSON_SCHEMA_HINT)
             try:
                 repaired = await self.client.stream_layered(
-                    system_blocks, [UserLayer(text=repair_prompt, cacheable=False)]
+                    system_blocks, [UserLayer(text=repair_prompt, cacheable=False)], text_opts
                 )
                 assessment, _ = parse_response_with_error(repaired.content)
             except Exception as err:  # noqa: BLE001

@@ -7,6 +7,7 @@ from backend.trading_core.harmonic.detector import (
     HarmonicContext,
     HarmonicPattern,
     build_context,
+    detect_forming_patterns,
     detect_patterns,
 )
 
@@ -15,5 +16,6 @@ __all__ = [
     "HarmonicContext",
     "HarmonicPattern",
     "build_context",
+    "detect_forming_patterns",
     "detect_patterns",
 ]

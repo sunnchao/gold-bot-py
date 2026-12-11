@@ -2,11 +2,13 @@ import { createServer } from 'node:http';
 import { pathToFileURL } from 'node:url';
 import {
   complete,
+  completionTextFormat,
   completionTools,
   createGateway,
   DEFAULT_IDLE_TIMEOUT_MS,
   FAST_MODEL,
   isObject,
+  normalizeCompletionInput,
   STRATEGIC_MODEL,
 } from './completion.mjs';
 import { strategic, validStrategicRequest } from './strategic.mjs';
@@ -14,8 +16,9 @@ import { strategic, validStrategicRequest } from './strategic.mjs';
 const maxBodyBytes = 2 * 1024 * 1024;
 const maxTimerMs = 2 ** 31 - 1;
 const allowedCompletionFields = new Set([
-  'model', 'messages', 'tools', 'tool_choice', 'toolChoice', 'max_tokens', 'temperature',
-  'prompt_cache_key', 'reasoning_effort', 'thinking', 'system', 'stream',
+  'model', 'messages', 'instructions', 'input', 'tools', 'tool_choice', 'toolChoice',
+  'text', 'response_format', 'max_tokens', 'max_output_tokens', 'temperature',
+  'prompt_cache_key', 'reasoning', 'reasoning_effort', 'thinking', 'system', 'stream',
 ]);
 
 function createDefaultLogger() {
@@ -78,22 +81,39 @@ async function readBody(request) {
   }
 }
 
+function validReasoningParam(reasoning) {
+  if (reasoning === undefined) return true;
+  if (!isObject(reasoning)) return false;
+  const allowedKeys = new Set(['effort', 'summary']);
+  if (Object.keys(reasoning).some(k => !allowedKeys.has(k))) return false;
+  if (reasoning.effort !== undefined && !['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(reasoning.effort)) {
+    return false;
+  }
+  if (reasoning.summary !== undefined && !['auto', 'concise', 'detailed'].includes(reasoning.summary)) {
+    return false;
+  }
+  return Object.keys(reasoning).length > 0;
+}
+
 function completionRequest(body, modelIds) {
+  const maxTokens = body.max_output_tokens ?? body.max_tokens;
   if (!isObject(body) || Object.keys(body).some(key => !allowedCompletionFields.has(key))
-    || !modelIds.has(body.model) || !Array.isArray(body.messages) || !body.messages.length
-    || !body.messages.some(message => message?.role === 'user')
-    || body.messages.some((message, index) => !isObject(message) || typeof message.content !== 'string'
-      || (message.role !== 'user' && !(index === 0 && message.role === 'system')))
+    || !modelIds.has(body.model)
     || !Number.isFinite(body.temperature ?? 0.1) || (body.temperature ?? 0.1) < 0 || (body.temperature ?? 0.1) > 2
-    || (body.max_tokens !== undefined && (!Number.isSafeInteger(body.max_tokens) || body.max_tokens < 1 || body.max_tokens > 32768))
+    || (maxTokens !== undefined && (!Number.isSafeInteger(maxTokens) || maxTokens < 1 || maxTokens > 32768))
     || body.stream !== undefined && typeof body.stream !== 'boolean'
     || body.prompt_cache_key !== undefined && body.prompt_cache_key !== 'gold-analysis'
-    || body.reasoning_effort !== undefined && !['minimal', 'low', 'medium', 'high', 'max'].includes(body.reasoning_effort)
+    || !validReasoningParam(body.reasoning)
+    || body.reasoning_effort !== undefined && !['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(body.reasoning_effort)
     || body.thinking !== undefined && (!isObject(body.thinking) || Object.keys(body.thinking).length !== 1
       || !['enabled', 'disabled'].includes(body.thinking.type))) return null;
+  const normalizedInput = normalizeCompletionInput(body);
+  if (!normalizedInput) return null;
+  const text = completionTextFormat(body);
+  if (text === null) return null;
   const resolvedTools = completionTools({ ...body, tool_choice: body.tool_choice ?? body.toolChoice });
   if (!resolvedTools || !resolvedTools.tools.length && (body.tool_choice ?? body.toolChoice) !== undefined) return null;
-  return { tools: resolvedTools.tools, toolChoice: resolvedTools.toolChoice };
+  return { tools: resolvedTools.tools, toolChoice: resolvedTools.toolChoice, text, normalizedInput };
 }
 
 export function createPiServer({
@@ -105,7 +125,7 @@ export function createPiServer({
   callbackFetch = globalThis.fetch,
   enablePromptCaching = false,
   maxRetries = 2,
-  maxTurns = 8,
+  maxTurns = 10,
   idleTimeoutMs,
   completionTimeoutMs,
   strategicTimeoutMs = null,

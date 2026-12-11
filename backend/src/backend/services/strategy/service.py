@@ -16,7 +16,7 @@ import json
 import logging
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
@@ -32,6 +32,11 @@ from backend.persistence.strategy_support import (
 )
 from backend.services.strategy.htf_cache import HtfStructureRefreshService, load_bars_ascending
 from backend.services.strategy.plan_cache import StrategyPlanStateManager
+from backend.services.strategy.skills_registry import StrategySkillRegistry
+from backend.services.strategy.tool_registry import (
+    StrategyToolRegistry,
+    create_default_strategy_tool_registry,
+)
 from backend.services.strategy.validator import validate_strategy_plan
 
 __all__ = [
@@ -62,6 +67,10 @@ class RunContext:
     live_state: dict[str, Any]
     specialist_payload: dict[str, Any]
     active_plan: EaRecord | None = None
+    bars_by_tf: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    loaded_skills: list[str] = field(default_factory=list)
+    tool_call_counts: dict[str, int] = field(default_factory=dict)
+    tool_trace: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _summarize_active_plan(plan: EaRecord | None) -> dict[str, Any] | None:
@@ -223,6 +232,8 @@ class StrategicReviewService:
         htf_cache: HtfStructureRefreshService,
         on_patrol_catchup: Callable[[str, str], Awaitable[Any]] | None = None,
         feishu: Any = None,
+        skill_registry: StrategySkillRegistry | None = None,
+        tool_registry: StrategyToolRegistry | None = None,
     ) -> None:
         self._store = store
         self._state_manager = state_manager
@@ -230,8 +241,27 @@ class StrategicReviewService:
         self._htf = htf_cache
         self._on_patrol_catchup = on_patrol_catchup
         self._feishu = feishu
+        self._skill_registry = skill_registry or StrategySkillRegistry()
+        self._tool_registry = tool_registry or create_default_strategy_tool_registry(self._skill_registry)
         self._runs: dict[str, RunContext] = {}
         self._bg_tasks: set[asyncio.Task[Any]] = set()
+
+    @property
+    def skill_registry(self) -> StrategySkillRegistry:
+        return self._skill_registry
+
+    @property
+    def tool_registry(self) -> StrategyToolRegistry:
+        return self._tool_registry
+
+    async def execute_strategy_tool(
+        self,
+        ctx: RunContext,
+        tool_name: str,
+        args: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """执行战略层 ReAct 扩展策略工具（含调用上限与结构槽位动态注册）。"""
+        return await self._tool_registry.execute(tool_name, ctx, args or {})
 
     def get_run_context(self, run_id: str) -> RunContext | None:
         return self._runs.get(run_id)
@@ -344,16 +374,26 @@ class StrategicReviewService:
 
         try:
             prompt = self._build_strategic_prompt(ctx)
-            response = await self._pi.run_strategic_agent(
-                {
-                    "account_id": account_id,
-                    "symbol": sym_upper,
-                    "timeframe": tf_upper,
-                    "bar_time": bar_time_sec,
-                    "run_id": run_id,
-                    "prompt": prompt,
-                }
+            appendix = self._skill_registry.render_strategic_appendix(
+                symbol=sym_upper, timeframe=tf_upper
             )
+            allowed_tools = self._skill_registry.enabled_tool_names(
+                symbol=sym_upper, timeframe=tf_upper
+            )
+            extra_tools = self._tool_registry.to_pi_descriptors(allowed_tools)
+            strategic_payload: dict[str, Any] = {
+                "account_id": account_id,
+                "symbol": sym_upper,
+                "timeframe": tf_upper,
+                "bar_time": bar_time_sec,
+                "run_id": run_id,
+                "prompt": prompt,
+            }
+            if appendix:
+                strategic_payload["system_prompt_appendix"] = appendix
+            if extra_tools:
+                strategic_payload["extra_tools"] = extra_tools
+            response = await self._pi.run_strategic_agent(strategic_payload)
             raw_plan = response.get("plan")
             if not isinstance(raw_plan, dict):
                 raise RuntimeError("pi-runtime did not return a valid strategy plan")
@@ -391,6 +431,8 @@ class StrategicReviewService:
                     "superseded_count": 0,
                     "cancelled_pending_tickets": [],
                     "patrol_catchup_triggered": False,
+                    "skills_used": list(ctx.loaded_skills),
+                    "strategy_tools_used": list(ctx.tool_trace),
                 }
 
             plan_record = self._build_plan_record(ctx, raw_plan, utc_offset_seconds=utc_offset_seconds)
@@ -444,6 +486,8 @@ class StrategicReviewService:
                 "superseded_count": len(superseded_plans),
                 "cancelled_pending_tickets": cancelled_tickets,
                 "patrol_catchup_triggered": catchup_triggered,
+                "skills_used": list(ctx.loaded_skills),
+                "strategy_tools_used": list(ctx.tool_trace),
             }
         except Exception as err:
             _logger.exception(
@@ -520,9 +564,12 @@ class StrategicReviewService:
         tick = (await self._store.get_latest_tick(account_id, sym_upper)) or {}
         ea_symbol = await self._resolve_ea_symbol(account_id, sym_upper, tick, positions)
 
+        full_bars_by_tf: dict[str, list[dict[str, Any]]] = {}
         bars_payload: dict[str, Any] = {}
         for tf in ("D1", "H4", "H1", "M30", "M15"):
-            bars_payload[tf] = await load_bars_ascending(self._store, account_id, sym_upper, tf, limit=120)
+            tf_bars = await load_bars_ascending(self._store, account_id, sym_upper, tf, limit=300)
+            full_bars_by_tf[tf] = tf_bars
+            bars_payload[tf] = tf_bars[-120:]
 
         # 战略分析不考虑账户浮亏情况：以 balance 作为资金基准，避免账户浮亏导致误判回撤拒单
         balance = float(heartbeat.get("balance", 0) or 0)
@@ -569,6 +616,7 @@ class StrategicReviewService:
             live_state=live_state,
             specialist_payload=specialist_payload,
             active_plan=active_plan,
+            bars_by_tf=full_bars_by_tf,
         )
 
     async def _resolve_ea_symbol(
@@ -616,9 +664,11 @@ class StrategicReviewService:
             f"当前实时盘口：{json.dumps(ctx.live_state['tick'], ensure_ascii=False)}\n"
             f"{active_block}"
             f"{ctx.memory_prompt}\n"
-            "要求：先调用 get_market_structure / get_live_state（及按需并行调用 3 专员工具：technical / sr / risk），"
+            "要求：先调用 get_market_structure / get_live_state（及按需并行调用 3 专员工具与策略补充工具："
+            "load_skill / scan_harmonic_patterns / scan_smc_structure / scan_chanlun_wave），"
             "战略分析与订单规划不需要考虑账户浮亏/净值回撤情况（仅基于市场结构、技术形态与盈亏比做决策），"
-            "严格从候选结构槽位 ID 选取 SL/TP（禁用任何公式与 ATR/points），"
+            "严格从候选结构槽位 ID（含策略工具自动注册的 registered_structure_ids）"
+            "选取 SL/TP（禁用任何公式与 ATR/points），"
             "确保区间中点与最不利边界同时满足 TP1 R:R >= 1.0 且 TP2 R:R >= 1.5（否则提交 hold），"
             "最后调用 submit_strategy_plan 提交。"
         )
@@ -668,6 +718,8 @@ class StrategicReviewService:
             "conditions": approved.get("conditions", ""),
             "ea_symbol": ctx.ea_symbol,
             "run_id": ctx.run_id,
+            "skills_used": list(ctx.loaded_skills),
+            "strategy_tools_used": list(ctx.tool_trace),
         }
         return {
             "plan_id": plan_id,

@@ -423,3 +423,134 @@ def test_dual_layer_runtime_aligns_idle_read_timeout_and_removes_hard_strategic_
     )
     assert rt_custom.fast_pi_client._complete_timeout.read == 95.0
     assert rt_custom.strategic_pi_client._strategic_timeout.read == 600.0
+
+
+async def test_pi_client_responses_complete_and_structured_output_passthrough() -> None:
+    """PiClient.responses_complete 支持 Responses 原生 instructions/input/text.format。"""
+    from backend.agents.tools.pi_client import (
+        PiClient,
+        PiClientConfig,
+        build_json_schema_text_format,
+    )
+
+    seen: list[dict] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(req.content))
+        return _json_resp(
+            {
+                "content": '{"bias":"bullish","confidence":88}',
+                "stopReason": "stop",
+                "usage": {
+                    "input_tokens": 120,
+                    "output_tokens": 20,
+                    "input_tokens_details": {"cached_tokens": 80},
+                },
+            }
+        )
+
+    client = PiClient(
+        PiClientConfig(base_url="http://pi-runtime:3000", main_model="deepseek-v4.1-flash"),
+        transport=httpx.MockTransport(handler),
+    )
+    fmt = build_json_schema_text_format(
+        "demo_schema",
+        {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["bias", "confidence"],
+            "properties": {"bias": {"type": "string"}, "confidence": {"type": "integer"}},
+        },
+    )
+    try:
+        res = await client.responses_complete(
+            instructions="Return JSON.",
+            input_items=[{"role": "user", "content": [{"type": "input_text", "text": "Analyze XAUUSD"}]}],
+            opts={"text": fmt, "max_output_tokens": 1024, "reasoning": {"effort": "none"}},
+        )
+    finally:
+        await client.close()
+
+    assert res.content == '{"bias":"bullish","confidence":88}'
+    assert res.cache_stats.input_tokens == 120
+    assert res.cache_stats.read_tokens == 80
+    body = seen[0]
+    assert "messages" not in body
+    assert body["instructions"] == "Return JSON."
+    assert body["input"][0]["content"][0]["type"] == "input_text"
+    assert body["text"]["format"]["type"] == "json_schema"
+    assert body["text"]["format"]["name"] == "demo_schema"
+    assert body["max_output_tokens"] == 1024
+    assert body["reasoning"] == {"effort": "none"}
+
+
+async def test_specialists_attach_responses_json_schema_text_format() -> None:
+    """三大专员调用 PiClient 时均透传 Responses 原生 text.format (json_schema)。"""
+    from backend.agents.agents.risk_manager import RiskManagerService
+    from backend.agents.agents.sr_analyst import SrAnalystService
+    from backend.agents.agents.technical_analyst import TechnicalAnalystService
+    from backend.agents.tools.pi_client import PiClient, PiClientConfig
+
+    seen: list[dict] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        seen.append(body)
+        schema_name = ((body.get("text") or {}).get("format") or {}).get("name")
+        if schema_name == "technical_analysis":
+            content = json.dumps(
+                {
+                    "bias": "bullish",
+                    "confidence": 75,
+                    "phase": "trending",
+                    "indicators_summary": "偏多 (Bullish)",
+                    "support_levels": [],
+                    "resistance_levels": [],
+                    "recommendation": "hold",
+                    "rationale": "趋势延续 (Trend)",
+                }
+            )
+        elif schema_name == "sr_analysis":
+            content = json.dumps(
+                {
+                    "support_levels": [],
+                    "resistance_levels": [],
+                    "recommendation": "观望 (Hold)",
+                    "rationale": "区间内 (In range)",
+                }
+            )
+        else:
+            content = json.dumps(
+                {
+                    "riskLevel": "medium",
+                    "maxPositionSize": 0.1,
+                    "suggestedSL": 3680.0,
+                    "suggestedTP": 3760.0,
+                    "warnings": ["正常 (Normal)"],
+                    "addOn": False,
+                }
+            )
+        return _json_resp({"content": content, "stopReason": "stop", "usage": {"inputTokens": 10, "outputTokens": 10}})
+
+    client = PiClient(
+        PiClientConfig(base_url="http://pi-runtime:3000", main_model="deepseek-v4.1-flash"),
+        transport=httpx.MockTransport(handler),
+    )
+    payload = {
+        "market": {"symbol": "GOLDM#", "bid": 3730.0, "ask": 3730.5, "spread": 5.0},
+        "account": {"balance": 10000.0, "equity": 10000.0, "currency": "USD", "leverage": 100},
+        "indicators": {"H1": {"close": 3730.0, "atr": 12.0}, "H4": {"close": 3730.0, "atr": 25.0}},
+        "positions": [],
+    }
+    try:
+        await TechnicalAnalystService(client).run(payload, "GOLDM#")
+        await SrAnalystService(client).run(payload, "GOLDM#")
+        await RiskManagerService(client).run(None, payload, "GOLDM#")
+    finally:
+        await client.close()
+
+    names = [((b.get("text") or {}).get("format") or {}).get("name") for b in seen]
+    assert names == ["technical_analysis", "sr_analysis", "risk_assessment"]
+    for b in seen:
+        assert b["text"]["format"]["type"] == "json_schema"
+        assert b["text"]["format"]["strict"] is True
