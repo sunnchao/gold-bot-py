@@ -734,6 +734,51 @@ async def test_new_five_strategy_tools_and_fib_extension_plan_submission(store: 
     await f_client.close()
 
 
+async def test_adhoc_resolve_context_persists_dynamic_structures_across_callbacks(
+    store: EaStore,
+) -> None:
+    """未走 run_review 的临时复盘 run_id 跨多次内网回调时，必须保留动态注册的结构槽位与调用计数。"""
+    bars_h1 = _gold_forming_harmonic_bars()
+    for tf in ("D1", "H4", "H1", "M30", "M15"):
+        await store.upsert_market_bars("acc-adhoc", "GOLDM#", tf, bars_h1)
+    await store.save_tick(
+        {
+            "account_id": "acc-adhoc",
+            "symbol": "GOLDM#",
+            "bid": 3730.56,
+            "ask": 3730.89,
+            "spread": 33.0,
+            "time": "23:57:50",
+        }
+    )
+
+    s_client = PiClient(
+        PiClientConfig(base_url="http://pi.local", main_model="qwen4-max"),
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"plan": {"bias": "hold"}})),
+    )
+    svc = StrategicReviewService(
+        store=store,
+        state_manager=StrategyPlanStateManager(store),
+        pi_client=s_client,
+        htf_cache=HtfStructureRefreshService(store),
+    )
+    adhoc_id = "adhoc_verify_run_1"
+    ctx1 = await svc.resolve_context(
+        run_id=adhoc_id, account_id="acc-adhoc", symbol="GOLDM#", timeframe="H1"
+    )
+    out = await svc.execute_strategy_tool(ctx1, "scan_divergence_and_fibonacci", {"timeframes": ["H1"]})
+    assert out["ok"] is True
+    assert "H1_FIB_EXT_1272" in out["registered_structure_ids"]
+
+    # 第二次不预置 _runs 直接 resolve_context，必须命中同一缓存实例
+    ctx2 = await svc.resolve_context(
+        run_id=adhoc_id, account_id="acc-adhoc", symbol="GOLDM#", timeframe="H1"
+    )
+    assert ctx2 is ctx1
+    assert any(c["id"] == "H1_FIB_EXT_1272" for c in ctx2.candidate_structures)
+    await s_client.close()
+
+
 def test_volume_profile_and_step_ladder_on_two_cluster_ea_bars() -> None:
     """验证基于 EA 本地 Tick Volume 的双筹码峰（HVN）、断崖真空带（LVN）与双向三级闯关阶梯构建。"""
     bars: list[dict[str, Any]] = []

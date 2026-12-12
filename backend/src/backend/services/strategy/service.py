@@ -289,10 +289,14 @@ def build_market_regime_summary(
 
     market_open_raw = hb_map.get("market_open")
     trade_allowed_raw = hb_map.get("is_trade_allowed")
+    raw_tick_time = str(tick_map.get("time") or "")
+    iso_tick_time = raw_tick_time if "-" in raw_tick_time else ""
     last_tick_at = (
         tick_map.get("updated_at")
-        or tick_map.get("time")
+        or tick_map.get("received_at")
+        or iso_tick_time
         or hb_map.get("updated_at")
+        or hb_map.get("received_at")
         or resolved_now
     )
     spread = float(tick_map.get("spread", 0) or 0)
@@ -371,6 +375,7 @@ class StrategicReviewService:
         self._skill_registry = skill_registry or StrategySkillRegistry()
         self._tool_registry = tool_registry or create_default_strategy_tool_registry(self._skill_registry)
         self._runs: dict[str, RunContext] = {}
+        self._adhoc_runs: dict[str, RunContext] = {}
         self._bg_tasks: set[asyncio.Task[Any]] = set()
 
     @property
@@ -391,7 +396,7 @@ class StrategicReviewService:
         return await self._tool_registry.execute(tool_name, ctx, args or {})
 
     def get_run_context(self, run_id: str) -> RunContext | None:
-        return self._runs.get(run_id)
+        return self._runs.get(run_id) or self._adhoc_runs.get(run_id)
 
     async def resolve_context(
         self,
@@ -402,15 +407,17 @@ class StrategicReviewService:
         timeframe: str = "H1",
         bar_time: int | str = 0,
     ) -> RunContext:
-        if run_id and run_id in self._runs:
-            return self._runs[run_id]
+        if run_id:
+            existing = self._runs.get(run_id) or self._adhoc_runs.get(run_id)
+            if existing is not None:
+                return existing
         bar_sec = int(bar_time) if isinstance(bar_time, int) else (
             normalize_bar_time(bar_time) if bar_time else int(time.time())
         )
         active_plan = await self._state_manager.get_current_plan_for_invalidation(
             account_id, symbol.strip().upper()
         )
-        return await self._build_run_context(
+        ctx = await self._build_run_context(
             run_id=run_id or f"ad_hoc_{account_id}_{symbol}",
             account_id=account_id,
             symbol=symbol,
@@ -418,6 +425,12 @@ class StrategicReviewService:
             bar_time_sec=bar_sec,
             active_plan=active_plan,
         )
+        if run_id:
+            if len(self._adhoc_runs) >= 16:
+                oldest_key = next(iter(self._adhoc_runs))
+                self._adhoc_runs.pop(oldest_key, None)
+            self._adhoc_runs[run_id] = ctx
+        return ctx
 
     async def validate_submission(
         self,
@@ -427,7 +440,7 @@ class StrategicReviewService:
         symbol: str = "",
         proposal: dict[str, Any],
     ) -> dict[str, Any]:
-        ctx = self._runs.get(run_id or "")
+        ctx = self.get_run_context(run_id or "")
         if ctx is None and account_id and symbol:
             ctx = await self.resolve_context(
                 run_id=run_id, account_id=account_id, symbol=symbol
