@@ -111,7 +111,18 @@ class ArbitrationResult:
 @dataclass
 class HarmonicTheoryAnalysis:
     pattern: Literal[
-        "gartley", "bat", "butterfly", "crab", "abcd", "cypher", "shark", "deep_crab", "none"
+        "gartley",
+        "bat",
+        "alt_bat",
+        "butterfly",
+        "crab",
+        "abcd",
+        "cypher",
+        "shark",
+        "deep_crab",
+        "five_zero",
+        "three_drives",
+        "none",
     ]
     direction: Direction3
     confidence: float  # 0-100
@@ -307,7 +318,18 @@ class ChanlunAnalystResult:
 @dataclass
 class HarmonicAnalysisResult:
     detected_pattern: Literal[
-        "gartley", "bat", "butterfly", "crab", "abcd", "cypher", "shark", "deep_crab", "none"
+        "gartley",
+        "bat",
+        "alt_bat",
+        "butterfly",
+        "crab",
+        "abcd",
+        "cypher",
+        "shark",
+        "deep_crab",
+        "five_zero",
+        "three_drives",
+        "none",
     ]
     direction: Direction3
     timeframe: str  # e.g. "H4", "H1", "M30"

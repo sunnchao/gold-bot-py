@@ -17,6 +17,7 @@ __all__ = [
     "AtrRange",
     "AssetClass",
     "SymbolProfile",
+    "canonicalize_broker_symbol",
     "detect_cross_instrument_price",
     "get_symbol_profile",
 ]
@@ -129,17 +130,160 @@ PROFILES: dict[str, SymbolProfile] = {
         {"M15": (0.2, 1.5), "M30": (0.3, 2.5), "H1": (0.6, 4.5), "H4": (1.2, 9.0)},
         2.0, 3.5, "medium", "typically 65–105 USD/barrel", "commodity", True, (40, 120),
     ),
+    "EURUSD": _build_profile(
+        "EURUSD", "欧元/美元 (Euro/US Dollar)", 5, 0.0001,
+        {"M15": (0.0004, 0.0022), "M30": (0.0006, 0.0035), "H1": (0.0010, 0.0060), "H4": (0.0020, 0.0120)},
+        1.5, 3.0, "low", "typically 0.95000–1.25000 USD per EUR", "forex", False, (0.85, 1.40),
+    ),
+    "GBPUSD": _build_profile(
+        "GBPUSD", "英镑/美元 (British Pound/US Dollar)", 5, 0.0001,
+        {"M15": (0.0005, 0.0028), "M30": (0.0008, 0.0042), "H1": (0.0012, 0.0075), "H4": (0.0025, 0.0150)},
+        1.6, 3.2, "medium", "typically 1.10000–1.45000 USD per GBP", "forex", False, (1.00, 1.60),
+    ),
+    "AUDUSD": _build_profile(
+        "AUDUSD", "澳元/美元 (Australian Dollar/US Dollar)", 5, 0.0001,
+        {"M15": (0.0004, 0.0022), "M30": (0.0006, 0.0032), "H1": (0.0009, 0.0055), "H4": (0.0018, 0.0110)},
+        1.5, 3.0, "medium", "typically 0.55000–0.80000 USD per AUD", "forex", False, (0.50, 0.90),
+    ),
+    "NZDUSD": _build_profile(
+        "NZDUSD", "纽元/美元 (New Zealand Dollar/US Dollar)", 5, 0.0001,
+        {"M15": (0.0004, 0.0022), "M30": (0.0006, 0.0032), "H1": (0.0009, 0.0055), "H4": (0.0018, 0.0110)},
+        1.5, 3.0, "medium", "typically 0.50000–0.75000 USD per NZD", "forex", False, (0.45, 0.85),
+    ),
+    "USDCAD": _build_profile(
+        "USDCAD", "美元/加元 (US Dollar/Canadian Dollar)", 5, 0.0001,
+        {"M15": (0.0004, 0.0024), "M30": (0.0006, 0.0036), "H1": (0.0010, 0.0060), "H4": (0.0020, 0.0120)},
+        1.5, 3.0, "medium", "typically 1.20000–1.50000 CAD per USD", "forex", False, (1.10, 1.60),
+    ),
+    "USDCHF": _build_profile(
+        "USDCHF", "美元/瑞郎 (US Dollar/Swiss Franc)", 5, 0.0001,
+        {"M15": (0.0004, 0.0022), "M30": (0.0006, 0.0034), "H1": (0.0009, 0.0058), "H4": (0.0018, 0.0115)},
+        1.5, 3.0, "low", "typically 0.80000–1.05000 CHF per USD", "forex", False, (0.70, 1.20),
+    ),
+    "EURGBP": _build_profile(
+        "EURGBP", "欧元/英镑 (Euro/British Pound)", 5, 0.0001,
+        {"M15": (0.0003, 0.0018), "M30": (0.0005, 0.0028), "H1": (0.0008, 0.0045), "H4": (0.0015, 0.0090)},
+        1.5, 3.0, "low", "typically 0.78000–0.92000 GBP per EUR", "forex", False, (0.70, 1.00),
+    ),
+    "US30CASH": _build_profile(
+        "US30CASH", "道琼斯30指数 (US30 Cash CFD)", 2, 1.0,
+        {"M15": (40, 280), "M30": (70, 480), "H1": (120, 900), "H4": (300, 2200)},
+        0.8, 2.5, "high", "typically 30000–55000 USD", "index", True, (25000, 60000),
+    ),
+    "US500CASH": _build_profile(
+        "US500CASH", "标普500指数 (US500 Cash CFD)", 2, 0.1,
+        {"M15": (5, 35), "M30": (8, 60), "H1": (15, 110), "H4": (35, 260)},
+        0.8, 2.5, "high", "typically 4000–8000 USD", "index", True, (3500, 9000),
+    ),
+    "DE40CASH": _build_profile(
+        "DE40CASH", "德国DAX40指数 (DE40 Cash CFD)", 2, 1.0,
+        {"M15": (20, 150), "M30": (35, 250), "H1": (60, 450), "H4": (150, 1100)},
+        0.8, 2.5, "high", "typically 14000–28000 EUR", "index", True, (12000, 32000),
+    ),
 }
 
-MICRO_BASE_ALIASES: dict[str, str] = {
+_ISO_FX_CODES: frozenset[str] = frozenset(
+    {"USD", "EUR", "GBP", "JPY", "AUD", "NZD", "CAD", "CHF", "CNH", "CNY", "SGD", "HKD", "NOK", "SEK", "MXN", "ZAR"}
+)
+
+SYMBOL_ALIASES: dict[str, str] = {
+    "XAU": "XAUUSD",
+    "GOLDM": "GOLD",
+    "SILVER": "XAGUSD",
     "SILVERM": "XAGUSD",
+    "XAG": "XAGUSD",
+    "US100": "US100CASH",
+    "NAS100": "US100CASH",
+    "NAS100CASH": "US100CASH",
+    "USTEC": "US100CASH",
+    "USTEC100": "US100CASH",
+    "USTECCASH": "US100CASH",
+    "NDX": "US100CASH",
+    "NDX100": "US100CASH",
+    "NASDAQ": "US100CASH",
+    "NASDAQ100": "US100CASH",
+    "US30": "US30CASH",
+    "DJ30": "US30CASH",
+    "WS30": "US30CASH",
+    "DJI": "US30CASH",
+    "US500": "US500CASH",
+    "SPX500": "US500CASH",
+    "SP500": "US500CASH",
+    "SPX": "US500CASH",
+    "DE40": "DE40CASH",
+    "GER40": "DE40CASH",
+    "DAX40": "DE40CASH",
+    "GER30": "DE40CASH",
+    "USOIL": "USOILCASH",
+    "WTI": "USOILCASH",
+    "XTIUSD": "USOILCASH",
+    "SPOTCRUDE": "USOILCASH",
+    "UKOIL": "UKOILCASH",
+    "BRENT": "UKOILCASH",
+    "XBRUSD": "UKOILCASH",
 }
+
+MICRO_BASE_ALIASES = SYMBOL_ALIASES
+
+
+def _strip_broker_decorations(raw_symbol: str) -> str:
+    """剥离跨平台经纪商后缀与分隔扩展（兼容 XM m#/#、Exness m/c/z、IC/Pepperstone .pro/.ecn/.raw/.cash/.a/.i 等）。"""
+    s = raw_symbol.strip()
+    if not s:
+        return ""
+    # 剥离点号/下划线/横杠后的经纪商账户类型扩展（如 EURUSD.pro, US100.cash, XAUUSD_i, GBPUSD-c）
+    s = re.split(r"[._\-/:]", s, maxsplit=1)[0]
+    # 去除尾部 # / + 等特殊符号并转大写
+    cleaned = re.sub(r"[^A-Za-z0-9]", "", s).upper()
+    if not cleaned:
+        return ""
+    if cleaned in PROFILES or cleaned in SYMBOL_ALIASES:
+        return cleaned
+    # 检查 6 位标准外汇对 + 单字母微/美分/零点差后缀（如 EURUSDm, GBPUSDc, XAUUSDz, USTECm, GOLDm）
+    if len(cleaned) >= 4 and cleaned[-1] in ("M", "C", "Z"):
+        stem = cleaned[:-1]
+        if (
+            stem in PROFILES
+            or stem in SYMBOL_ALIASES
+            or (len(stem) == 6 and stem[:3] in _ISO_FX_CODES and stem[3:] in _ISO_FX_CODES)
+        ):
+            return stem
+    # 剥离尾部 MINI / MICRO 标记（如 EURUSDMINI）
+    for suffix in ("MICRO", "MINI", "SPOT"):
+        if cleaned.endswith(suffix) and len(cleaned) > len(suffix) + 2:
+            stem = cleaned[: -len(suffix)]
+            if stem in PROFILES or stem in SYMBOL_ALIASES or (
+                len(stem) == 6 and stem[:3] in _ISO_FX_CODES and stem[3:] in _ISO_FX_CODES
+            ):
+                return stem
+    return cleaned
+
+
+def canonicalize_broker_symbol(raw_symbol: str, *, fold_gold_to_xauusd: bool = False) -> str:
+    """将任意经纪商品种名归一为平台无关的标准品种代码。"""
+    cleaned = _strip_broker_decorations(raw_symbol)
+    resolved = SYMBOL_ALIASES.get(cleaned, cleaned)
+    if fold_gold_to_xauusd and resolved == "GOLD":
+        return "XAUUSD"
+    return resolved
+
+
+def _is_iso_fx_pair(code: str) -> bool:
+    return len(code) == 6 and code[:3] in _ISO_FX_CODES and code[3:] in _ISO_FX_CODES
 
 
 def _has_micro_contract_suffix(raw_symbol: str) -> bool:
-    """去除 '#' 等符号后以 m/M 结尾才视为微合约；US100Cash# 等标准 CFD 不误判为微合约。"""
-    alnum = re.sub(r"[^A-Za-z0-9]", "", raw_symbol.strip())
-    return bool(re.search(r"m$", alnum, re.IGNORECASE))
+    """去除 '#' 及点号扩展前识别微合约后缀 m/M（如 GOLDm#、EURUSDm#、XAUUSDm）；US100Cash# 等标准 CFD 不误判。"""
+    head = re.split(r"[._\-/:]", raw_symbol.strip(), maxsplit=1)[0]
+    alnum = re.sub(r"[^A-Za-z0-9]", "", head)
+    if not re.search(r"m$", alnum, re.IGNORECASE):
+        return False
+    stem = alnum[:-1].upper()
+    return bool(
+        stem in PROFILES
+        or stem in SYMBOL_ALIASES
+        or _is_iso_fx_pair(stem)
+    )
 
 
 def _with_lot_bounds(profile: SymbolProfile, raw_symbol: str) -> SymbolProfile:
@@ -152,45 +296,74 @@ def _with_lot_bounds(profile: SymbolProfile, raw_symbol: str) -> SymbolProfile:
 
 
 def get_symbol_profile(raw_symbol: str) -> SymbolProfile:
-    """镜像 getSymbolProfile:先精确匹配,再剥离常见后缀(m/#/./等)找基符号,
-    再做前缀匹配;都失败则构造通用 forex profile。"""
-    # Try exact match first
+    """跨平台品种档案解析：兼容任意经纪商后缀、常见指数/贵金属/原油别名及全部 ISO 货币对。"""
     if raw_symbol in PROFILES:
         return _with_lot_bounds(PROFILES[raw_symbol], raw_symbol)
 
-    # Strip common suffixes (m, #, ., etc.) to find base symbol
-    base = re.sub(r"[^A-Za-z0-9]", "", raw_symbol).upper()
-    alias = MICRO_BASE_ALIASES.get(base)
-    if alias and alias in PROFILES:
-        return _with_lot_bounds(PROFILES[alias], raw_symbol)
+    canonical = canonicalize_broker_symbol(raw_symbol)
+    if canonical in PROFILES:
+        return _with_lot_bounds(PROFILES[canonical], raw_symbol)
 
-    if base in PROFILES:
-        return _with_lot_bounds(PROFILES[base], raw_symbol)
-
-    # Try prefix matching for known patterns (one-way only: input starts with known key)
-    # e.g., "XAUUSDm" → matches "XAUUSD"; but "XAG" should NOT match "XAUUSD"
     for key, profile in PROFILES.items():
-        if base.startswith(key):
+        if canonical.startswith(key):
             return _with_lot_bounds(profile, raw_symbol)
 
-    # Fallback: construct a generic forex profile
+    # 自动识别任意未显式列举的 6 位 ISO 外汇货币对（区分日元 3 位小数与标准 5 位小数直盘/交叉盘）
+    if _is_iso_fx_pair(canonical):
+        base_ccy, quote_ccy = canonical[:3], canonical[3:]
+        if quote_ccy == "JPY":
+            return _with_lot_bounds(
+                _build_profile(
+                    canonical,
+                    f"{base_ccy}/{quote_ccy}",
+                    3,
+                    0.01,
+                    {"M15": (0.04, 0.28), "M30": (0.06, 0.42), "H1": (0.12, 0.75), "H4": (0.25, 1.50)},
+                    1.6,
+                    3.2,
+                    "medium",
+                    f"typically 70–260 JPY per {base_ccy}",
+                    "forex",
+                    False,
+                    None,
+                ),
+                raw_symbol,
+            )
+        return _with_lot_bounds(
+            _build_profile(
+                canonical,
+                f"{base_ccy}/{quote_ccy}",
+                5,
+                0.0001,
+                {"M15": (0.0004, 0.0025), "M30": (0.0006, 0.0038), "H1": (0.0010, 0.0065), "H4": (0.0020, 0.0130)},
+                1.5,
+                3.0,
+                "medium",
+                f"5-decimal FX pair {base_ccy}/{quote_ccy}",
+                "forex",
+                False,
+                None,
+            ),
+            raw_symbol,
+        )
+
+    # 未知品种通用回退
     return _with_lot_bounds(
         SymbolProfile(
-            symbol=raw_symbol,
+            symbol=canonical or raw_symbol,
             name=raw_symbol,
-            pricePrecision=3,
-            pipValue=0.01,
+            pricePrecision=5,
+            pipValue=0.0001,
             typicalAtrRange={
-                "M15": AtrRange(min=0.01, max=1),
-                "M30": AtrRange(min=0.02, max=2),
-                "H1": AtrRange(min=0.05, max=5),
-                "H4": AtrRange(min=0.1, max=10),
+                "M15": AtrRange(min=0.0004, max=0.0030),
+                "M30": AtrRange(min=0.0006, max=0.0045),
+                "H1": AtrRange(min=0.0010, max=0.0080),
+                "H4": AtrRange(min=0.0020, max=0.0160),
             },
             slAtrMultiplier=1.5,
             tpAtrMultiplier=3.0,
             volatilityLevel="medium",
             priceRangeHint="unknown — validate prices against current market data",
-            # No priceRange for generic fallback — validation will use current price heuristic
             assetClass="forex",
             volumeReliable=False,
         ),

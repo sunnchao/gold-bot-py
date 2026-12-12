@@ -22,6 +22,7 @@ enabled: true
 ## 3. 按需策略技能与专员共振（第 2 轮并行）
 - 结合 `market_context` 初步线索，按需并行调用专员（`run_technical_specialist` / `run_sr_specialist` / `run_risk_specialist`）以及补充策略 Skills：
   - 看到 `harmonic` 有已完成或待形成提示、或价格处于明显波段摆动推进中 → 并行调用 `load_skill(names=["harmonic-patterns"])` + `scan_harmonic_patterns`；
+  - 行情处于大涨大跌后的箱体重构、关键颈线闯关、筹码密集峰边缘突破或多级波段延伸阶段 → 并行调用 `load_skill(names=["step-ladder"])` + `scan_step_ladder`；
   - 需要确认机构供需区、假突破扫流动性、BOS/CHoCH 结构转换 → 并行调用 `load_skill(names=["smc-structure"])` + `scan_smc_structure`；
   - 需要判定中枢震荡 vs 三买/三卖突破或波浪推进/修正阶段 → 并行调用 `load_skill(names=["chanlun-wave"])` + `scan_chanlun_wave`；
   - 可在同一次 `load_skill` 中一次加载多个技能名称，并与对应的 `scan_*` 工具并行执行，节省轮次。
@@ -33,7 +34,7 @@ enabled: true
   - `stop_loss` 必须落在所引用结构 ID 的有效外侧；`take_profit_1` / `take_profit_2` 必须对齐明确结构位；
   - `sl_basis` 与 `tp_basis` 必须逐字引用已注册的结构 ID 及精确价位，严禁出现 ATR、固定点数或百分比公式；
   - 入场区中点与最不利入场边界**同时**满足 `TP1 R:R >= 1.0` 且 `TP2 R:R >= 1.5`，否则必须提交 `bias="hold"`。
-- **挂单类型与条件**：在 `allowed_order_types` 明确限定 `MARKET` / `BUY_LIMIT` / `SELL_LIMIT` / `BUY_STOP` / `SELL_STOP`；在 `conditions` 写清收线确认条件与结构失效条件，便于 M15 巡检层执行。
+- **挂单类型、前置闯关门禁与条件**：在 `allowed_order_types` 明确限定 `MARKET` / `BUY_LIMIT` / `SELL_LIMIT` / `BUY_STOP` / `SELL_STOP`；若剧本属于“必须先摸到/收线越过某关键关口才允许激活入场”（防颈线下方提前抢跑），可设置 `gate_trigger_price` 与 `gate_trigger_mode`（`touch` 或 `close_beyond`）；在 `conditions` 写清收线确认条件与结构失效条件，便于巡检层执行。
 
 ## 5. 提交与自纠错
 - 单独调用 `submit_strategy_plan`；若 Python 验真返回几何顺序、槽位缺失或 R:R 不达标错误，根据报错修正结构位或果断改报 `bias="hold"`。

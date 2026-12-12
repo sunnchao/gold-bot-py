@@ -31,8 +31,14 @@ _SYMBOL_ALIASES: dict[str, tuple[str, ...]] = {
     "XAUUSD": ("GOLD", "XAU", "XAUUSD"),
     "SILVER": ("SILVER", "XAG", "XAGUSD"),
     "XAGUSD": ("SILVER", "XAG", "XAGUSD"),
-    "US100": ("US100", "NAS100", "USTEC", "NDX"),
-    "NAS100": ("US100", "NAS100", "USTEC", "NDX"),
+    "US100": ("US100", "NAS100", "USTEC", "NDX", "NASDAQ"),
+    "US100CASH": ("US100", "NAS100", "USTEC", "NDX", "NASDAQ"),
+    "NAS100": ("US100", "NAS100", "USTEC", "NDX", "NASDAQ"),
+    "US30": ("US30", "DJ30", "WS30", "DJI"),
+    "US500": ("US500", "SPX500", "SP500", "SPX"),
+    "DE40": ("DE40", "GER40", "DAX40", "GER30"),
+    "USOIL": ("USOIL", "WTI", "XTIUSD"),
+    "UKOIL": ("UKOIL", "BRENT", "XBRUSD"),
 }
 
 

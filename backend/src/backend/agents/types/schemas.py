@@ -244,7 +244,20 @@ class ChanlunTheorySchema(_StrictModel):
 
 # Harmonic Theory analysis schema
 class HarmonicTheorySchema(_StrictModel):
-    pattern: Literal["gartley", "bat", "butterfly", "crab", "abcd", "cypher", "shark", "none"]
+    pattern: Literal[
+        "gartley",
+        "bat",
+        "alt_bat",
+        "butterfly",
+        "crab",
+        "abcd",
+        "cypher",
+        "shark",
+        "deep_crab",
+        "five_zero",
+        "three_drives",
+        "none",
+    ]
     direction: Literal["bullish", "bearish", "neutral"]
     confidence: Annotated[Number, AfterValidator(_between(0, 100))]
     rationale: MinOneString
@@ -314,7 +327,18 @@ class ChanlunAnalystResultSchema(_StrictModel):
 
 class HarmonicAnalysisResultSchema(_StrictModel):
     detected_pattern: Literal[
-        "gartley", "bat", "butterfly", "crab", "abcd", "cypher", "shark", "deep_crab", "none"
+        "gartley",
+        "bat",
+        "alt_bat",
+        "butterfly",
+        "crab",
+        "abcd",
+        "cypher",
+        "shark",
+        "deep_crab",
+        "five_zero",
+        "three_drives",
+        "none",
     ]
     direction: Literal["bullish", "bearish", "neutral"]
     timeframe: str

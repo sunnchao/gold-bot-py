@@ -116,6 +116,15 @@ def _summarize_active_plan(plan: EaRecord | None) -> dict[str, Any] | None:
         "expires_at_utc": expires_iso,
         "summary": str(payload.get("summary", "") or ""),
         "conditions": str(payload.get("conditions", "") or ""),
+        **(
+            {
+                "gate_trigger_price": float(payload["gate_trigger_price"]),
+                "gate_trigger_mode": str(payload.get("gate_trigger_mode") or "touch"),
+                "gate_triggered": bool(payload.get("gate_triggered", False)),
+            }
+            if payload.get("gate_trigger_price")
+            else {}
+        ),
     }
 
 
@@ -567,9 +576,13 @@ class StrategicReviewService:
         full_bars_by_tf: dict[str, list[dict[str, Any]]] = {}
         bars_payload: dict[str, Any] = {}
         for tf in ("D1", "H4", "H1", "M30", "M15"):
-            tf_bars = await load_bars_ascending(self._store, account_id, sym_upper, tf, limit=300)
+            tf_bars = await load_bars_ascending(self._store, account_id, sym_upper, tf, limit=450)
             full_bars_by_tf[tf] = tf_bars
             bars_payload[tf] = tf_bars[-120:]
+        # 额外加载 EA M5 细粒度 K 线供 scan_step_ladder 筹码分布精算，不注入 specialist prompt 零额外 token
+        m5_bars = await load_bars_ascending(self._store, account_id, sym_upper, "M5", limit=600)
+        if m5_bars:
+            full_bars_by_tf["M5"] = m5_bars
 
         # 战略分析不考虑账户浮亏情况：以 balance 作为资金基准，避免账户浮亏导致误判回撤拒单
         balance = float(heartbeat.get("balance", 0) or 0)
@@ -665,7 +678,7 @@ class StrategicReviewService:
             f"{active_block}"
             f"{ctx.memory_prompt}\n"
             "要求：先调用 get_market_structure / get_live_state（及按需并行调用 3 专员工具与策略补充工具："
-            "load_skill / scan_harmonic_patterns / scan_smc_structure / scan_chanlun_wave），"
+            "load_skill / scan_harmonic_patterns / scan_step_ladder / scan_smc_structure / scan_chanlun_wave），"
             "战略分析与订单规划不需要考虑账户浮亏/净值回撤情况（仅基于市场结构、技术形态与盈亏比做决策），"
             "严格从候选结构槽位 ID（含策略工具自动注册的 registered_structure_ids）"
             "选取 SL/TP（禁用任何公式与 ATR/points），"
@@ -688,6 +701,8 @@ class StrategicReviewService:
             normalized.setdefault("invalidation_price", None)
             normalized.setdefault("sl_basis", "hold_no_setup")
             normalized.setdefault("tp_basis", "hold_no_setup")
+            normalized.pop("gate_trigger_price", None)
+            normalized.pop("gate_trigger_mode", None)
         else:
             default_orders = (
                 ["MARKET", "BUY_LIMIT", "BUY_STOP"]
@@ -696,6 +711,16 @@ class StrategicReviewService:
             )
             allowed = proposal.get("allowed_order_types") or default_orders
             normalized["allowed_order_types"] = list(allowed)
+            gate_raw = proposal.get("gate_trigger_price")
+            if gate_raw is not None and float(gate_raw or 0) > 0:
+                normalized["gate_trigger_price"] = float(gate_raw)
+                raw_mode = str(proposal.get("gate_trigger_mode") or "touch").strip().lower()
+                normalized["gate_trigger_mode"] = (
+                    raw_mode if raw_mode in ("touch", "close_beyond") else "touch"
+                )
+            else:
+                normalized.pop("gate_trigger_price", None)
+                normalized.pop("gate_trigger_mode", None)
         return normalized
 
     @staticmethod
@@ -713,7 +738,7 @@ class StrategicReviewService:
             trading_days=MAX_PLAN_TRADING_DAYS,
             utc_offset_seconds=utc_offset_seconds,
         )
-        payload = {
+        payload: dict[str, Any] = {
             "summary": approved.get("summary", ""),
             "conditions": approved.get("conditions", ""),
             "ea_symbol": ctx.ea_symbol,
@@ -721,6 +746,11 @@ class StrategicReviewService:
             "skills_used": list(ctx.loaded_skills),
             "strategy_tools_used": list(ctx.tool_trace),
         }
+        gate_price = float(approved.get("gate_trigger_price") or 0)
+        if bias in ("buy", "sell") and gate_price > 0:
+            payload["gate_trigger_price"] = gate_price
+            payload["gate_trigger_mode"] = str(approved.get("gate_trigger_mode") or "touch")
+            payload["gate_triggered"] = False
         return {
             "plan_id": plan_id,
             "account_id": ctx.account_id.strip().upper(),

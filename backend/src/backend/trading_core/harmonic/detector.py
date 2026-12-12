@@ -45,11 +45,15 @@ STATUS_NEUTRAL = "neutral"
 
 PATTERN_GARTLEY = "gartley"
 PATTERN_BAT = "bat"
+PATTERN_ALT_BAT = "alt_bat"
 PATTERN_BUTTERFLY = "butterfly"
 PATTERN_CRAB = "crab"
 PATTERN_ABCD = "abcd"
 PATTERN_DEEP_CRAB = "deep_crab"
 PATTERN_SHARK = "shark"
+PATTERN_CYPHER = "cypher"
+PATTERN_FIVE_ZERO = "five_zero"
+PATTERN_THREE_DRIVES = "three_drives"
 
 _TOLERANCE_BY_RATIO: dict[float, float] = {
     0.382: 0.04,
@@ -235,6 +239,14 @@ def detect_patterns(bars: list[HarmonicBar], timeframe: str) -> list[HarmonicPat
                 if dup:
                     continue
                 patterns.append(build_pattern(candidate, timeframe))
+
+    # 补充多尺度 ZigZag 已完成 5 点经典与拓展谐波形态
+    existing_keys = {(p["type"], p["direction"], p["dIndex"]) for p in patterns}
+    for ext_pat in detect_zigzag_completed_patterns(bars, timeframe):
+        key = (ext_pat["type"], ext_pat["direction"], ext_pat["dIndex"])
+        if key not in existing_keys:
+            patterns.append(ext_pat)
+            existing_keys.add(key)
 
     # 按 DIndex 降序,再按 score 降序
     patterns.sort(key=lambda p: (-p["dIndex"], -p["score"]))
@@ -671,74 +683,130 @@ def _to_fixed(value: float, digits: int) -> str:
     return f"{sign}{digit_str[:-digits]}.{digit_str[-digits:]}"
 
 
-# ---------------------------------------------------------------- 待形成谐波检测 (X-A-B-C → 预测 D/PRZ)
+# ---------------------------------------------------------------- 多尺度已完成 + 待形成拓展谐波检测
 
-_FORMING_SPECS: list[dict[str, Any]] = [
+_EXTENDED_SPECS: list[dict[str, Any]] = [
     {
         "type": PATTERN_BAT,
+        "projectionBase": "XA",
         "abMin": 0.342,
         "abMax": 0.550,
         "abIdeal": (0.382, 0.500),
         "bcMin": 0.382,
         "bcMax": 0.886,
-        "xdTargets": (0.886,),
+        "cBeyondA": False,
+        "targets": (0.886,),
         "cdRange": (1.468, 2.768),
-        "isShark": False,
+    },
+    {
+        "type": PATTERN_ALT_BAT,
+        "projectionBase": "XA",
+        "abMin": 0.320,
+        "abMax": 0.422,
+        "abIdeal": (0.382,),
+        "bcMin": 0.382,
+        "bcMax": 0.886,
+        "cBeyondA": False,
+        "targets": (1.130,),
+        "cdRange": (1.900, 4.300),
     },
     {
         "type": PATTERN_GARTLEY,
+        "projectionBase": "XA",
         "abMin": 0.568,
         "abMax": 0.668,
         "abIdeal": (0.618,),
         "bcMin": 0.382,
         "bcMax": 0.886,
-        "xdTargets": (0.786,),
+        "cBeyondA": False,
+        "targets": (0.786,),
         "cdRange": (1.172, 1.768),
-        "isShark": False,
     },
     {
         "type": PATTERN_BUTTERFLY,
+        "projectionBase": "XA",
         "abMin": 0.736,
         "abMax": 0.836,
         "abIdeal": (0.786,),
         "bcMin": 0.382,
         "bcMax": 0.886,
-        "xdTargets": (1.272, 1.618),
+        "cBeyondA": False,
+        "targets": (1.272, 1.618),
         "cdRange": (1.468, 2.768),
-        "isShark": False,
     },
     {
         "type": PATTERN_CRAB,
+        "projectionBase": "XA",
         "abMin": 0.342,
         "abMax": 0.668,
         "abIdeal": (0.382, 0.618),
         "bcMin": 0.382,
         "bcMax": 0.886,
-        "xdTargets": (1.618,),
+        "cBeyondA": False,
+        "targets": (1.618,),
         "cdRange": (2.090, 3.818),
-        "isShark": False,
     },
     {
         "type": PATTERN_DEEP_CRAB,
+        "projectionBase": "XA",
         "abMin": 0.836,
         "abMax": 0.936,
         "abIdeal": (0.886,),
         "bcMin": 0.382,
         "bcMax": 0.886,
-        "xdTargets": (1.618,),
-        "cdRange": (2.090, 3.818),
-        "isShark": False,
+        "cBeyondA": False,
+        "targets": (1.618,),
+        "cdRange": (2.000, 3.818),
     },
     {
         "type": PATTERN_SHARK,
-        "abMin": 0.350,
+        "projectionBase": "XC",
+        "abMin": 0.342,
         "abMax": 0.700,
         "abIdeal": (0.500,),
-        "bcMin": 1.130,
-        "bcMax": 1.618,
-        "xdTargets": (0.886, 1.130),
+        "bcMin": 1.080,
+        "bcMax": 1.680,
+        "cBeyondA": True,
+        "targets": (0.886, 1.130),
         "cdRange": (1.468, 2.400),
-        "isShark": True,
+    },
+    {
+        "type": PATTERN_CYPHER,
+        "projectionBase": "XC",
+        "abMin": 0.342,
+        "abMax": 0.668,
+        "abIdeal": (0.382, 0.618),
+        "bcMin": 1.050,
+        "bcMax": 2.300,
+        "xcXaRange": (1.130, 1.464),
+        "cBeyondA": True,
+        "targets": (0.786,),
+        "cdRange": (1.150, 2.240),
+    },
+    {
+        "type": PATTERN_FIVE_ZERO,
+        "projectionBase": "BC",
+        "abMin": 1.080,
+        "abMax": 1.680,
+        "abIdeal": (1.272, 1.414),
+        "bcMin": 1.550,
+        "bcMax": 2.320,
+        "cBeyondA": True,
+        "targets": (0.500,),
+        "cdRange": (0.430, 0.570),
+    },
+    {
+        "type": PATTERN_THREE_DRIVES,
+        "projectionBase": "BC_EXT",
+        "abMin": 1.180,
+        "abMax": 1.720,
+        "abIdeal": (1.272, 1.618),
+        "bcMin": 0.558,
+        "bcMax": 0.846,
+        "cBeyondA": False,
+        "targets": (1.272, 1.618),
+        "cdRange": (1.180, 1.720),
+        "cdAbRange": (0.820, 1.220),
     },
 ]
 
@@ -839,6 +907,297 @@ def _after_c_extremes(
     return max(highs), min(lows)
 
 
+def _validate_xabc_legs(
+    spec: dict[str, Any],
+    direction: str,
+    x: dict[str, Any],
+    a: dict[str, Any],
+    b: dict[str, Any],
+    c: dict[str, Any],
+) -> tuple[float, float, float, float, float, float] | None:
+    """校验 X-A-B-C 前三段几何方向与比率，通过时返回 (xa, ab, bc, xc, ab_ratio, bc_ratio)。"""
+    xa = abs(a["price"] - x["price"])
+    ab = abs(b["price"] - a["price"])
+    bc = abs(c["price"] - b["price"])
+    xc = abs(c["price"] - x["price"])
+    if xa <= 0 or ab <= 0 or bc <= 0 or xc <= 0:
+        return None
+    ab_ratio = ab / xa
+    bc_ratio = bc / ab
+    if not (spec["abMin"] <= ab_ratio <= spec["abMax"]):
+        return None
+    if not (spec["bcMin"] <= bc_ratio <= spec["bcMax"]):
+        return None
+
+    is_bull = direction == DIRECTION_BULLISH
+    c_beyond_a = bool(spec["cBeyondA"])
+    if c_beyond_a:
+        if is_bull and c["price"] <= a["price"]:
+            return None
+        if (not is_bull) and c["price"] >= a["price"]:
+            return None
+    else:
+        if is_bull and c["price"] > a["price"] * 1.001:
+            return None
+        if (not is_bull) and c["price"] < a["price"] * 0.999:
+            return None
+
+    xc_xa_range = spec.get("xcXaRange")
+    if xc_xa_range is not None:
+        xc_xa = xc / xa
+        if not (xc_xa_range[0] <= xc_xa <= xc_xa_range[1]):
+            return None
+
+    return xa, ab, bc, xc, ab_ratio, bc_ratio
+
+
+def _compute_extended_levels(
+    *,
+    spec: dict[str, Any],
+    is_bull: bool,
+    target_val: float,
+    x_price: float,
+    a_price: float,
+    c_price: float,
+    xa: float,
+    ab: float,
+    bc: float,
+    xc: float,
+    prz_low: float,
+    prz_high: float,
+) -> tuple[float, float, float]:
+    """按形态族（XA / XC / BC / BC_EXT）计算精确结构止损位与两段斐波那契目标位。"""
+    base = spec["projectionBase"]
+    prz_mid = (prz_low + prz_high) / 2.0
+    if base == "XC":
+        cd_span = abs(c_price - prz_mid)
+        tp1_r = 0.500 if spec["type"] == PATTERN_SHARK else 0.382
+        if is_bull:
+            stop_anchor = min(x_price, prz_low) if target_val <= 1.0 else prz_low
+            return stop_anchor - xc * 0.06, prz_mid + cd_span * tp1_r, prz_mid + cd_span * 0.618
+        stop_anchor = max(x_price, prz_high) if target_val <= 1.0 else prz_high
+        return stop_anchor + xc * 0.06, prz_mid - cd_span * tp1_r, prz_mid - cd_span * 0.618
+
+    if base == "BC":  # 5-0 pattern: SL 守在 0.618 BC 回撤外侧
+        if is_bull:
+            sl = min(c_price - bc * 0.630, prz_low - bc * 0.05)
+            return sl, prz_mid + bc * 0.382, prz_mid + bc * 0.786
+        sl = max(c_price + bc * 0.630, prz_high + bc * 0.05)
+        return sl, prz_mid - bc * 0.382, prz_mid - bc * 0.786
+
+    if base == "BC_EXT":  # Three Drives: SL 守在第三推极值外侧，目标看 A->D 总波段回撤
+        ad_span = abs(a_price - prz_mid)
+        if is_bull:
+            return prz_low - ab * 0.10, prz_mid + ad_span * 0.382, prz_mid + ad_span * 0.618
+        return prz_high + ab * 0.10, prz_mid - ad_span * 0.382, prz_mid - ad_span * 0.618
+
+    # 标准 XA 族（Gartley / Bat / Alt Bat / Butterfly / Crab / Deep Crab）
+    ad_span = abs(a_price - prz_mid)
+    if is_bull:
+        stop_anchor = min(x_price, prz_low) if target_val <= 1.0 else prz_low
+        return stop_anchor - xa * 0.08, prz_mid + ad_span * 0.382, prz_mid + ad_span * 0.618
+    stop_anchor = max(x_price, prz_high) if target_val <= 1.0 else prz_high
+    return stop_anchor + xa * 0.08, prz_mid - ad_span * 0.382, prz_mid - ad_span * 0.618
+
+
+def _project_spec_targets(
+    *,
+    spec: dict[str, Any],
+    direction: str,
+    x: dict[str, Any],
+    a: dict[str, Any],
+    b: dict[str, Any],
+    c: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """对通过 XABC 校验的结构投影每个目标 D 点、PRZ 共振带与风控/目标价位。"""
+    legs = _validate_xabc_legs(spec, direction, x, a, b, c)
+    if legs is None:
+        return []
+    xa, ab, bc, xc, ab_ratio, bc_ratio = legs
+    is_bull = direction == DIRECTION_BULLISH
+    base = spec["projectionBase"]
+    abcd_100 = (c["price"] - ab) if is_bull else (c["price"] + ab)
+    abcd_1272 = (c["price"] - 1.272 * ab) if is_bull else (c["price"] + 1.272 * ab)
+
+    projections: list[dict[str, Any]] = []
+    for target_val in spec["targets"]:
+        if base == "XA":
+            d_proj = (a["price"] - target_val * xa) if is_bull else (a["price"] + target_val * xa)
+            ref_span = xa
+        elif base == "XC":
+            d_proj = (c["price"] - target_val * xc) if is_bull else (c["price"] + target_val * xc)
+            ref_span = xc
+        else:  # "BC" or "BC_EXT"
+            d_proj = (c["price"] - target_val * bc) if is_bull else (c["price"] + target_val * bc)
+            ref_span = bc
+        if d_proj <= 0:
+            continue
+        if base == "BC_EXT":
+            # Three Drives 第三推必须越过第二推 B 点极值
+            if is_bull and d_proj >= b["price"]:
+                continue
+            if (not is_bull) and d_proj <= b["price"]:
+                continue
+
+        cd_len = (c["price"] - d_proj) if is_bull else (d_proj - c["price"])
+        if cd_len <= 0:
+            continue
+        cd_bc = cd_len / bc
+        if not (spec["cdRange"][0] <= cd_bc <= spec["cdRange"][1]):
+            continue
+        cd_ab_range = spec.get("cdAbRange")
+        if cd_ab_range is not None and not (cd_ab_range[0] <= (cd_len / ab) <= cd_ab_range[1]):
+            continue
+
+        prz_points = [d_proj]
+        abcd_confluence: str | None = None
+        if base == "XA":
+            for label, abcd_price in (("1.0 AB=CD", abcd_100), ("1.272 AB=CD", abcd_1272)):
+                if abs(abcd_price - d_proj) <= xa * 0.08:
+                    prz_points.append(abcd_price)
+                    abcd_confluence = label
+        elif base in ("BC", "BC_EXT") and abs(abcd_100 - d_proj) <= ref_span * 0.08:
+            prz_points.append(abcd_100)
+            abcd_confluence = "1.0 AB=CD"
+
+        prz_low = min(prz_points)
+        prz_high = max(prz_points)
+        sl, tp1, tp2 = _compute_extended_levels(
+            spec=spec,
+            is_bull=is_bull,
+            target_val=target_val,
+            x_price=x["price"],
+            a_price=a["price"],
+            c_price=c["price"],
+            xa=xa,
+            ab=ab,
+            bc=bc,
+            xc=xc,
+            prz_low=prz_low,
+            prz_high=prz_high,
+        )
+        projections.append(
+            {
+                "targetVal": target_val,
+                "dProj": d_proj,
+                "refSpan": ref_span,
+                "xa": xa,
+                "ab": ab,
+                "bc": bc,
+                "xc": xc,
+                "abRatio": ab_ratio,
+                "bcRatio": bc_ratio,
+                "cdBc": cd_bc,
+                "przLow": prz_low,
+                "przHigh": prz_high,
+                "abcd100": abcd_100,
+                "abcd1272": abcd_1272,
+                "abcdConfluence": abcd_confluence,
+                "sl": sl,
+                "tp1": tp1,
+                "tp2": tp2,
+            }
+        )
+    return projections
+
+
+def detect_zigzag_completed_patterns(
+    bars: list[HarmonicBar],
+    timeframe: str,
+    *,
+    zigzag_pcts: tuple[float, ...] = (0.005, 0.008, 0.012, 0.025),
+) -> list[HarmonicPattern]:
+    """基于多尺度 ZigZag 检测已完成的经典与拓展 5 点谐波形态（含 Shark/Cypher/5-0/Alt Bat/Three Drives）。"""
+    if len(bars) < 6:
+        return []
+    ref_price = float(bars[-1]["close"])
+    if ref_price <= 0:
+        return []
+
+    dedup: dict[tuple[str, str, int], HarmonicPattern] = {}
+    for pct in zigzag_pcts:
+        pivots = _extract_zigzag_pivots(bars, pct)
+        if len(pivots) < 5:
+            continue
+        start_idx = max(0, len(pivots) - 8)
+        for i in range(start_idx, len(pivots) - 4):
+            x, a, b, c, d = pivots[i], pivots[i + 1], pivots[i + 2], pivots[i + 3], pivots[i + 4]
+            direction = _forming_window_direction(x, a, b, c)
+            if direction is None:
+                continue
+            is_bull = direction == DIRECTION_BULLISH
+            if is_bull and (d["kind"] != "low" or d["price"] >= c["price"]):
+                continue
+            if (not is_bull) and (d["kind"] != "high" or d["price"] <= c["price"]):
+                continue
+
+            for spec in _EXTENDED_SPECS:
+                for proj in _project_spec_targets(spec=spec, direction=direction, x=x, a=a, b=b, c=c):
+                    tol = max(proj["refSpan"] * 0.05, abs(proj["dProj"]) * 0.002)
+                    if not (proj["przLow"] - tol <= d["price"] <= proj["przHigh"] + tol):
+                        continue
+
+                    post_bars = bars[int(d["index"]) + 1 :]
+                    if is_bull:
+                        invalidated = d["price"] < proj["sl"] or any(
+                            float(bar["low"]) < proj["sl"] for bar in post_bars
+                        )
+                    else:
+                        invalidated = d["price"] > proj["sl"] or any(
+                            float(bar["high"]) > proj["sl"] for bar in post_bars
+                        )
+
+                    d_err = abs(d["price"] - proj["dProj"]) / max(proj["refSpan"], 1e-9)
+                    ab_err = min(abs(proj["abRatio"] - ideal) for ideal in spec["abIdeal"])
+                    raw_score = 88.0 - d_err * 220.0 - ab_err * 80.0 + (6.0 if proj["abcdConfluence"] else 0.0)
+                    if invalidated:
+                        raw_score -= 30.0
+                    score = clamp_int(_math_round(raw_score), 0, 100)
+
+                    cd_actual = abs(d["price"] - c["price"]) / proj["bc"]
+                    xd_actual = abs(d["price"] - x["price"]) / proj["xa"]
+                    rp = lambda v: _round_price(v, ref_price)  # noqa: E731
+                    prz_low = min(proj["przLow"], d["price"])
+                    prz_high = max(proj["przHigh"], d["price"])
+                    pat: HarmonicPattern = {
+                        "type": spec["type"],
+                        "direction": direction,
+                        "timeframe": timeframe,
+                        "status": STATUS_INVALID if invalidated else STATUS_COMPLETED,
+                        "xIndex": int(x["index"]),
+                        "aIndex": int(a["index"]),
+                        "bIndex": int(b["index"]),
+                        "cIndex": int(c["index"]),
+                        "dIndex": int(d["index"]),
+                        "xPrice": rp(x["price"]),
+                        "aPrice": rp(a["price"]),
+                        "bPrice": rp(b["price"]),
+                        "cPrice": rp(c["price"]),
+                        "dPrice": rp(d["price"]),
+                        "abRatio": _round3(proj["abRatio"]),
+                        "bcRatio": _round3(proj["bcRatio"]),
+                        "cdRatio": _round3(cd_actual),
+                        "xdRatio": _round3(xd_actual),
+                        "przLow": rp(prz_low),
+                        "przHigh": rp(prz_high),
+                        "stopLoss": rp(proj["sl"]),
+                        "target1": rp(proj["tp1"]),
+                        "target2": rp(proj["tp2"]),
+                        "invalidated": invalidated,
+                        "score": score,
+                        "confidence": _round3(score / 100.0),
+                        "reason": (
+                            f"AB/XA={_to_fixed(proj['abRatio'], 3)}, BC/AB={_to_fixed(proj['bcRatio'], 3)}, "
+                            f"CD/BC={_to_fixed(cd_actual, 3)}, proj({spec['projectionBase']})={proj['targetVal']}"
+                        ),
+                    }
+                    key = (pat["type"], pat["direction"], pat["dIndex"])
+                    prev = dedup.get(key)
+                    if prev is None or pat["score"] > prev["score"]:
+                        dedup[key] = pat
+    return list(dedup.values())
+
+
 def _evaluate_forming_spec(
     *,
     spec: dict[str, Any],
@@ -853,63 +1212,23 @@ def _evaluate_forming_spec(
     timeframe: str,
     zigzag_pct: float,
 ) -> list[dict[str, Any]]:
-    xa = abs(a["price"] - x["price"])
-    ab = abs(b["price"] - a["price"])
-    bc = abs(c["price"] - b["price"])
-    if xa <= 0 or ab <= 0 or bc <= 0:
-        return []
-    ab_ratio = ab / xa
-    bc_ratio = bc / ab
-    if not (spec["abMin"] <= ab_ratio <= spec["abMax"]):
-        return []
-    if not (spec["bcMin"] <= bc_ratio <= spec["bcMax"]):
-        return []
-
-    is_shark = bool(spec["isShark"])
     is_bull = direction == DIRECTION_BULLISH
+    c_beyond_a = bool(spec["cBeyondA"])
     # 校验 C 后行情尚未破坏 C/A 顶点边界
     if is_bull:
-        c_limit = c["price"] * 1.001 if is_shark else a["price"]
+        c_limit = c["price"] * 1.001 if c_beyond_a else a["price"]
         if max_after_c > c_limit:
             return []
     else:
-        c_limit = c["price"] * 0.999 if is_shark else a["price"]
+        c_limit = c["price"] * 0.999 if c_beyond_a else a["price"]
         if min_after_c < c_limit:
             return []
 
     results: list[dict[str, Any]] = []
-    abcd_100 = (c["price"] - ab) if is_bull else (c["price"] + ab)
-    abcd_1272 = (c["price"] - 1.272 * ab) if is_bull else (c["price"] + 1.272 * ab)
-    xc = abs(c["price"] - x["price"])
-
-    for xd_val in spec["xdTargets"]:
-        if is_shark:
-            d_xd = (c["price"] - xd_val * xc) if is_bull else (c["price"] + xd_val * xc)
-        else:
-            d_xd = (a["price"] - xd_val * xa) if is_bull else (a["price"] + xd_val * xa)
-        if d_xd <= 0:
-            continue
-
-        cd_len = (c["price"] - d_xd) if is_bull else (d_xd - c["price"])
-        if cd_len <= 0:
-            continue
-        cd_bc = cd_len / bc
-        if not (spec["cdRange"][0] <= cd_bc <= spec["cdRange"][1]):
-            continue
-
-        # 判断是否与 1.0 或 1.272 AB=CD 共振
-        prz_points = [d_xd]
-        abcd_confluence: str | None = None
-        if not is_shark:
-            for label, abcd_price in (("1.0 AB=CD", abcd_100), ("1.272 AB=CD", abcd_1272)):
-                if abs(abcd_price - d_xd) <= xa * 0.08:
-                    prz_points.append(abcd_price)
-                    abcd_confluence = label
-        prz_low = min(prz_points)
-        prz_high = max(prz_points)
-        prz_mid = (prz_low + prz_high) / 2.0
-
-        # 过滤已触及/击穿 PRZ 的历史形态，仅保留真正“待形成”的形态
+    base = spec["projectionBase"]
+    for proj in _project_spec_targets(spec=spec, direction=direction, x=x, a=a, b=b, c=c):
+        prz_low = proj["przLow"]
+        prz_high = proj["przHigh"]
         if is_bull and (min_after_c <= prz_high or ref_price <= prz_high):
             continue
         if (not is_bull) and (max_after_c >= prz_low or ref_price >= prz_low):
@@ -920,23 +1239,11 @@ def _evaluate_forming_spec(
         if dist_pct > 8.0:
             continue
 
-        ad_range = abs(a["price"] - prz_mid)
-        if is_bull:
-            base_stop = min(x["price"], prz_low) if xd_val <= 1.0 else prz_low
-            sl = base_stop - xa * 0.08
-            tp1 = prz_mid + ad_range * 0.382
-            tp2 = prz_mid + ad_range * 0.618
-        else:
-            base_stop = max(x["price"], prz_high) if xd_val <= 1.0 else prz_high
-            sl = base_stop + xa * 0.08
-            tp1 = prz_mid - ad_range * 0.382
-            tp2 = prz_mid - ad_range * 0.618
-
         c_confirmed = not bool(c.get("live", False))
         stage = "awaiting_c_confirm" if not c_confirmed else ("approaching_prz" if dist_pct <= 0.8 else "cd_leg")
-        ab_err = min(abs(ab_ratio - ideal) for ideal in spec["abIdeal"])
+        ab_err = min(abs(proj["abRatio"] - ideal) for ideal in spec["abIdeal"])
         ratio_pts = max(0.0, 42.0 - ab_err * 120.0)
-        confluence_pts = 16.0 if abcd_confluence else 0.0
+        confluence_pts = 16.0 if proj["abcdConfluence"] else 0.0
         confirm_pts = 15.0 if c_confirmed else 5.0
         prox_pts = max(0.0, 15.0 - dist_pct * 3.0)
         tf_pts = {"D1": 10.0, "H4": 10.0, "H1": 9.0, "M30": 7.0}.get(timeframe.upper(), 6.0)
@@ -960,17 +1267,117 @@ def _evaluate_forming_spec(
                 "aPrice": rp(a["price"]),
                 "bPrice": rp(b["price"]),
                 "cPrice": rp(c["price"]),
-                "abRatio": _round3(ab_ratio),
-                "bcRatio": _round3(bc_ratio),
-                "projectedXdRatio": xd_val,
-                "projectedCdRatio": _round3(cd_bc),
+                "abRatio": _round3(proj["abRatio"]),
+                "bcRatio": _round3(proj["bcRatio"]),
+                "projectedXdRatio": proj["targetVal"],
+                "projectedCdRatio": _round3(proj["cdBc"]),
+                "projectionBase": base,
                 "przLow": rp(prz_low),
                 "przHigh": rp(prz_high),
-                "abcd100Target": rp(abcd_100),
-                "abcd1272Target": rp(abcd_1272),
-                "abcdConfluence": abcd_confluence,
+                "abcd100Target": rp(proj["abcd100"]),
+                "abcd1272Target": rp(proj["abcd1272"]),
+                "abcdConfluence": proj["abcdConfluence"],
                 "bTriggerPrice": rp(b["price"]),
-                "cInvalidationPrice": rp(c["price"] if is_shark else a["price"]),
+                "cInvalidationPrice": rp(c["price"] if c_beyond_a else a["price"]),
+                "stopLoss": rp(proj["sl"]),
+                "target1": rp(proj["tp1"]),
+                "target2": rp(proj["tp2"]),
+                "distanceToPrz": rp(dist),
+                "distancePct": round(dist_pct, 2),
+                "score": score,
+                "confidence": _round3(score / 100.0),
+                "reason": (
+                    f"Forming {direction} {spec['type']} ({stage}): "
+                    f"AB/XA={_round3(proj['abRatio'])}, BC/AB={_round3(proj['bcRatio'])}, "
+                    f"proj {base}={proj['targetVal']}, CD/BC={_round3(proj['cdBc'])}"
+                    + (f" + {proj['abcdConfluence']}" if proj["abcdConfluence"] else "")
+                ),
+            }
+        )
+    return results
+
+
+def _evaluate_forming_abcd(
+    *,
+    direction: str,
+    x: dict[str, Any],
+    a: dict[str, Any],
+    b: dict[str, Any],
+    c: dict[str, Any],
+    ref_price: float,
+    max_after_c: float,
+    min_after_c: float,
+    timeframe: str,
+    zigzag_pct: float,
+) -> list[dict[str, Any]]:
+    """独立待形成 AB=CD（1.0 等距与 1.272 扩展）：当 A-B-C 满足 0.382-0.886 回撤时兜底识别。"""
+    xa = abs(a["price"] - x["price"])
+    ab = abs(b["price"] - a["price"])
+    bc = abs(c["price"] - b["price"])
+    if xa <= 0 or ab <= 0 or bc <= 0:
+        return []
+    bc_ratio = bc / ab
+    if not (0.382 <= bc_ratio <= 0.886):
+        return []
+    is_bull = direction == DIRECTION_BULLISH
+    if is_bull and (c["price"] > a["price"] or max_after_c > a["price"]):
+        return []
+    if (not is_bull) and (c["price"] < a["price"] or min_after_c < a["price"]):
+        return []
+
+    out: list[dict[str, Any]] = []
+    c_confirmed = not bool(c.get("live", False))
+    rp = lambda v: _round_price(v, ref_price)  # noqa: E731
+    for abcd_mult in (1.0, 1.272):
+        d_proj = (c["price"] - abcd_mult * ab) if is_bull else (c["price"] + abcd_mult * ab)
+        if d_proj <= 0:
+            continue
+        if is_bull and (min_after_c <= d_proj or ref_price <= d_proj):
+            continue
+        if (not is_bull) and (max_after_c >= d_proj or ref_price >= d_proj):
+            continue
+        dist = (ref_price - d_proj) if is_bull else (d_proj - ref_price)
+        dist_pct = (dist / ref_price * 100.0) if ref_price > 0 else 0.0
+        if dist_pct > 6.0:
+            continue
+        cd_bc = (abcd_mult * ab) / bc
+        ad_span = abs(a["price"] - d_proj)
+        sl = (d_proj - ab * 0.15) if is_bull else (d_proj + ab * 0.15)
+        tp1 = (d_proj + ad_span * 0.382) if is_bull else (d_proj - ad_span * 0.382)
+        tp2 = (d_proj + ad_span * 0.618) if is_bull else (d_proj - ad_span * 0.618)
+        stage = "awaiting_c_confirm" if not c_confirmed else ("approaching_prz" if dist_pct <= 0.8 else "cd_leg")
+        base_pts = 56.0 if abcd_mult == 1.0 else 52.0
+        raw_pts = base_pts + (14.0 if c_confirmed else 4.0) + max(0.0, 12.0 - dist_pct * 3.0)
+        score = clamp_int(_math_round(raw_pts), 0, 100)
+        out.append(
+            {
+                "type": PATTERN_ABCD,
+                "direction": direction,
+                "timeframe": timeframe.upper(),
+                "status": STATUS_FORMING,
+                "stage": stage,
+                "cConfirmed": c_confirmed,
+                "zigzagPct": round(zigzag_pct * 100.0, 2),
+                "xIndex": int(x["index"]),
+                "aIndex": int(a["index"]),
+                "bIndex": int(b["index"]),
+                "cIndex": int(c["index"]),
+                "xPrice": rp(x["price"]),
+                "aPrice": rp(a["price"]),
+                "bPrice": rp(b["price"]),
+                "cPrice": rp(c["price"]),
+                "abRatio": _round3(ab / xa),
+                "bcRatio": _round3(bc_ratio),
+                "projectedXdRatio": abcd_mult,
+                "projectedCdRatio": _round3(cd_bc),
+                "projectionBase": "AB",
+                "przLow": rp(d_proj),
+                "przHigh": rp(d_proj),
+                "abcd100Target": rp((c["price"] - ab) if is_bull else (c["price"] + ab)),
+                "abcd1272Target": rp((c["price"] - 1.272 * ab) if is_bull else (c["price"] + 1.272 * ab)),
+                "abcdConfluence": f"{abcd_mult} AB=CD",
+                "bTriggerPrice": rp(b["price"]),
+                "cInvalidationPrice": rp(a["price"]),
                 "stopLoss": rp(sl),
                 "target1": rp(tp1),
                 "target2": rp(tp2),
@@ -979,25 +1386,42 @@ def _evaluate_forming_spec(
                 "score": score,
                 "confidence": _round3(score / 100.0),
                 "reason": (
-                    f"Forming {direction} {spec['type']} ({stage}): "
-                    f"AB/XA={_round3(ab_ratio)}, BC/AB={_round3(bc_ratio)}, "
-                    f"proj {'XC' if is_shark else 'XA'}={xd_val}, CD/BC={_round3(cd_bc)}"
-                    + (f" + {abcd_confluence}" if abcd_confluence else "")
+                    f"Forming {direction} abcd ({stage}): BC/AB={_round3(bc_ratio)}, "
+                    f"CD={abcd_mult} AB, CD/BC={_round3(cd_bc)}"
                 ),
             }
         )
-    return results
+    return out
+
+
+_DEFAULT_ZIGZAG_PCTS: tuple[float, ...] = (0.005, 0.008, 0.012, 0.025)
+_LOW_VOL_FX_ZIGZAG_PCTS: tuple[float, ...] = (0.0018, 0.003, 0.005, 0.008, 0.012)
+
+
+def _resolve_adaptive_zigzag_pcts(bars: list[HarmonicBar]) -> tuple[float, ...]:
+    """根据近期 K 线相对振幅自动选择 ZigZag 阈值（兼容低百分比波动的欧美/镑美直盘与高波动黄金/股指）。"""
+    sample = bars[-60:]
+    rel_ranges: list[float] = []
+    for b in sample:
+        c = float(b.get("close", 0) or 0)
+        h = float(b.get("high", 0) or 0)
+        lo = float(b.get("low", 0) or 0)
+        if c > 0 and h >= lo > 0:
+            rel_ranges.append((h - lo) / c)
+    if rel_ranges and (sum(rel_ranges) / len(rel_ranges)) < 0.0020:
+        return _LOW_VOL_FX_ZIGZAG_PCTS
+    return _DEFAULT_ZIGZAG_PCTS
 
 
 def detect_forming_patterns(
     bars: list[HarmonicBar],
     timeframe: str,
     *,
-    zigzag_pcts: tuple[float, ...] = (0.008, 0.012, 0.025),
+    zigzag_pcts: tuple[float, ...] | None = None,
     current_price: float | None = None,
     max_patterns: int = 6,
 ) -> list[dict[str, Any]]:
-    """扫描当前 K 线末端正在酝酿的待形成谐波形态（X-A-B-C → 预测 D / PRZ）。
+    """扫描当前 K 线末端正在酝酿的待形成谐波形态（11 类经典与拓展形态）。
 
     同时检查：
     1) C 点已确认、正在走 CD 段的形态（cConfirmed=True）；
@@ -1009,8 +1433,9 @@ def detect_forming_patterns(
     if ref_price <= 0:
         return []
 
+    effective_pcts = zigzag_pcts if zigzag_pcts else _resolve_adaptive_zigzag_pcts(bars)
     dedup: dict[tuple[Any, ...], dict[str, Any]] = {}
-    for pct in zigzag_pcts:
+    for pct in effective_pcts:
         pivots = _extract_zigzag_pivots(bars, pct)
         if len(pivots) < 4:
             continue
@@ -1024,7 +1449,8 @@ def detect_forming_patterns(
             if direction is None:
                 continue
             max_after_c, min_after_c = _after_c_extremes(bars, int(c["index"]), ref_price)
-            for spec in _FORMING_SPECS:
+            window_has_xabcd = False
+            for spec in _EXTENDED_SPECS:
                 matches = _evaluate_forming_spec(
                     spec=spec,
                     direction=direction,
@@ -1039,10 +1465,36 @@ def detect_forming_patterns(
                     zigzag_pct=pct,
                 )
                 for item in matches:
+                    window_has_xabcd = True
                     key = (
                         item["type"],
                         item["direction"],
                         item["xPrice"],
+                        item["aPrice"],
+                        item["bPrice"],
+                        item["cPrice"],
+                        item["projectedXdRatio"],
+                    )
+                    existing = dedup.get(key)
+                    if existing is None or item["score"] > existing["score"]:
+                        dedup[key] = item
+
+            if not window_has_xabcd:
+                for item in _evaluate_forming_abcd(
+                    direction=direction,
+                    x=x,
+                    a=a,
+                    b=b,
+                    c=c,
+                    ref_price=ref_price,
+                    max_after_c=max_after_c,
+                    min_after_c=min_after_c,
+                    timeframe=timeframe,
+                    zigzag_pct=pct,
+                ):
+                    key = (
+                        item["type"],
+                        item["direction"],
                         item["aPrice"],
                         item["bPrice"],
                         item["cPrice"],

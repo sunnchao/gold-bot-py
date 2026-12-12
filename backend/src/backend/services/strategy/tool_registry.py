@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from backend.agents.agents._support import analyze_chanlun, analyze_elliott_wave
+from backend.agents.config.symbol_profile import get_symbol_profile
 from backend.services.strategy.skills_registry import StrategySkillRegistry
 from backend.trading_core.harmonic.detector import detect_forming_patterns, detect_patterns
 from backend.trading_core.smc.detector import (
@@ -26,6 +27,7 @@ from backend.trading_core.smc.detector import (
     unfilled_fvgs_near_price,
     valid_obs_near_price,
 )
+from backend.trading_core.step_ladder.detector import build_step_ladder
 
 __all__ = [
     "StrategyToolRegistry",
@@ -254,19 +256,19 @@ def _make_load_skill_handler(skill_registry: StrategySkillRegistry) -> ToolHandl
 # ---------------------------------------------------------------- 内置工具 2: scan_harmonic_patterns
 
 
-def _normalize_zigzag_pcts(raw: Any) -> tuple[float, ...]:
+def _normalize_zigzag_pcts(raw: Any) -> tuple[float, ...] | None:
     if not isinstance(raw, list) or not raw:
-        return (0.008, 0.012, 0.025)
+        return None
     vals: list[float] = []
-    for item in raw[:5]:
+    for item in raw[:6]:
         v = _safe_float(item)
         if v <= 0:
             continue
         # 兼容传百分数（如 0.8 表示 0.8%）和小数（0.008）
         pct = v / 100.0 if v >= 0.1 else v
-        if 0.001 <= pct <= 0.15:
+        if 0.0005 <= pct <= 0.15:
             vals.append(pct)
-    return tuple(vals) if vals else (0.008, 0.012, 0.025)
+    return tuple(vals) if vals else None
 
 
 def _find_harmonic_watersheds(forming_list: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -686,10 +688,64 @@ def _scan_chanlun_wave_handler(ctx: Any, args: dict[str, Any]) -> dict[str, Any]
     }
 
 
+# ---------------------------------------------------------------- 内置工具 5: scan_step_ladder
+
+
+def _scan_step_ladder_handler(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
+    raw_swing_tf = str(args.get("swing_timeframe") or "H1").strip().upper()
+    swing_tf = raw_swing_tf if raw_swing_tf in ("H1", "H4") else "H1"
+    raw_tac_tf = str(args.get("tactical_timeframe") or "M15").strip().upper()
+    tac_tf = raw_tac_tf if raw_tac_tf in ("M5", "M15", "M30") else "M15"
+
+    swing_bars = _ctx_bars(ctx, swing_tf)
+    if len(swing_bars) < 10 and swing_tf != "H1":
+        swing_tf = "H1"
+        swing_bars = _ctx_bars(ctx, "H1")
+
+    tactical_bars = _ctx_bars(ctx, tac_tf)
+    if len(tactical_bars) < 30:
+        for fallback_tf in ("M5", "M15", "M30", "H1"):
+            cand = _ctx_bars(ctx, fallback_tf)
+            if len(cand) >= 30:
+                tac_tf = fallback_tf
+                tactical_bars = cand
+                break
+
+    htf_bars = _ctx_bars(ctx, "D1") or _ctx_bars(ctx, "H4") or swing_bars
+    current_price = _ctx_current_price(ctx)
+    sym_name = str(getattr(ctx, "symbol", "") or "")
+    sym_precision = get_symbol_profile(sym_name).pricePrecision if sym_name else None
+
+    ladder = build_step_ladder(
+        swing_bars=swing_bars[-450:],
+        tactical_bars=tactical_bars[-600:] if tactical_bars else None,
+        htf_bars=htf_bars[-300:] if htf_bars else None,
+        current_price=current_price or None,
+        timeframe_label=swing_tf,
+        price_precision=sym_precision,
+    )
+    if not ladder.get("ok"):
+        return {
+            "ok": False,
+            "symbol": getattr(ctx, "symbol", ""),
+            "error": ladder.get("error", "step_ladder_unavailable"),
+        }
+
+    structures = list(ladder.pop("structures", []))
+    return {
+        "ok": True,
+        "symbol": getattr(ctx, "symbol", ""),
+        "swingTimeframe": swing_tf,
+        "tacticalTimeframe": tac_tf,
+        **ladder,
+        "_register_structures": structures,
+    }
+
+
 def create_default_strategy_tool_registry(
     skill_registry: StrategySkillRegistry,
 ) -> StrategyToolRegistry:
-    """装配默认 ReAct 策略工具箱（load_skill + 谐波 + SMC + 缠论/波浪）。"""
+    """装配默认 ReAct 策略工具箱（load_skill + 谐波 + 阶梯闯关 + SMC + 缠论/波浪）。"""
     registry = StrategyToolRegistry()
     registry.register(
         StrategyToolSpec(
@@ -720,9 +776,9 @@ def create_default_strategy_tool_registry(
         StrategyToolSpec(
             name="scan_harmonic_patterns",
             description=(
-                "Scan completed and forming (X-A-B-C -> projected D/PRZ) harmonic patterns "
-                "(Bat, Gartley, Butterfly, Crab, Deep Crab, Shark, AB=CD) across requested timeframes "
-                "and register their PRZ/SL/TP/watershed structure IDs for plan submission."
+                "Scan 11 completed and forming harmonic patterns (Gartley, Bat, Alt Bat, Butterfly, Crab, "
+                "Deep Crab, Shark, Cypher, 5-0, Three Drives, AB=CD) across requested timeframes and "
+                "register their PRZ/SL/TP/watershed structure IDs for plan submission."
             ),
             parameters={
                 "type": "object",
@@ -797,6 +853,34 @@ def create_default_strategy_tool_registry(
                 },
             },
             handler=_scan_chanlun_wave_handler,
+            max_calls_per_run=2,
+        )
+    )
+    registry.register(
+        StrategyToolSpec(
+            name="scan_step_ladder",
+            description=(
+                "Compute local EA multi-resolution Volume Profile (POC, 70% VAH/VAL, HVN clusters, LVN vacuum zones) "
+                "and bidirectional 3-step conditional ladders (gatePrice -> target zone, N-wave/Wave-1 "
+                "Fibonacci extensions, Wave-4 pullback alert zone, full target zone) with registered structure IDs."
+            ),
+            parameters={
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "swing_timeframe": {
+                        "type": "string",
+                        "enum": ["H1", "H4"],
+                        "description": "Primary swing timeframe for wave & macro volume profile (default: 'H1').",
+                    },
+                    "tactical_timeframe": {
+                        "type": "string",
+                        "enum": ["M5", "M15", "M30"],
+                        "description": "Fine EA bar timeframe for near-term 4-day volume profile (default: 'M15').",
+                    },
+                },
+            },
+            handler=_scan_step_ladder_handler,
             max_calls_per_run=2,
         )
     )

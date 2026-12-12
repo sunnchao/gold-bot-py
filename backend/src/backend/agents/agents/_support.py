@@ -456,36 +456,9 @@ def find_psychological_levels(
     range_: float = 100,
     max_distance: float | None = None,
 ) -> list[dict[str, Any]]:
-    levels: list[dict[str, Any]] = []
-    if price >= 1000:
-        step = 50
-    elif price >= 100:
-        step = 10
-    elif price >= 10:
-        step = 5
-    else:
-        step = 1
+    from backend.agents.tools.sr_calculator import find_psychological_levels as _calc_psych
 
-    effective_max_distance = step * 3 if max_distance is None else max_distance
-    lower_bound = max(price - range_, price - effective_max_distance)
-    upper_bound = min(price + range_, price + effective_max_distance)
-
-    start = math.ceil(lower_bound / step) * step
-    level = start
-    while level <= upper_bound:
-        rounded_level = round(level * 100) / 100
-        distance = abs(rounded_level - price)
-        if distance <= effective_max_distance:
-            is_round = rounded_level % (step * 10) == 0
-            if is_round:
-                label = f"Major Round {rounded_level}"
-            elif rounded_level % (step * 2) == 0:
-                label = f"Round {rounded_level}"
-            else:
-                label = f"Half {rounded_level}"
-            levels.append({"price": rounded_level, "label": label})
-        level += step
-    return levels
+    return [{"price": item.price, "label": item.label} for item in _calc_psych(price, range_, max_distance)]
 
 
 # ─── price-validator.ts(镜像 utils/price-validator.ts 的核心价格过滤) ─────────
@@ -748,43 +721,30 @@ def _with_lot_bounds(profile: dict[str, Any], raw_symbol: str) -> dict[str, Any]
 
 
 def get_symbol_profile(raw_symbol: str) -> dict[str, Any]:
-    """按 symbol 字符串解析 SymbolProfile;处理 base-symbol 剥离(GOLDm# -> GOLD, US100Cash# -> US100CASH)。"""
-    if raw_symbol in _PROFILES:
-        return _with_lot_bounds(_PROFILES[raw_symbol], raw_symbol)
+    """委托 config.symbol_profile 统一跨平台解析，避免双份品种表漂移。"""
+    from backend.agents.config.symbol_profile import get_symbol_profile as _resolve_profile
 
-    base = re.sub(r"[^A-Za-z0-9]", "", raw_symbol).upper()
-    alias = _MICRO_BASE_ALIASES.get(base)
-    if alias and alias in _PROFILES:
-        return _with_lot_bounds(_PROFILES[alias], raw_symbol)
-
-    if base in _PROFILES:
-        return _with_lot_bounds(_PROFILES[base], raw_symbol)
-
-    for key, profile in _PROFILES.items():
-        if base.startswith(key):
-            return _with_lot_bounds(profile, raw_symbol)
-
-    return _with_lot_bounds(
-        {
-            "symbol": raw_symbol,
-            "name": raw_symbol,
-            "price_precision": 3,
-            "pip_value": 0.01,
-            "typical_atr_range": {
-                "M15": {"min": 0.01, "max": 1},
-                "M30": {"min": 0.02, "max": 2},
-                "H1": {"min": 0.05, "max": 5},
-                "H4": {"min": 0.1, "max": 10},
-            },
-            "sl_atr_multiplier": 1.5,
-            "tp_atr_multiplier": 3.0,
-            "volatility_level": "medium",
-            "price_range_hint": "unknown — validate prices against current market data",
-            "asset_class": "forex",
-            "volume_reliable": False,
+    p = _resolve_profile(raw_symbol)
+    result: dict[str, Any] = {
+        "symbol": p.symbol,
+        "name": p.name,
+        "price_precision": p.pricePrecision,
+        "pip_value": p.pipValue,
+        "typical_atr_range": {
+            tf: {"min": r.min, "max": r.max} for tf, r in p.typicalAtrRange.items()
         },
-        raw_symbol,
-    )
+        "sl_atr_multiplier": p.slAtrMultiplier,
+        "tp_atr_multiplier": p.tpAtrMultiplier,
+        "volatility_level": p.volatilityLevel,
+        "price_range_hint": p.priceRangeHint,
+        "asset_class": p.assetClass,
+        "volume_reliable": p.volumeReliable,
+        "min_lots": p.minLots,
+        "max_lots": p.maxLots,
+    }
+    if p.priceRange is not None:
+        result["price_range"] = list(p.priceRange)
+    return result
 
 
 def detect_cross_instrument_price(
@@ -1298,12 +1258,15 @@ def validate_chanlun_analyst_result(data: Any) -> dict[str, Any] | None:
 _HARMONIC_PATTERN_VALUES = (
     "gartley",
     "bat",
+    "alt_bat",
     "butterfly",
     "crab",
     "abcd",
     "cypher",
     "shark",
     "deep_crab",
+    "five_zero",
+    "three_drives",
     "none",
 )
 

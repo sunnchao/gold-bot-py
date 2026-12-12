@@ -13,6 +13,7 @@ import logging
 from typing import Any
 
 from backend.agents.agents._support import analyze_chanlun, analyze_elliott_wave
+from backend.agents.config.symbol_profile import get_symbol_profile
 from backend.agents.tools.sr_calculator import calculate_pivot_points, calculate_swing_points
 from backend.agents.types.goldbot import BarData
 from backend.persistence.records import EaRecord
@@ -121,6 +122,7 @@ class HtfStructureRefreshService:
     ) -> dict[str, Any]:
         account_key = account_id.strip().upper()
         symbol_key = symbol.strip().upper()
+        sym_precision = get_symbol_profile(symbol_key).pricePrecision
 
         bars_by_tf: dict[str, list[dict[str, Any]]] = {}
         indicators_by_tf: dict[str, dict[str, Any]] = {}
@@ -128,7 +130,9 @@ class HtfStructureRefreshService:
             tf_bars = await load_bars_ascending(self._store, account_id, symbol_key, tf, limit=300)
             bars_by_tf[tf] = tf_bars
             if tf_bars:
-                indicators_by_tf[tf] = _extract_indicator_summary(tf_bars)
+                indicators_by_tf[tf] = _extract_indicator_summary(
+                    tf_bars, price_precision=sym_precision
+                )
 
         wave_summary: dict[str, Any] = {}
         chanlun_summary: dict[str, Any] = {}
@@ -302,13 +306,14 @@ class HtfStructureRefreshService:
                     ("S2", pivot.s2),
                 ):
                     if p_val > 0:
+                        p_rounded = round(p_val, sym_precision)
                         candidate_structures.append(
                             {
                                 "id": f"{tf}_PIVOT_{label}",
                                 "timeframe": tf,
                                 "kind": "pivot",
-                                "price": p_val,
-                                "description": f"{tf} Pivot {label} @ {p_val}",
+                                "price": p_rounded,
+                                "description": f"{tf} Pivot {label} @ {p_rounded}",
                             }
                         )
 
@@ -334,12 +339,19 @@ class HtfStructureRefreshService:
         return snapshot
 
 
-def _extract_indicator_summary(bars: list[EaRecord]) -> dict[str, Any]:
-    """提取最新一根 K 线的指标摘要；EA 未上报的指标在本机按收盘序列补算。
+def _infer_price_decimals(ref_price: float) -> int:
+    val = abs(ref_price)
+    if val >= 100:
+        return 2
+    if val >= 10:
+        return 3
+    return 5
 
-    生产 EA 的 /bars 只带 OHLCV，如果这里只做字段搬运，战略层拿到的 indicators
-    会恒为空（LLM 报"趋势指标缺失"），因此缺失项一律本地计算。
-    """
+
+def _extract_indicator_summary(
+    bars: list[EaRecord], *, price_precision: int | None = None
+) -> dict[str, Any]:
+    """提取最新一根 K 线的指标摘要；按品种动态保留小数精度（兼容 5 位外汇直盘、3 位日元/白银、2 位黄金/股指）。"""
     if not bars:
         return {}
     latest_bar = bars[-1]
@@ -372,26 +384,33 @@ def _extract_indicator_summary(bars: list[EaRecord]) -> dict[str, Any]:
     if len(closes) < 2 or any(c <= 0 for c in closes[-2:]):
         return summary
 
+    price_dec = (
+        int(price_precision)
+        if price_precision is not None and price_precision >= 0
+        else _infer_price_decimals(closes[-1])
+    )
+    osc_dec = max(3, price_dec)
+
     try:
         for period, key in ((20, "ema20"), (50, "ema50"), (200, "ema200")):
             if key not in summary and len(closes) >= period:
-                summary[key] = round(_ema(closes, period)[-1], 2)
+                summary[key] = round(_ema(closes, period)[-1], price_dec)
         if "rsi" not in summary and len(closes) >= 15:
             summary["rsi"] = round(_rsi(closes, 14)[-1], 2)
         if "atr" not in summary and len(closes) >= 15:
-            summary["atr"] = round(_atr(highs, lows, closes, 14)[-1], 3)
+            summary["atr"] = round(_atr(highs, lows, closes, 14)[-1], osc_dec)
         if "adx" not in summary and len(closes) >= 29:
             summary["adx"] = round(_adx(highs, lows, closes, 14)[-1], 2)
         if "macd" not in summary and len(closes) >= 35:
             macd_pack = _macd(closes)
-            summary["macd"] = round(macd_pack["macd"][-1], 3)
-            summary["macd_signal"] = round(macd_pack["signal"][-1], 3)
-            summary["macd_hist"] = round(macd_pack["histogram"][-1], 3)
+            summary["macd"] = round(macd_pack["macd"][-1], osc_dec)
+            summary["macd_signal"] = round(macd_pack["signal"][-1], osc_dec)
+            summary["macd_hist"] = round(macd_pack["histogram"][-1], osc_dec)
         if "bb_upper" not in summary and len(closes) >= 20:
             bb = _bollinger(closes, 20, 2.0)
-            summary["bb_upper"] = round(bb["upper"][-1], 2)
-            summary["bb_middle"] = round(bb["mid"][-1], 2)
-            summary["bb_lower"] = round(bb["lower"][-1], 2)
+            summary["bb_upper"] = round(bb["upper"][-1], price_dec)
+            summary["bb_middle"] = round(bb["mid"][-1], price_dec)
+            summary["bb_lower"] = round(bb["lower"][-1], price_dec)
     except (IndexError, ValueError, ZeroDivisionError) as exc:  # 指标计算失败不应中断结构刷新
         _logger.warning("indicator computation failed: %s", exc)
     return summary

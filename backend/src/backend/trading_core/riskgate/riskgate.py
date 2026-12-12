@@ -8,9 +8,10 @@
 from __future__ import annotations
 
 import math
-import re
 from datetime import UTC, datetime
 from typing import Any
+
+from backend.agents.config.symbol_profile import _is_iso_fx_pair, canonicalize_broker_symbol
 
 __all__ = [
     "evaluate_market_filters",
@@ -31,6 +32,16 @@ audit_only_modes = ("observe", "veto")
 
 # 符号元数据(镜像 TS metadataFor 的 switch 字面值;未收录符号回退 XAUUSD)
 _symbol_meta: dict[str, dict[str, Any]] = {
+    "EURUSD": {
+        "symbol": "EURUSD",
+        "contractSize": 100000,
+        "minLot": 0.01,
+        "maxLot": 30,
+        "lotStep": 0.01,
+        "maxSpread": 80,
+        "minSLDistance": 0.0005,
+        "maxSLDistance": 0.05,
+    },
     "GBPUSD": {
         "symbol": "GBPUSD",
         "contractSize": 100000,
@@ -41,8 +52,48 @@ _symbol_meta: dict[str, dict[str, Any]] = {
         "minSLDistance": 0.0005,
         "maxSLDistance": 0.05,
     },
+    "AUDUSD": {
+        "symbol": "AUDUSD",
+        "contractSize": 100000,
+        "minLot": 0.01,
+        "maxLot": 30,
+        "lotStep": 0.01,
+        "maxSpread": 80,
+        "minSLDistance": 0.0005,
+        "maxSLDistance": 0.05,
+    },
+    "NZDUSD": {
+        "symbol": "NZDUSD",
+        "contractSize": 100000,
+        "minLot": 0.01,
+        "maxLot": 30,
+        "lotStep": 0.01,
+        "maxSpread": 80,
+        "minSLDistance": 0.0005,
+        "maxSLDistance": 0.05,
+    },
     "USDCAD": {
         "symbol": "USDCAD",
+        "contractSize": 100000,
+        "minLot": 0.01,
+        "maxLot": 30,
+        "lotStep": 0.01,
+        "maxSpread": 80,
+        "minSLDistance": 0.0005,
+        "maxSLDistance": 0.05,
+    },
+    "USDCHF": {
+        "symbol": "USDCHF",
+        "contractSize": 100000,
+        "minLot": 0.01,
+        "maxLot": 30,
+        "lotStep": 0.01,
+        "maxSpread": 80,
+        "minSLDistance": 0.0005,
+        "maxSLDistance": 0.05,
+    },
+    "EURGBP": {
+        "symbol": "EURGBP",
         "contractSize": 100000,
         "minLot": 0.01,
         "maxLot": 30,
@@ -111,6 +162,46 @@ _symbol_meta: dict[str, dict[str, Any]] = {
         "minSLDistance": 0.05,
         "maxSLDistance": 10,
     },
+    "XAGUSD": {
+        "symbol": "XAGUSD",
+        "contractSize": 5000,
+        "minLot": 0.01,
+        "maxLot": 30,
+        "lotStep": 0.01,
+        "maxSpread": 80,
+        "minSLDistance": 0.05,
+        "maxSLDistance": 8,
+    },
+    "US30CASH": {
+        "symbol": "US30CASH",
+        "contractSize": 1,
+        "minLot": 0.01,
+        "maxLot": 20,
+        "lotStep": 0.01,
+        "maxSpread": 80,
+        "minSLDistance": 15,
+        "maxSLDistance": 4000,
+    },
+    "US500CASH": {
+        "symbol": "US500CASH",
+        "contractSize": 1,
+        "minLot": 0.01,
+        "maxLot": 20,
+        "lotStep": 0.01,
+        "maxSpread": 80,
+        "minSLDistance": 2,
+        "maxSLDistance": 500,
+    },
+    "DE40CASH": {
+        "symbol": "DE40CASH",
+        "contractSize": 1,
+        "minLot": 0.01,
+        "maxLot": 20,
+        "lotStep": 0.01,
+        "maxSpread": 80,
+        "minSLDistance": 10,
+        "maxSLDistance": 2500,
+    },
     "XAUUSD": {
         "symbol": "XAUUSD",
         "contractSize": 100,
@@ -171,33 +262,30 @@ def _utc_day(dt: datetime) -> int:
 
 
 def base_symbol(symbol: str) -> str:
-    """镜像 baseSymbol():规整 + 别名归一(去掉尾部 M#/# 后缀)。"""
-    normalized = re.sub(r"M#$", "", symbol.strip().upper())
-    normalized = re.sub(r"#$", "", normalized)
-    if normalized in ("GOLD", "XAUUSD"):
-        return "XAUUSD"
-    if normalized in ("US100", "NAS100", "US100CASH"):
-        return "US100CASH"
-    if normalized in ("USOIL", "WTI", "USOILCASH"):
-        return "USOILCASH"
-    if normalized in ("UKOIL", "BRENT", "UKOILCASH"):
-        return "UKOILCASH"
-    return normalized
+    """跨经纪商品种归一化（剥离 m#/#/.pro/.ecn/.raw/.cash/m/c/z 等后缀并对齐标准代码）。"""
+    return canonicalize_broker_symbol(symbol, fold_gold_to_xauusd=True)
 
 
 def metadata_for(symbol: str) -> dict[str, Any]:
-    """镜像 metadataFor():按归一符号取元数据,未收录回退 XAUUSD。"""
-    return _symbol_meta.get(base_symbol(symbol), _symbol_meta["XAUUSD"])
+    """按归一符号取风控元数据；任意未显式列举的 6 位 ISO 货币对自动匹配 JPY / 5 位小数外汇规格。"""
+    base = base_symbol(symbol)
+    if base in _symbol_meta:
+        return _symbol_meta[base]
+    if _is_iso_fx_pair(base):
+        if base.endswith("JPY"):
+            return {**_symbol_meta["USDJPY"], "symbol": base}
+        return {**_symbol_meta["EURUSD"], "symbol": base}
+    return _symbol_meta["XAUUSD"]
 
 
 def max_spread_for_market_filter(symbol: str) -> float:
-    """镜像 maxSpreadForMarketFilter():市况过滤器专用 spread 上限。"""
+    """市况过滤器专用 spread 上限（支持全部主流与交叉外汇对）。"""
     base = base_symbol(symbol)
     if base == "GBPJPY":
         return 6.0
-    if base in ("EURJPY", "USDJPY"):
+    if base in ("EURJPY", "USDJPY") or (_is_iso_fx_pair(base) and base.endswith("JPY")):
         return 5.0
-    if base in ("GBPUSD", "USDCAD"):
+    if base in ("GBPUSD", "USDCAD", "EURUSD") or _is_iso_fx_pair(base):
         return 4.0
     return market_filter_max_spread
 
@@ -211,10 +299,13 @@ def max_spread_limit(configured: Any, fallback: float) -> float:
     return fallback
 
 
+_US_EQUITY_INDICES = ("US100CASH", "US30CASH", "US500CASH")
+
+
 def is_symbol_close_window(now: datetime, symbol: str) -> bool:
     """镜像 isSymbolCloseWindow():周五收盘窗口与指数周末休市窗口。"""
     day = _utc_day(now)
-    if base_symbol(symbol) == "US100CASH":
+    if base_symbol(symbol) in _US_EQUITY_INDICES:
         if day == 6:
             return True
         if day == 0:
@@ -225,7 +316,7 @@ def is_symbol_close_window(now: datetime, symbol: str) -> bool:
 
 def is_symbol_rollover_window(now: datetime, symbol: str) -> bool:
     """镜像 isSymbolRolloverWindow():每日 21:55-22:10 UTC 展期窗口。"""
-    if base_symbol(symbol) == "US100CASH":
+    if base_symbol(symbol) in _US_EQUITY_INDICES:
         return False
     minute_of_day = now.hour * 60 + now.minute
     return 21 * 60 + 55 <= minute_of_day <= 22 * 60 + 10
@@ -234,7 +325,7 @@ def is_symbol_rollover_window(now: datetime, symbol: str) -> bool:
 def is_symbol_low_liquidity_session(now: datetime, symbol: str) -> bool:
     """镜像 isSymbolLowLiquiditySession():低流动性时段。"""
     minute_of_day = now.hour * 60 + now.minute
-    if base_symbol(symbol) == "US100CASH":
+    if base_symbol(symbol) in _US_EQUITY_INDICES:
         open_min = 21 * 60 + 30
         close_min = 4 * 60
         if open_min - 30 <= minute_of_day < open_min:

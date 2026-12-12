@@ -38,6 +38,14 @@ const submission = {
     sl_basis: { type: 'string', description: 'Candidate structure ID and its quoted price.' },
     tp_basis: { type: 'string', description: 'Candidate structure IDs and quoted prices for both targets.' },
     conditions: { type: 'string', description: 'Closed-candle confirmations and invalidation conditions.' },
+    gate_trigger_price: {
+      type: 'number',
+      description: 'Optional prerequisite gate price that market must touch or close beyond before patrol unlocks entry.',
+    },
+    gate_trigger_mode: {
+      enum: ['touch', 'close_beyond'],
+      description: 'How gate_trigger_price unlocks entry: touch (wick high/low reaches gate) or close_beyond (patrol bar close crosses gate).',
+    },
   },
 };
 

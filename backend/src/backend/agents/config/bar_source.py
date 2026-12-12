@@ -11,6 +11,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+from backend.agents.config.symbol_profile import canonicalize_broker_symbol
+
 __all__ = [
     "DEFAULT_ATR_PERIOD",
     "BarSourceResolution",
@@ -45,15 +47,8 @@ def _clean_symbol(symbol: str) -> str:
 
 
 def canonical_symbol(symbol: str) -> str:
-    """镜像 canonicalSymbol:清理后按规则映射到标准品种。"""
-    cleaned = _clean_symbol(symbol)
-    if cleaned == "GOLD" or cleaned == "GOLDM" or cleaned.startswith("XAUUSD"):
-        return "XAUUSD"
-    if cleaned == "SILVER" or cleaned == "SILVERM" or cleaned.startswith("XAGUSD"):
-        return "XAGUSD"
-    if cleaned == "US100CASH":
-        return "US100CASH"
-    return cleaned
+    """跨平台归一为标准品种代码（如 GOLDm# -> XAUUSD, US100Cash#/USTECm -> US100CASH, EURUSDm# -> EURUSD）。"""
+    return canonicalize_broker_symbol(symbol, fold_gold_to_xauusd=True)
 
 
 def _finite_number(value: Any) -> float | None:

@@ -25,6 +25,7 @@ from backend.services.strategy.tool_registry import (
     create_default_strategy_tool_registry,
 )
 from backend.trading_core.harmonic.detector import detect_forming_patterns
+from backend.trading_core.step_ladder.detector import build_step_ladder, compute_volume_profile
 
 
 @pytest.fixture
@@ -132,12 +133,19 @@ def test_detect_forming_patterns_skips_already_pierced_prz() -> None:
 def test_skill_registry_loads_builtin_and_supports_override_and_symbol_filter(tmp_path: Path) -> None:
     reg = StrategySkillRegistry()
     names = [s.name for s in reg.list_skills()]
-    assert names == ["strategic-framework", "harmonic-patterns", "smc-structure", "chanlun-wave"]
+    assert names == [
+        "strategic-framework",
+        "harmonic-patterns",
+        "step-ladder",
+        "smc-structure",
+        "chanlun-wave",
+    ]
 
     appendix = reg.render_strategic_appendix(symbol="GOLDM#", timeframe="H1")
     assert "## Skill: strategic-framework" in appendix
     assert "## Available On-Demand Strategy Skills" in appendix
     assert "`harmonic-patterns`" in appendix
+    assert "`step-ladder`" in appendix
     assert "`smc-structure`" in appendix
     assert "`chanlun-wave`" in appendix
 
@@ -145,6 +153,7 @@ def test_skill_registry_loads_builtin_and_supports_override_and_symbol_filter(tm
     assert enabled_tools == [
         "load_skill",
         "scan_harmonic_patterns",
+        "scan_step_ladder",
         "scan_smc_structure",
         "scan_chanlun_wave",
     ]
@@ -305,6 +314,22 @@ async def test_internal_strategy_tools_register_structures_and_pass_validator(st
         assert "chanlun" in cw_res.json()["timeframes"]["H1"]
         assert "elliottWave" in cw_res.json()["timeframes"]["H1"]
 
+        # 3b) scan_step_ladder 计算本地筹码分布与双向阶梯并自动注册结构槽位
+        sl_res = await client.post(
+            "/_internal/pi/strategy-tools/scan_step_ladder",
+            json={**base_body, "input": {"swing_timeframe": "H1", "tactical_timeframe": "M15"}},
+            headers=headers,
+        )
+        assert sl_res.status_code == 200
+        sl_data = sl_res.json()
+        assert sl_data["ok"] is True
+        assert sl_data["tacticalVolumeProfile"]["poc"] > 0
+        assert sl_data["tacticalVolumeProfile"]["val"] <= sl_data["tacticalVolumeProfile"]["vah"]
+        assert sl_data["upwardLadder"]["steps"]
+        assert sl_data["downwardLadder"]["steps"]
+        assert "H1_TAC_VP_POC" in sl_data["registered_structure_ids"]
+        assert "H1_STEP_UP_PREMISE" in sl_data["registered_structure_ids"]
+
         # 4) 调用上限守卫（scan_harmonic_patterns max_calls_per_run=2）
         hm_res2 = await client.post(
             "/_internal/pi/strategy-tools/scan_harmonic_patterns",
@@ -407,8 +432,72 @@ async def test_run_review_passes_skills_appendix_and_extra_tools_to_pi_runtime(s
     assert tool_names == [
         "load_skill",
         "scan_harmonic_patterns",
+        "scan_step_ladder",
         "scan_smc_structure",
         "scan_chanlun_wave",
     ]
 
     await s_client.close()
+
+
+def test_volume_profile_and_step_ladder_on_two_cluster_ea_bars() -> None:
+    """验证基于 EA 本地 Tick Volume 的双筹码峰（HVN）、断崖真空带（LVN）与双向三级闯关阶梯构建。"""
+    bars: list[dict[str, Any]] = []
+    ts = 1796600000
+    # 上方筹码密集峰 3754 ~ 3790（大体量 4000），冲高诱多 3832
+    for i in range(40):
+        mid = 3772.0 + (i % 7 - 3) * 4.0
+        bars.append(
+            {
+                "time": ts + i * 900,
+                "open": mid - 2.0,
+                "high": mid + 4.0,
+                "low": mid - 4.0,
+                "close": mid + 2.0,
+                "volume": 4000,
+            }
+        )
+    bars.append({"time": ts + 40 * 900, "open": 3780.0, "high": 3832.0, "low": 3775.0, "close": 3785.0, "volume": 600})
+    # 快速单边跌穿真空带 3732 ~ 3752（极低成交量 250）至 3641.5
+    for j, price in enumerate((3745.0, 3710.0, 3670.0, 3645.0), start=41):
+        bars.append(
+            {
+                "time": ts + j * 900,
+                "open": price + 8.0,
+                "high": price + 10.0,
+                "low": price - 3.5,
+                "close": price,
+                "volume": 250,
+            }
+        )
+    # 1浪拉升至 3740 -> 2浪回踩 3685 -> 下方筹码密集峰 3718 ~ 3730（大体量 3200）
+    bars.append({"time": ts + 46 * 900, "open": 3650.0, "high": 3740.0, "low": 3648.0, "close": 3737.0, "volume": 900})
+    bars.append({"time": ts + 47 * 900, "open": 3736.0, "high": 3737.0, "low": 3685.0, "close": 3692.0, "volume": 800})
+    for k in range(25):
+        mid = 3724.0 + (k % 5 - 2) * 2.0
+        bars.append(
+            {
+                "time": ts + (48 + k) * 900,
+                "open": mid - 1.5,
+                "high": mid + 2.5,
+                "low": mid - 2.5,
+                "close": mid + 1.5,
+                "volume": 3200,
+            }
+        )
+
+    vp = compute_volume_profile(bars)
+    assert 3750.0 <= vp["poc"] <= 3792.0
+    assert vp["val"] < vp["poc"] < vp["vah"]
+    assert len(vp["hvns"]) >= 2, f"应识别上下两个筹码密集峰, got={vp['hvns']}"
+    assert len(vp["lvns"]) >= 1, f"应识别中间低成交量真空带, got={vp['lvns']}"
+
+    ladder = build_step_ladder(swing_bars=bars, tactical_bars=bars, current_price=3730.5, timeframe_label="H1")
+    assert ladder["ok"] is True
+    up = ladder["upwardLadder"]
+    assert up["premiseFloor"] <= 3730.5
+    assert len(up["steps"]) >= 2
+    assert up["steps"][0]["gatePrice"] <= up["steps"][0]["zoneHigh"]
+    assert up["fullTargetZone"]["zoneHigh"] > 3754.0
+    struct_ids = {s["id"] for s in ladder["structures"]}
+    assert {"H1_TAC_VP_POC", "H1_STEP_UP_PREMISE", "H1_STEP_UP_GATE_1", "H1_STEP_UP_Z1_HIGH"} <= struct_ids
