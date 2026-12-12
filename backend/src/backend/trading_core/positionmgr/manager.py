@@ -1557,11 +1557,9 @@ def net_side(buy_lots: float, sell_lots: float) -> str:
 
 
 def base_symbol(raw: str) -> str:
-    symbol = re.sub(r"M#$", "", raw.strip().upper())
-    symbol = re.sub(r"#$", "", symbol)
-    if symbol in ("GOLD", "XAUUSD"):
-        return "XAUUSD"
-    return symbol
+    from backend.agents.config.symbol_profile import canonicalize_broker_symbol
+
+    return canonicalize_broker_symbol(raw, fold_gold_to_xauusd=True)
 
 
 def round_lots(value: float) -> float:

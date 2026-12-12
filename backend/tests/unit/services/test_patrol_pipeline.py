@@ -384,3 +384,206 @@ async def test_step6_cas_prevents_concurrent_double_dispatch(store: EaStore) -> 
     )
     orders_placed = sum(1 for r in [r1, r2] if r.get("action") in ("MARKET_ORDER", "PENDING_ORDER"))
     assert orders_placed <= 1, f"CAS 应阻断并发双发，实际成交 {orders_placed} 次"
+
+
+# ── 前置闯关门禁 gate_trigger_price 与 conditions 透传测试 ────────────────────
+
+
+async def test_step4_gate_trigger_touch_blocks_until_reached_then_persists_unlock(store: EaStore) -> None:
+    """摸到关口激活模式 (touch)：未摸到前 0 token 等待；摸到后持久化解锁，后续回踩入场区放行给 AI。"""
+    import json
+    import time
+
+    plan_ts = int(time.time()) - 1800
+    plan = _active_plan(
+        entry_zone_low=3746.0,
+        entry_zone_high=3753.0,
+        stop_loss=3685.0,
+        take_profit_1=3825.0,
+        take_profit_2=3865.0,
+        invalidation_price=3685.0,
+    )
+    plan["bar_time"] = plan_ts
+    plan["plan_payload_json"] = json.dumps(
+        {
+            "summary": "前提不破3685，摸到3754激活回踩3746-3753接多",
+            "conditions": "摸到3754后回踩入场区收出下影拒绝阳线",
+            "gate_trigger_price": 3754.0,
+            "gate_trigger_mode": "touch",
+            "gate_triggered": False,
+        },
+        ensure_ascii=False,
+    )
+    await store.save_strategy_plan(plan)
+
+    pipeline, fake_ai = make_pipeline(
+        store,
+        [{"action": "MARKET_ORDER", "direction": "BUY", "reason": "闯关后回踩企稳"}],
+    )
+
+    # 1) 现价 3751 已在入场区 [3746, 3753]，但尚未摸到 3754 → 0 token 阻断抢跑
+    r1 = await pipeline.run(
+        account_id="acc-1",
+        symbol="XAUUSD",
+        bar_time=str(plan_ts + 900),
+        current_price=3751.0,
+        closed_bar_close=3751.0,
+        recent_bars=[{"time": plan_ts + 900, "open": 3748.0, "high": 3752.8, "low": 3747.5, "close": 3751.0}],
+    )
+    assert r1["action"] == "awaiting_gate_trigger"
+    assert fake_ai.calls == []
+
+    # 2) 冲高摸到 3758 并大幅拉远至 3778（超出入场区 + buffer 20）→ 先持久化解锁门禁，再因远离入场区 0 token 退出
+    r2 = await pipeline.run(
+        account_id="acc-1",
+        symbol="XAUUSD",
+        bar_time=str(plan_ts + 1800),
+        current_price=3778.0,
+        closed_bar_close=3776.0,
+        recent_bars=[{"time": plan_ts + 1800, "open": 3751.0, "high": 3779.0, "low": 3750.5, "close": 3776.0}],
+    )
+    assert r2["action"] == "out_of_zone"
+    assert fake_ai.calls == []
+    saved = await store.get_strategy_plan(plan["plan_id"])
+    assert saved is not None
+    saved_payload = saved["plan_payload_json"]
+    if isinstance(saved_payload, str):
+        saved_payload = json.loads(saved_payload)
+    assert saved_payload["gate_triggered"] is True
+
+    # 3) 随后回踩回落至 3750.5（低于 3754，但门禁已解锁）→ 放行调 AI 并透传 conditions/summary
+    r3 = await pipeline.run(
+        account_id="acc-1",
+        symbol="XAUUSD",
+        bar_time=str(plan_ts + 2700),
+        current_price=3750.5,
+        closed_bar_close=3750.5,
+        recent_bars=[{"time": plan_ts + 2700, "open": 3758.0, "high": 3758.5, "low": 3748.5, "close": 3750.5}],
+    )
+    assert r3["action"] == "MARKET_ORDER"
+    assert len(fake_ai.calls) == 1
+    sent_ctx = json.loads(fake_ai.calls[0]["user"][0])
+    assert sent_ctx["plan"]["conditions"] == "摸到3754后回踩入场区收出下影拒绝阳线"
+    assert sent_ctx["plan"]["summary"] == "前提不破3685，摸到3754激活回踩3746-3753接多"
+    assert sent_ctx["plan"]["gate_triggered"] is True
+
+
+async def test_step4_gate_trigger_close_beyond_filters_wick_fakeout(store: EaStore) -> None:
+    """收线越过模式 (close_beyond)：仅影线刺破但收盘退回关口下方时继续 0 token 等待，实体收上才放行。"""
+    import json
+    import time
+
+    plan_ts = int(time.time()) - 1800
+    plan = _active_plan(
+        entry_zone_low=3748.0,
+        entry_zone_high=3756.0,
+        stop_loss=3685.0,
+        take_profit_1=3830.0,
+        take_profit_2=3870.0,
+        invalidation_price=3685.0,
+    )
+    plan["bar_time"] = plan_ts
+    plan["plan_payload_json"] = json.dumps(
+        {
+            "conditions": "M15 实体收稳 3754 上方再跟进",
+            "gate_trigger_price": 3754.0,
+            "gate_trigger_mode": "close_beyond",
+            "gate_triggered": False,
+        },
+        ensure_ascii=False,
+    )
+    await store.save_strategy_plan(plan)
+    pipeline, fake_ai = make_pipeline(store, [{"action": "HOLD"}])
+
+    # 影线摸到 3757.5，但收盘砸回 3751.2 (< 3754) → 过滤假突破，不调 AI
+    r1 = await pipeline.run(
+        account_id="acc-1",
+        symbol="XAUUSD",
+        bar_time=str(plan_ts + 900),
+        current_price=3751.2,
+        closed_bar_close=3751.2,
+        recent_bars=[{"time": plan_ts + 900, "open": 3750.0, "high": 3757.5, "low": 3749.0, "close": 3751.2}],
+    )
+    assert r1["action"] == "awaiting_gate_trigger"
+    assert fake_ai.calls == []
+
+    # 下一根实体收盘站上 3755.0 (>= 3754) → 解锁并调 AI
+    r2 = await pipeline.run(
+        account_id="acc-1",
+        symbol="XAUUSD",
+        bar_time=str(plan_ts + 1800),
+        current_price=3755.0,
+        closed_bar_close=3755.0,
+        recent_bars=[{"time": plan_ts + 1800, "open": 3751.2, "high": 3756.0, "low": 3751.0, "close": 3755.0}],
+    )
+    assert r2["action"] == "HOLD"
+    assert len(fake_ai.calls) == 1
+
+
+async def test_step5_injects_candlestick_signals_and_loads_tactical_skill(
+    store: EaStore, tmp_path: Any
+) -> None:
+    """巡检层步骤 5 应预提取确定性 K 线反转形态注入上下文，并支持战术 SKILL.md 热加载与外部覆盖。"""
+    import json
+    import time
+
+    from backend.services.patrol.pipeline import (
+        extract_patrol_candlestick_signals,
+        load_patrol_tactical_prompt,
+    )
+
+    default_prompt = load_patrol_tactical_prompt()
+    assert "巡检层（战术层）执行判定规范" in default_prompt
+    assert "严禁自行计算、猜测或修改任何止损/止盈点位" in default_prompt
+
+    custom_dir = tmp_path / "tactical-execution"
+    custom_dir.mkdir()
+    (custom_dir / "SKILL.md").write_text(
+        "---\nname: tactical-execution\nenabled: true\n---\n# 自定义巡检战术规范\n",
+        encoding="utf-8",
+    )
+    assert "自定义巡检战术规范" in load_patrol_tactical_prompt(extra_dir=tmp_path)
+
+    bars = [
+        {"time": 1000, "open": 3760.0, "high": 3762.0, "low": 3755.0, "close": 3756.0},
+        {"time": 1900, "open": 3756.0, "high": 3757.0, "low": 3751.0, "close": 3752.0},
+        {"time": 2800, "open": 3751.0, "high": 3759.0, "low": 3750.0, "close": 3758.0},  # 看涨吞没
+    ]
+    signals = extract_patrol_candlestick_signals(bars)
+    assert any(
+        item["pattern"] == "bullish_engulfing" and item["bias"] == "bullish"
+        for item in signals["latest_bar"]
+    )
+
+    plan_ts = int(time.time()) - 900
+    plan = _active_plan(
+        entry_zone_low=3750.0,
+        entry_zone_high=3760.0,
+        stop_loss=3735.0,
+        take_profit_1=3780.0,
+        take_profit_2=3800.0,
+        invalidation_price=3735.0,
+    )
+    plan["symbol"] = "US100CASH#"
+    plan["bar_time"] = plan_ts
+    await store.save_strategy_plan(plan)
+    pipeline, fake_ai = make_pipeline(store, [{"action": "HOLD"}])
+
+    res = await pipeline.run(
+        account_id="acc-1",
+        symbol="US100CASH#",
+        bar_time=str(plan_ts + 900),
+        current_price=3758.0,
+        closed_bar_close=3758.0,
+        recent_bars=bars,
+    )
+    assert res["action"] == "HOLD"
+    assert len(fake_ai.calls) == 1
+    sent_system = fake_ai.calls[0]["system"][0]
+    sent_ctx = json.loads(fake_ai.calls[0]["user"][0])
+    assert "巡检层（战术层）执行判定规范" in sent_system
+    assert sent_ctx["symbol"] == "US100CASH#"
+    assert any(
+        item["pattern"] == "bullish_engulfing"
+        for item in sent_ctx["candlestick_signals"]["latest_bar"]
+    )

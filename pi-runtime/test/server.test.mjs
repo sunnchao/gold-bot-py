@@ -848,3 +848,47 @@ test('strategic mounts extra_tools and system_prompt_appendix, dispatches strate
     assert.equal(badRes.status, 400);
   }
 });
+
+test('strategic submit_strategy_plan forwards gate_trigger_price and gate_trigger_mode to python validator', async t => {
+  let receivedInput = null;
+  const approved = {
+    plan_id: 'plan-gate',
+    bias: 'buy',
+    confidence: 86,
+    gate_trigger_price: 3754.0,
+    gate_trigger_mode: 'touch',
+  };
+  const request = await start(t, {
+    fetch: async () => simpleToolResp('sub_gate', 'submit_strategy_plan', {
+      active_plan_status: 'none',
+      bias: 'buy',
+      confidence: 86,
+      summary: '前提守3686，摸到3754看3774-3791',
+      entry_zone_low: 3748.0,
+      entry_zone_high: 3754.0,
+      stop_loss: 3685.0,
+      take_profit_1: 3825.0,
+      take_profit_2: 3865.0,
+      invalidation_price: 3685.0,
+      allowed_order_types: ['MARKET', 'BUY_LIMIT'],
+      sl_basis: 'H1_STEP_UP_PREMISE @ 3686.0',
+      tp_basis: 'H1_STEP_UP_Z2_HIGH @ 3825.0 / H1_STEP_UP_Z3_HIGH @ 3865.0',
+      conditions: '摸到3754后回踩确认入场',
+      gate_trigger_price: 3754.0,
+      gate_trigger_mode: 'touch',
+    }),
+    callbackFetch: async (url, init) => {
+      if (new URL(url).pathname === '/_internal/pi/submit-strategy-plan') {
+        receivedInput = JSON.parse(init.body).input;
+        return Response.json({ passed: true, terminate: true, plan: approved });
+      }
+      return Response.json({});
+    },
+  });
+
+  const res = await request('/v1/agent/strategic', strategy);
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { plan: approved, terminate: true });
+  assert.equal(receivedInput.gate_trigger_price, 3754.0);
+  assert.equal(receivedInput.gate_trigger_mode, 'touch');
+});

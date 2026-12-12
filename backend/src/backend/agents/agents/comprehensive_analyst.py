@@ -1271,7 +1271,18 @@ def build_harmonic_from_context(ctx: Any) -> JSONDict:
     if confidence is None:
         confidence = ap.get("score")
     pattern = ap.get("type") if ap.get("type") in (
-        "gartley", "bat", "butterfly", "crab", "abcd", "cypher", "shark", "deep_crab", "none"
+                "gartley",
+        "bat",
+        "alt_bat",
+        "butterfly",
+        "crab",
+        "abcd",
+        "cypher",
+        "shark",
+        "deep_crab",
+        "five_zero",
+        "three_drives",
+        "none",
     ) else "none"
 
     rationale = ap.get("reason") or (
@@ -1310,7 +1321,18 @@ def build_harmonic_theory_from_context(ctx: Any) -> JSONDict:
     if confidence is None:
         confidence = ap.get("score")
     pattern = ap.get("type") if ap.get("type") in (
-        "gartley", "bat", "butterfly", "crab", "abcd", "cypher", "shark", "deep_crab", "none"
+                "gartley",
+        "bat",
+        "alt_bat",
+        "butterfly",
+        "crab",
+        "abcd",
+        "cypher",
+        "shark",
+        "deep_crab",
+        "five_zero",
+        "three_drives",
+        "none",
     ) else "none"
     return {
         "pattern": pattern,
@@ -1415,7 +1437,18 @@ def parse_markdown_response(
         "detected_pattern": get_enum_field(
             harmonic_fields,
             "detected_pattern",
-            ("gartley", "bat", "butterfly", "crab", "abcd", "cypher", "shark", "deep_crab", "none"),
+            (        "gartley",
+        "bat",
+        "alt_bat",
+        "butterfly",
+        "crab",
+        "abcd",
+        "cypher",
+        "shark",
+        "deep_crab",
+        "five_zero",
+        "three_drives",
+        "none",),
             "none",
         ),
         "direction": get_enum_field(harmonic_fields, "direction", ("bullish", "bearish", "neutral"), "neutral"),
@@ -1522,7 +1555,18 @@ def parse_markdown_response(
         "pattern": get_enum_field(
             arb_fields,
             "harmonic_pattern",
-            ("gartley", "bat", "butterfly", "crab", "abcd", "cypher", "shark", "deep_crab", "none"),
+            (        "gartley",
+        "bat",
+        "alt_bat",
+        "butterfly",
+        "crab",
+        "abcd",
+        "cypher",
+        "shark",
+        "deep_crab",
+        "five_zero",
+        "three_drives",
+        "none",),
             "none",
         ),
         "direction": get_enum_field(arb_fields, "harmonic_direction", ("bullish", "bearish", "neutral"), "neutral"),

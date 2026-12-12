@@ -192,46 +192,42 @@ def find_psychological_levels(
     range_: float = 100,
     max_distance: float | None = None,
 ) -> list[PsychologicalLevel]:
-    """镜像 findPsychologicalLevels:找出当前价附近的心理价位,过滤过远位。
-
-    - 步长按价格量级:>=1000 → 50(Gold);>=100 → 10(forex major);
-      >=10 → 5;其余 → 1。
-    - 默认 maxDistance = step * 3。
-    """
+    """按品种价格量级自适应识别整数/半数心理关口（兼容万点股指、千点黄金、日元、白银原油及五位外汇直盘）。"""
     levels: list[PsychologicalLevel] = []
+    if price <= 0 or not math.isfinite(price):
+        return levels
 
-    if price >= 1000:
-        step = 50.0  # Gold/XAUUSD: 50 points
+    if price >= 10000:
+        step, decimals = 250.0, 2  # US100 / US30 / DE40 股指
+    elif price >= 1000:
+        step, decimals = 50.0, 2  # Gold / XAUUSD / US500
     elif price >= 100:
-        step = 10.0  # Forex major pairs (GBPJPY, EURJPY): 10 points (not 25!)
+        step, decimals = 10.0, 2  # JPY crosses (GBPJPY, EURJPY, USDJPY)
     elif price >= 10:
-        step = 5.0
+        step, decimals = 5.0, 2  # Silver / Crude Oil
     else:
-        step = 1.0
+        step, decimals = 0.005, 5  # 5-decimal FX majors/crosses (EURUSD, GBPUSD, AUDUSD... 50-pip steps)
 
     effective_max_distance = max_distance if max_distance is not None else step * 3
 
-    lower_bound = max(price - range_, price - effective_max_distance)
+    lower_bound = max(step, price - range_, price - effective_max_distance)
     upper_bound = min(price + range_, price + effective_max_distance)
 
-    start = math.ceil(lower_bound / step) * step
+    start_k = math.ceil(lower_bound / step - 1e-9)
+    end_k = math.floor(upper_bound / step + 1e-9)
 
-    level = start
-    while level <= upper_bound:
-        rounded_level = _math_round(level * 100) / 100
+    for grid_k in range(start_k, end_k + 1):
+        rounded_level = round(grid_k * step, decimals)
+        if rounded_level <= 0:
+            continue
         distance = abs(rounded_level - price)
-
-        # 只保留在 effectiveMaxDistance 内的价位
-        if distance <= effective_max_distance:
-            is_round = rounded_level % (step * 10) == 0
-            if is_round:
+        if distance <= effective_max_distance + 1e-9:
+            if grid_k % 10 == 0:
                 label = f"Major Round {rounded_level}"
-            elif rounded_level % (step * 2) == 0:
+            elif grid_k % 2 == 0:
                 label = f"Round {rounded_level}"
             else:
                 label = f"Half {rounded_level}"
             levels.append(PsychologicalLevel(price=rounded_level, label=label))
-
-        level += step
 
     return levels

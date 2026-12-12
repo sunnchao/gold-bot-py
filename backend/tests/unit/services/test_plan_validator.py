@@ -217,3 +217,36 @@ def test_buy_geometry_tp2_below_tp1_rejected() -> None:
 
     result = validate_strategy_plan(_valid_buy_plan(take_profit_1=3060.0, take_profit_2=3040.0))
     assert result["passed"] is False
+
+
+def test_gate_trigger_price_and_mode_validation() -> None:
+    """前置闯关门禁 gate_trigger_price 须位于 SL 与 TP1 之间，mode 仅限 touch / close_beyond。"""
+    from backend.services.strategy.validator import validate_strategy_plan
+
+    ok_buy = validate_strategy_plan(
+        _valid_buy_plan(gate_trigger_price=3012.0, gate_trigger_mode="touch")
+    )
+    assert ok_buy["passed"] is True
+
+    ok_sell = validate_strategy_plan(
+        _valid_sell_plan(gate_trigger_price=3048.0, gate_trigger_mode="close_beyond")
+    )
+    assert ok_sell["passed"] is True
+
+    bad_mode = validate_strategy_plan(
+        _valid_buy_plan(gate_trigger_price=3012.0, gate_trigger_mode="invalid_mode")
+    )
+    assert bad_mode["passed"] is False
+    assert "gate_trigger_mode" in bad_mode["error"]
+
+    bad_buy_gate = validate_strategy_plan(
+        _valid_buy_plan(gate_trigger_price=3065.0)  # >= TP1 (3060)
+    )
+    assert bad_buy_gate["passed"] is False
+    assert "gate_trigger_price" in bad_buy_gate["error"]
+
+    bad_sell_gate = validate_strategy_plan(
+        _valid_sell_plan(gate_trigger_price=3095.0)  # >= SL (3090)
+    )
+    assert bad_sell_gate["passed"] is False
+    assert "gate_trigger_price" in bad_sell_gate["error"]

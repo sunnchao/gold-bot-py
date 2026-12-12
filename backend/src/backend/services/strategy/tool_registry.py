@@ -11,14 +11,57 @@
 from __future__ import annotations
 
 import inspect
+import math
 import re
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 from backend.agents.agents._support import analyze_chanlun, analyze_elliott_wave
+from backend.agents.agents.evidence_support import compute_evidence_support
+from backend.agents.config.symbol_profile import get_symbol_profile
+from backend.agents.tools.pattern_detector import detect_channel, detect_triangle, detect_wedge
+from backend.agents.tools.sr_calculator import (
+    calculate_fibonacci_extensions,
+    find_psychological_levels,
+)
+from backend.agents.utils.price_validator import (
+    validate_price_matches_asset_class,
+    validate_price_range,
+)
 from backend.services.strategy.skills_registry import StrategySkillRegistry
+from backend.services.strategy.validator import validate_strategy_plan
+from backend.trading_core.engine.engine import analyze as analyze_quant_engine
 from backend.trading_core.harmonic.detector import detect_forming_patterns, detect_patterns
+from backend.trading_core.indicators.candlestick import (
+    detect_all_candlestick_patterns,
+    is_bearish,
+    is_bullish,
+)
+from backend.trading_core.indicators.index import (
+    adx as calc_adx,
+)
+from backend.trading_core.indicators.index import (
+    atr as calc_atr,
+)
+from backend.trading_core.indicators.index import (
+    detect_macd_divergence,
+    detect_rsi_divergence,
+    pivot_points,
+)
+from backend.trading_core.indicators.index import (
+    ema as calc_ema,
+)
+from backend.trading_core.indicators.index import (
+    macd as calc_macd,
+)
+from backend.trading_core.indicators.index import (
+    rsi as calc_rsi,
+)
+from backend.trading_core.indicators.index import (
+    stoch as calc_stoch,
+)
+from backend.trading_core.positionmgr.manager import evaluate_position_manager_commands
 from backend.trading_core.smc.detector import (
     build_smc_context,
     has_cho_ch_in_direction,
@@ -26,6 +69,7 @@ from backend.trading_core.smc.detector import (
     unfilled_fvgs_near_price,
     valid_obs_near_price,
 )
+from backend.trading_core.step_ladder.detector import build_step_ladder
 
 __all__ = [
     "StrategyToolRegistry",
@@ -254,19 +298,19 @@ def _make_load_skill_handler(skill_registry: StrategySkillRegistry) -> ToolHandl
 # ---------------------------------------------------------------- 内置工具 2: scan_harmonic_patterns
 
 
-def _normalize_zigzag_pcts(raw: Any) -> tuple[float, ...]:
+def _normalize_zigzag_pcts(raw: Any) -> tuple[float, ...] | None:
     if not isinstance(raw, list) or not raw:
-        return (0.008, 0.012, 0.025)
+        return None
     vals: list[float] = []
-    for item in raw[:5]:
+    for item in raw[:6]:
         v = _safe_float(item)
         if v <= 0:
             continue
         # 兼容传百分数（如 0.8 表示 0.8%）和小数（0.008）
         pct = v / 100.0 if v >= 0.1 else v
-        if 0.001 <= pct <= 0.15:
+        if 0.0005 <= pct <= 0.15:
             vals.append(pct)
-    return tuple(vals) if vals else (0.008, 0.012, 0.025)
+    return tuple(vals) if vals else None
 
 
 def _find_harmonic_watersheds(forming_list: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -686,10 +730,886 @@ def _scan_chanlun_wave_handler(ctx: Any, args: dict[str, Any]) -> dict[str, Any]
     }
 
 
+# ---------------------------------------------------------------- 内置工具 5: scan_step_ladder
+
+
+def _scan_step_ladder_handler(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
+    raw_swing_tf = str(args.get("swing_timeframe") or "H1").strip().upper()
+    swing_tf = raw_swing_tf if raw_swing_tf in ("H1", "H4") else "H1"
+    raw_tac_tf = str(args.get("tactical_timeframe") or "M15").strip().upper()
+    tac_tf = raw_tac_tf if raw_tac_tf in ("M5", "M15", "M30") else "M15"
+
+    swing_bars = _ctx_bars(ctx, swing_tf)
+    if len(swing_bars) < 10 and swing_tf != "H1":
+        swing_tf = "H1"
+        swing_bars = _ctx_bars(ctx, "H1")
+
+    tactical_bars = _ctx_bars(ctx, tac_tf)
+    if len(tactical_bars) < 30:
+        for fallback_tf in ("M5", "M15", "M30", "H1"):
+            cand = _ctx_bars(ctx, fallback_tf)
+            if len(cand) >= 30:
+                tac_tf = fallback_tf
+                tactical_bars = cand
+                break
+
+    htf_bars = _ctx_bars(ctx, "D1") or _ctx_bars(ctx, "H4") or swing_bars
+    current_price = _ctx_current_price(ctx)
+    sym_name = str(getattr(ctx, "symbol", "") or "")
+    sym_precision = get_symbol_profile(sym_name).pricePrecision if sym_name else None
+
+    ladder = build_step_ladder(
+        swing_bars=swing_bars[-450:],
+        tactical_bars=tactical_bars[-600:] if tactical_bars else None,
+        htf_bars=htf_bars[-300:] if htf_bars else None,
+        current_price=current_price or None,
+        timeframe_label=swing_tf,
+        price_precision=sym_precision,
+    )
+    if not ladder.get("ok"):
+        return {
+            "ok": False,
+            "symbol": getattr(ctx, "symbol", ""),
+            "error": ladder.get("error", "step_ladder_unavailable"),
+        }
+
+    structures = list(ladder.pop("structures", []))
+    return {
+        "ok": True,
+        "symbol": getattr(ctx, "symbol", ""),
+        "swingTimeframe": swing_tf,
+        "tacticalTimeframe": tac_tf,
+        **ladder,
+        "_register_structures": structures,
+    }
+
+
+# ---------------------------------------------------------------- 内置工具 6: scan_price_action_patterns
+
+
+def _classify_candle_signals(signals: list[str]) -> list[dict[str, str]]:
+    out: list[dict[str, str]] = []
+    for sig in signals:
+        bias = "bullish" if is_bullish(sig) else ("bearish" if is_bearish(sig) else "neutral")
+        out.append({"pattern": sig, "bias": bias})
+    return out
+
+
+def _scan_price_action_handler(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
+    raw_tfs = args.get("timeframes")
+    allowed = ("D1", "H4", "H1", "M30", "M15")
+    tfs = (
+        [str(t).strip().upper() for t in raw_tfs if str(t).strip().upper() in allowed]
+        if isinstance(raw_tfs, list) and raw_tfs
+        else ["H4", "H1", "M30"]
+    )
+    if not tfs:
+        tfs = ["H4", "H1", "M30"]
+
+    raw_lookback = int(_safe_float(args.get("lookback")) or 50)
+    lookback = max(20, min(120, raw_lookback))
+    current_price = _ctx_current_price(ctx)
+
+    by_tf: dict[str, Any] = {}
+    structures: list[dict[str, Any]] = []
+
+    for tf in tfs:
+        raw_bars = _ctx_bars(ctx, tf)
+        ohlc = _to_ohlc_bars(raw_bars)
+        if len(ohlc) < 10:
+            by_tf[tf] = {
+                "channels": [],
+                "wedges": [],
+                "triangles": [],
+                "latestCandlesticks": [],
+                "previousCandlesticks": [],
+            }
+            continue
+
+        sliced_raw = raw_bars[-max(lookback + 10, 60) :]
+        highs: list[float] = []
+        lows: list[float] = []
+        closes: list[float] = []
+        volumes: list[float] = []
+        for b in sliced_raw:
+            h = _safe_float(b.get("high"))
+            lo = _safe_float(b.get("low"))
+            c = _safe_float(b.get("close"))
+            if h > 0 and lo > 0 and c > 0:
+                highs.append(h)
+                lows.append(lo)
+                closes.append(c)
+                volumes.append(max(0.0, _safe_float(b.get("volume"))))
+
+        eff_lookback = min(lookback, len(closes))
+        channels = detect_channel(highs, lows, lookback=eff_lookback) if len(closes) >= 10 else []
+        wedges = (
+            detect_wedge(highs, lows, closes, volumes, lookback=eff_lookback)
+            if len(closes) >= 10
+            else []
+        )
+        triangles = (
+            detect_triangle(highs, lows, closes, lookback=eff_lookback)
+            if len(closes) >= 10
+            else []
+        )
+
+        channels_out: list[dict[str, Any]] = []
+        for idx, ch in enumerate(channels[:2], start=1):
+            up_id = f"{tf}_CHANNEL_UPPER_{idx}"
+            lo_id = f"{tf}_CHANNEL_LOWER_{idx}"
+            up_val = round(float(ch.upperLine.end), 5)
+            lo_val = round(float(ch.lowerLine.end), 5)
+            if up_val > 0:
+                structures.append(
+                    {
+                        "id": up_id,
+                        "timeframe": tf,
+                        "kind": "channel_upper",
+                        "price": up_val,
+                        "description": f"{tf} {ch.type} 通道上轨投影 @ {up_val}",
+                    }
+                )
+            if lo_val > 0:
+                structures.append(
+                    {
+                        "id": lo_id,
+                        "timeframe": tf,
+                        "kind": "channel_lower",
+                        "price": lo_val,
+                        "description": f"{tf} {ch.type} 通道下轨投影 @ {lo_val}",
+                    }
+                )
+            channels_out.append(
+                {
+                    "type": ch.type,
+                    "direction": ch.direction,
+                    "upperEnd": up_val,
+                    "lowerEnd": lo_val,
+                    "upperSlope": round(float(ch.upperLine.slope), 6),
+                    "lowerSlope": round(float(ch.lowerLine.slope), 6),
+                    "confidence": ch.confidence,
+                    "barsCount": ch.barsCount,
+                    "structureIds": {"upper": up_id, "lower": lo_id},
+                }
+            )
+
+        wedges_out: list[dict[str, Any]] = []
+        for idx, wg in enumerate(wedges[:2], start=1):
+            up_id = f"{tf}_WEDGE_UPPER_{idx}"
+            lo_id = f"{tf}_WEDGE_LOWER_{idx}"
+            bo_id = f"{tf}_WEDGE_BREAKOUT_{idx}"
+            up_val = round(float(wg.upperLine.end), 5)
+            lo_val = round(float(wg.lowerLine.end), 5)
+            bo_val = round(float(wg.breakoutPrice), 5) if wg.breakoutPrice else 0.0
+            struct_ids: dict[str, str] = {"upper": up_id, "lower": lo_id}
+            if up_val > 0:
+                structures.append(
+                    {
+                        "id": up_id,
+                        "timeframe": tf,
+                        "kind": "wedge_upper",
+                        "price": up_val,
+                        "description": f"{tf} {wg.type} 楔形上沿 @ {up_val}",
+                    }
+                )
+            if lo_val > 0:
+                structures.append(
+                    {
+                        "id": lo_id,
+                        "timeframe": tf,
+                        "kind": "wedge_lower",
+                        "price": lo_val,
+                        "description": f"{tf} {wg.type} 楔形下沿 @ {lo_val}",
+                    }
+                )
+            if bo_val > 0:
+                struct_ids["breakout"] = bo_id
+                structures.append(
+                    {
+                        "id": bo_id,
+                        "timeframe": tf,
+                        "kind": "wedge_breakout",
+                        "price": bo_val,
+                        "description": f"{tf} {wg.type} 楔形突破确认位 @ {bo_val}",
+                    }
+                )
+            wedges_out.append(
+                {
+                    "type": wg.type,
+                    "direction": wg.direction,
+                    "upperEnd": up_val,
+                    "lowerEnd": lo_val,
+                    "breakoutPrice": bo_val or None,
+                    "confidence": wg.confidence,
+                    "barsCount": wg.barsCount,
+                    "structureIds": struct_ids,
+                }
+            )
+
+        triangles_out: list[dict[str, Any]] = []
+        for idx, tri in enumerate(triangles[:2], start=1):
+            up_id = f"{tf}_TRIANGLE_UPPER_{idx}"
+            lo_id = f"{tf}_TRIANGLE_LOWER_{idx}"
+            apex_id = f"{tf}_TRIANGLE_APEX_{idx}"
+            up_val = round(float(tri.upperLine.end), 5)
+            lo_val = round(float(tri.lowerLine.end), 5)
+            apex_val = round(float(tri.apexPrice), 5) if tri.apexPrice and tri.apexPrice > 0 else 0.0
+            struct_ids = {"upper": up_id, "lower": lo_id}
+            if up_val > 0:
+                structures.append(
+                    {
+                        "id": up_id,
+                        "timeframe": tf,
+                        "kind": "triangle_upper",
+                        "price": up_val,
+                        "description": f"{tf} {tri.type} 三角形上沿 @ {up_val}",
+                    }
+                )
+            if lo_val > 0:
+                structures.append(
+                    {
+                        "id": lo_id,
+                        "timeframe": tf,
+                        "kind": "triangle_lower",
+                        "price": lo_val,
+                        "description": f"{tf} {tri.type} 三角形下沿 @ {lo_val}",
+                    }
+                )
+            if apex_val > 0:
+                struct_ids["apex"] = apex_id
+                structures.append(
+                    {
+                        "id": apex_id,
+                        "timeframe": tf,
+                        "kind": "triangle_apex",
+                        "price": apex_val,
+                        "description": f"{tf} {tri.type} 三角形收敛顶点 @ {apex_val}",
+                    }
+                )
+            triangles_out.append(
+                {
+                    "type": tri.type,
+                    "direction": tri.direction,
+                    "upperEnd": up_val,
+                    "lowerEnd": lo_val,
+                    "apexPrice": apex_val or None,
+                    "confidence": tri.confidence,
+                    "barsCount": tri.barsCount,
+                    "structureIds": struct_ids,
+                }
+            )
+
+        candle_window = ohlc[-10:]
+        avg_range = (
+            sum(b["high"] - b["low"] for b in candle_window) / len(candle_window)
+            if candle_window
+            else 0.0
+        )
+        candle_bars = [{**b, "atr": avg_range} for b in candle_window]
+        latest_candles = (
+            detect_all_candlestick_patterns(candle_bars, len(candle_bars) - 1)
+            if len(candle_bars) >= 2
+            else []
+        )
+        prev_candles = (
+            detect_all_candlestick_patterns(candle_bars, len(candle_bars) - 2)
+            if len(candle_bars) >= 3
+            else []
+        )
+
+        by_tf[tf] = {
+            "channels": channels_out,
+            "wedges": wedges_out,
+            "triangles": triangles_out,
+            "latestCandlesticks": _classify_candle_signals(latest_candles),
+            "previousCandlesticks": _classify_candle_signals(prev_candles),
+        }
+
+    return {
+        "ok": True,
+        "symbol": getattr(ctx, "symbol", ""),
+        "currentPrice": round(current_price, 5) if current_price else 0.0,
+        "timeframes": by_tf,
+        "_register_structures": structures,
+    }
+
+
+# ---------------------------------------------------------------- 内置工具 7: scan_divergence_and_fibonacci
+
+
+def _scan_divergence_fib_handler(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
+    raw_tfs = args.get("timeframes")
+    allowed = ("D1", "H4", "H1", "M30")
+    tfs = (
+        [str(t).strip().upper() for t in raw_tfs if str(t).strip().upper() in allowed]
+        if isinstance(raw_tfs, list) and raw_tfs
+        else ["H4", "H1", "M30"]
+    )
+    if not tfs:
+        tfs = ["H4", "H1", "M30"]
+
+    raw_lookback = int(_safe_float(args.get("swing_lookback")) or 60)
+    swing_lookback = max(20, min(150, raw_lookback))
+    current_price = _ctx_current_price(ctx)
+    sym_label = re.sub(r"[^A-Z0-9]", "", str(getattr(ctx, "symbol", "SYM")).upper()) or "SYM"
+
+    by_tf: dict[str, Any] = {}
+    structures: list[dict[str, Any]] = []
+
+    for tf in tfs:
+        raw_bars = _ctx_bars(ctx, tf)
+        sliced = raw_bars[-max(swing_lookback + 45, 120) :]
+        valid_bars: list[dict[str, Any]] = []
+        for b in sliced:
+            o = _safe_float(b.get("open"))
+            h = _safe_float(b.get("high"))
+            lo = _safe_float(b.get("low"))
+            c = _safe_float(b.get("close"))
+            if h > 0 and lo > 0 and c > 0:
+                valid_bars.append(
+                    {
+                        "time": str(b.get("time", b.get("bar_time", ""))),
+                        "open": o or c,
+                        "high": h,
+                        "low": lo,
+                        "close": c,
+                    }
+                )
+        if len(valid_bars) < 20:
+            by_tf[tf] = {"divergences": [], "stochastic": None, "fibonacci": None, "pivots": None}
+            continue
+
+        highs = [b["high"] for b in valid_bars]
+        lows = [b["low"] for b in valid_bars]
+        closes = [b["close"] for b in valid_bars]
+        rsi_vals = calc_rsi(closes, 14)
+        macd_hist_vals = calc_macd(closes)["histogram"]
+        stoch_vals = calc_stoch(highs, lows, closes, 14, 3)
+
+        enriched: list[dict[str, Any]] = []
+        for idx, b in enumerate(valid_bars):
+            row = dict(b)
+            if idx < len(rsi_vals) and math.isfinite(rsi_vals[idx]):
+                row["rsi"] = rsi_vals[idx]
+            if idx < len(macd_hist_vals) and math.isfinite(macd_hist_vals[idx]):
+                row["macdHist"] = macd_hist_vals[idx]
+            enriched.append(row)
+
+        divergences: list[dict[str, Any]] = []
+        rsi_div = detect_rsi_divergence(enriched)
+        if rsi_div is not None:
+            divergences.append(rsi_div)
+        macd_div = detect_macd_divergence(enriched)
+        if macd_div is not None:
+            divergences.append(macd_div)
+
+        stoch_info: dict[str, Any] | None = None
+        k_list = stoch_vals["k"]
+        d_list = stoch_vals["d"]
+        if len(k_list) >= 2 and math.isfinite(k_list[-1]) and math.isfinite(d_list[-1]):
+            k_now, d_now = k_list[-1], d_list[-1]
+            k_prev, d_prev = k_list[-2], d_list[-2]
+            zone = "overbought" if k_now >= 80 else ("oversold" if k_now <= 20 else "neutral")
+            cross = "none"
+            if math.isfinite(k_prev) and math.isfinite(d_prev):
+                if k_prev <= d_prev and k_now > d_now:
+                    cross = "bullish_cross"
+                elif k_prev >= d_prev and k_now < d_now:
+                    cross = "bearish_cross"
+            stoch_info = {"k": round(k_now, 2), "d": round(d_now, 2), "zone": zone, "cross": cross}
+
+        win = enriched[-min(swing_lookback, len(enriched)) :]
+        high_idx = max(range(len(win)), key=lambda i: win[i]["high"])
+        low_idx = min(range(len(win)), key=lambda i: win[i]["low"])
+        swing_high = float(win[high_idx]["high"])
+        swing_low = float(win[low_idx]["low"])
+        diff = swing_high - swing_low
+
+        fib_info: dict[str, Any] | None = None
+        if diff > 0:
+            impulse_dir = "bullish" if low_idx <= high_idx else "bearish"
+            if impulse_dir == "bullish":
+                ret_map = {
+                    "236": round(swing_high - diff * 0.236, 5),
+                    "382": round(swing_high - diff * 0.382, 5),
+                    "500": round(swing_high - diff * 0.500, 5),
+                    "618": round(swing_high - diff * 0.618, 5),
+                    "786": round(swing_high - diff * 0.786, 5),
+                }
+                post_pullback = (
+                    min(b["low"] for b in win[high_idx + 1 :])
+                    if high_idx + 1 < len(win)
+                    else swing_low
+                )
+                ext = calculate_fibonacci_extensions(swing_low, swing_high, post_pullback, "bullish")
+            else:
+                ret_map = {
+                    "236": round(swing_low + diff * 0.236, 5),
+                    "382": round(swing_low + diff * 0.382, 5),
+                    "500": round(swing_low + diff * 0.500, 5),
+                    "618": round(swing_low + diff * 0.618, 5),
+                    "786": round(swing_low + diff * 0.786, 5),
+                }
+                post_pullback = (
+                    max(b["high"] for b in win[low_idx + 1 :])
+                    if low_idx + 1 < len(win)
+                    else swing_high
+                )
+                ext = calculate_fibonacci_extensions(swing_high, swing_low, post_pullback, "bearish")
+
+            ext_map = {
+                "1272": round(float(ext.level_1_272), 5),
+                "1618": round(float(ext.level_1_618), 5),
+                "2000": round(float(ext.level_2_0), 5),
+                "2618": round(float(ext.level_2_618), 5),
+            }
+            ret_ids: dict[str, str] = {}
+            for ratio_key in ("382", "500", "618", "786"):
+                val = ret_map[ratio_key]
+                sid = f"{tf}_FIB_RET_{ratio_key}"
+                ret_ids[ratio_key] = sid
+                if val > 0:
+                    structures.append(
+                        {
+                            "id": sid,
+                            "timeframe": tf,
+                            "kind": f"fib_retracement_{ratio_key}",
+                            "price": val,
+                            "description": f"{tf} {impulse_dir} 波段 0.{ratio_key} 斐波那契回撤 @ {val}",
+                        }
+                    )
+            ext_ids: dict[str, str] = {}
+            for ratio_key, label in (
+                ("1272", "1.272"),
+                ("1618", "1.618"),
+                ("2000", "2.000"),
+                ("2618", "2.618"),
+            ):
+                val = ext_map[ratio_key]
+                sid = f"{tf}_FIB_EXT_{ratio_key}"
+                ext_ids[ratio_key] = sid
+                if val > 0:
+                    structures.append(
+                        {
+                            "id": sid,
+                            "timeframe": tf,
+                            "kind": f"fib_extension_{ratio_key}",
+                            "price": val,
+                            "description": f"{tf} {impulse_dir} 波段 {label} 斐波那契扩展目标 @ {val}",
+                        }
+                    )
+            fib_info = {
+                "impulseDirection": impulse_dir,
+                "swingHigh": round(swing_high, 5),
+                "swingLow": round(swing_low, 5),
+                "pullbackAnchor": round(post_pullback, 5),
+                "retracements": ret_map,
+                "extensions": ext_map,
+                "structureIds": {"retracements": ret_ids, "extensions": ext_ids},
+            }
+
+        ref_bar = enriched[-2] if len(enriched) >= 2 else enriched[-1]
+        piv = pivot_points(ref_bar["high"], ref_bar["low"], ref_bar["close"])
+        piv_ids: dict[str, str] = {}
+        piv_rounded: dict[str, float] = {}
+        for p_key, suffix in (("pp", "P"), ("r1", "R1"), ("r2", "R2"), ("s1", "S1"), ("s2", "S2")):
+            val = round(float(piv[p_key]), 5)
+            piv_rounded[p_key] = val
+            sid = f"{tf}_PIVOT_{suffix}"
+            piv_ids[p_key] = sid
+            if val > 0:
+                structures.append(
+                    {
+                        "id": sid,
+                        "timeframe": tf,
+                        "kind": f"pivot_{p_key}",
+                        "price": val,
+                        "description": f"{tf} 经典枢轴位 {suffix} @ {val}",
+                    }
+                )
+
+        by_tf[tf] = {
+            "divergences": divergences,
+            "stochastic": stoch_info,
+            "fibonacci": fib_info,
+            "pivots": {**piv_rounded, "structureIds": piv_ids},
+        }
+
+    psych_out: list[dict[str, Any]] = []
+    if current_price > 0:
+        psych_levels = find_psychological_levels(current_price, range_=max(current_price * 0.08, 1.0))
+        psych_sorted = sorted(psych_levels, key=lambda item: abs(item.price - current_price))[:6]
+        for idx, pl in enumerate(psych_sorted, start=1):
+            sid = f"{sym_label}_PSYCH_{idx}"
+            val = round(float(pl.price), 5)
+            if val > 0:
+                structures.append(
+                    {
+                        "id": sid,
+                        "timeframe": "HTF",
+                        "kind": "psychological_level",
+                        "price": val,
+                        "description": f"机构整数心理关口 ({pl.label}) @ {val}",
+                    }
+                )
+                psych_out.append({"price": val, "label": pl.label, "structureId": sid})
+
+    return {
+        "ok": True,
+        "symbol": getattr(ctx, "symbol", ""),
+        "currentPrice": round(current_price, 5) if current_price else 0.0,
+        "timeframes": by_tf,
+        "psychologicalLevels": psych_out,
+        "_register_structures": structures,
+    }
+
+
+# ---------------------------------------------------------------- 内置工具 8: scan_quant_strategy_signals
+
+
+def _scan_quant_signals_handler(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
+    include_logs = bool(args.get("include_logs", True))
+    current_price = _ctx_current_price(ctx)
+    bars_input: dict[str, list[dict[str, Any]]] = {}
+    for tf in ("H4", "H1", "M30", "M15"):
+        tf_bars = _ctx_bars(ctx, tf)
+        if tf_bars:
+            bars_input[tf] = tf_bars[-250:]
+
+    if not bars_input or current_price <= 0:
+        return {
+            "ok": False,
+            "symbol": getattr(ctx, "symbol", ""),
+            "error": "Insufficient multi-timeframe bars or current price for quant strategy engine.",
+        }
+
+    decision = analyze_quant_engine(
+        {
+            "accountId": getattr(ctx, "account_id", ""),
+            "symbol": getattr(ctx, "symbol", ""),
+            "price": current_price,
+            "bars": bars_input,
+        }
+    )
+    logs = decision.get("logs") or []
+    return {
+        "ok": True,
+        "symbol": getattr(ctx, "symbol", ""),
+        "currentPrice": round(current_price, 5),
+        "decision": decision.get("decision", "no_signal"),
+        "topSignal": decision.get("signal"),
+        "diagnosticLogs": logs[-20:] if include_logs else [],
+        "canProduceLiveCommands": False,
+    }
+
+
+# ---------------------------------------------------------------- 内置工具 9: diagnose_open_positions
+
+
+def _enrich_h1_for_position_mgr(raw_bars: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], float, float]:
+    sliced = raw_bars[-80:]
+    valid: list[dict[str, Any]] = []
+    for b in sliced:
+        o = _safe_float(b.get("open"))
+        h = _safe_float(b.get("high"))
+        lo = _safe_float(b.get("low"))
+        c = _safe_float(b.get("close"))
+        if h > 0 and lo > 0 and c > 0:
+            valid.append(
+                {
+                    "time": str(b.get("time", b.get("bar_time", ""))),
+                    "open": o or c,
+                    "high": h,
+                    "low": lo,
+                    "close": c,
+                }
+            )
+    if len(valid) < 15:
+        return valid, 0.0, 0.0
+
+    highs = [b["high"] for b in valid]
+    lows = [b["low"] for b in valid]
+    closes = [b["close"] for b in valid]
+    atr_s = calc_atr(highs, lows, closes, 14)
+    rsi_s = calc_rsi(closes, 14)
+    macd_h = calc_macd(closes)["histogram"]
+    adx_s = calc_adx(highs, lows, closes, 14)
+    ema20_s = calc_ema(closes, 20)
+    ema50_s = calc_ema(closes, 50)
+
+    atr_vals: list[float] = []
+    for i, row in enumerate(valid):
+        if i < len(atr_s) and math.isfinite(atr_s[i]) and atr_s[i] > 0:
+            row["atr"] = atr_s[i]
+            atr_vals.append(atr_s[i])
+        if i < len(rsi_s) and math.isfinite(rsi_s[i]):
+            row["rsi"] = rsi_s[i]
+        if i < len(macd_h) and math.isfinite(macd_h[i]):
+            row["macdHist"] = macd_h[i]
+        if i < len(adx_s) and math.isfinite(adx_s[i]):
+            row["adx"] = adx_s[i]
+        if i < len(ema20_s) and math.isfinite(ema20_s[i]):
+            row["ema20"] = ema20_s[i]
+        if i < len(ema50_s) and math.isfinite(ema50_s[i]):
+            row["ema50"] = ema50_s[i]
+
+    latest_atr = atr_vals[-1] if atr_vals else 0.0
+    avg_atr = (sum(atr_vals[:-1]) / len(atr_vals[:-1])) if len(atr_vals) > 1 else latest_atr
+    return valid, latest_atr, avg_atr
+
+
+def _diagnose_open_positions_handler(ctx: Any, _args: dict[str, Any]) -> dict[str, Any]:
+    live = getattr(ctx, "live_state", None) or {}
+    open_ai = [p for p in (live.get("open_positions") or []) if p.get("is_ai")]
+    pending_ai = [p for p in (live.get("pending_orders") or []) if p.get("is_ai")]
+    if not open_ai and not pending_ai:
+        return {
+            "ok": True,
+            "symbol": getattr(ctx, "symbol", ""),
+            "hasAiExposure": False,
+            "openAiPositions": [],
+            "pendingAiTickets": [],
+            "technicalAdvisories": [],
+        }
+
+    current_price = _ctx_current_price(ctx)
+    enriched_h1, latest_atr, avg_atr = _enrich_h1_for_position_mgr(_ctx_bars(ctx, "H1"))
+
+    # 严格遵守“战略分析不考虑账户浮亏”：剥离金额浮盈亏字段，仅做纯价格结构与 ATR 距离技术诊断
+    sanitized_inputs: list[dict[str, Any]] = []
+    position_diagnostics: list[dict[str, Any]] = []
+    for pos in open_ai:
+        open_p = _safe_float(pos.get("open_price"))
+        sl_p = _safe_float(pos.get("sl"))
+        tp_p = _safe_float(pos.get("tp"))
+        pos_type = str(pos.get("type", "")).upper()
+        side = "BUY" if "BUY" in pos_type else "SELL"
+        move_atr = 0.0
+        if latest_atr > 0 and open_p > 0 and current_price > 0:
+            raw_move = (current_price - open_p) if side == "BUY" else (open_p - current_price)
+            move_atr = round(raw_move / latest_atr, 2)
+        sanitized_inputs.append(
+            {
+                "ticket": int(pos.get("ticket", 0) or 0),
+                "type": side,
+                "order_class": "market",
+                "lots": _safe_float(pos.get("lots")) or 0.01,
+                "open_price": open_p,
+                "sl": sl_p,
+                "tp": tp_p,
+                "profit": 0.0,
+                "strategy": "ai_signal",
+                "comment": str(pos.get("comment", "")),
+            }
+        )
+        position_diagnostics.append(
+            {
+                "ticket": int(pos.get("ticket", 0) or 0),
+                "side": side,
+                "openPrice": open_p,
+                "sl": sl_p,
+                "tp": tp_p,
+                "isBreakeven": bool(pos.get("is_breakeven", False)),
+                "priceMoveInH1Atr": move_atr,
+            }
+        )
+
+    for pend in pending_ai:
+        sanitized_inputs.append(
+            {
+                "ticket": int(pend.get("ticket", 0) or 0),
+                "type": str(pend.get("type", "")).upper(),
+                "order_class": "pending",
+                "lots": _safe_float(pend.get("lots")) or 0.01,
+                "open_price": _safe_float(pend.get("open_price")),
+                "sl": _safe_float(pend.get("sl")),
+                "tp": _safe_float(pend.get("tp")),
+                "profit": 0.0,
+                "strategy": "ai_signal",
+            }
+        )
+
+    mgr_out = evaluate_position_manager_commands(
+        {
+            "positions": sanitized_inputs,
+            "h1Bars": enriched_h1,
+            "currentAtr": latest_atr,
+            "avgAtr": avg_atr,
+            "currentPrice": current_price,
+        }
+    )
+    advisories = [
+        adv
+        for adv in (mgr_out.get("advisories") or [])
+        if "adverse_group_exit" not in str(adv.get("reason", ""))
+    ]
+    return {
+        "ok": True,
+        "symbol": getattr(ctx, "symbol", ""),
+        "hasAiExposure": True,
+        "currentPrice": round(current_price, 5) if current_price else 0.0,
+        "h1Atr": round(latest_atr, 5) if latest_atr else 0.0,
+        "openAiPositions": position_diagnostics,
+        "pendingAiTickets": [int(p.get("ticket", 0) or 0) for p in pending_ai],
+        "technicalAdvisories": advisories,
+        "canProduceLiveCommands": False,
+    }
+
+
+# ---------------------------------------------------------------- 内置工具 10: preview_plan_validation
+
+
+def _compute_rr_metrics(
+    bias: str,
+    zone_low: float,
+    zone_high: float,
+    sl: float,
+    tp1: float,
+    tp2: float,
+) -> dict[str, Any]:
+    if bias not in ("buy", "sell") or min(zone_low, zone_high, sl, tp1, tp2) <= 0 or zone_low > zone_high:
+        return {}
+    mid = (zone_low + zone_high) / 2.0
+    if bias == "buy":
+        mid_risk = mid - sl
+        worst_risk = zone_high - sl
+        mid_rr = (
+            {"tp1": round((tp1 - mid) / mid_risk, 3), "tp2": round((tp2 - mid) / mid_risk, 3)}
+            if mid_risk > 0
+            else None
+        )
+        worst_rr = (
+            {
+                "tp1": round((tp1 - zone_high) / worst_risk, 3),
+                "tp2": round((tp2 - zone_high) / worst_risk, 3),
+            }
+            if worst_risk > 0
+            else None
+        )
+        max_valid_high = round(min((tp1 + sl) / 2.0, (tp2 + 1.5 * sl) / 2.5), 5)
+        return {
+            "midpointRr": mid_rr,
+            "worstEdgeRr": worst_rr,
+            "maxValidEntryZoneHigh": max_valid_high,
+        }
+
+    mid_risk = sl - mid
+    worst_risk = sl - zone_low
+    mid_rr = (
+        {"tp1": round((mid - tp1) / mid_risk, 3), "tp2": round((mid - tp2) / mid_risk, 3)}
+        if mid_risk > 0
+        else None
+    )
+    worst_rr = (
+        {
+            "tp1": round((zone_low - tp1) / worst_risk, 3),
+            "tp2": round((zone_low - tp2) / worst_risk, 3),
+        }
+        if worst_risk > 0
+        else None
+    )
+    min_valid_low = round(max((tp1 + sl) / 2.0, (tp2 + 1.5 * sl) / 2.5), 5)
+    return {
+        "midpointRr": mid_rr,
+        "worstEdgeRr": worst_rr,
+        "minValidEntryZoneLow": min_valid_low,
+    }
+
+
+def _preview_plan_validation_handler(ctx: Any, args: dict[str, Any]) -> dict[str, Any]:
+    bias = str(args.get("bias") or "").strip().lower()
+    zone_low = _safe_float(args.get("entry_zone_low"))
+    zone_high = _safe_float(args.get("entry_zone_high"))
+    sl = _safe_float(args.get("stop_loss"))
+    tp1 = _safe_float(args.get("take_profit_1"))
+    tp2 = _safe_float(args.get("take_profit_2"))
+    inv = _safe_float(args.get("invalidation_price"))
+
+    proposal: dict[str, Any] = {
+        "bias": bias,
+        "entry_zone_low": zone_low,
+        "entry_zone_high": zone_high,
+        "stop_loss": sl,
+        "take_profit_1": tp1,
+        "take_profit_2": tp2,
+        "invalidation_price": inv if inv > 0 else None,
+        "sl_basis": args.get("sl_basis"),
+        "tp_basis": args.get("tp_basis"),
+    }
+    candidates: list[dict[str, Any]] = getattr(ctx, "candidate_structures", [])
+    val_result = validate_strategy_plan(
+        proposal,
+        candidate_structures=candidates,
+        strict_structure=bool(candidates),
+    )
+
+    symbol = str(getattr(ctx, "symbol", "") or "XAUUSD")
+    profile = get_symbol_profile(symbol)
+    current_price = _ctx_current_price(ctx)
+    price_warnings: list[str] = []
+    if current_price > 0 and not validate_price_matches_asset_class(current_price, profile):
+        price_warnings.append("current_price_outside_asset_class_hint")
+    if bias in ("buy", "sell") and current_price > 0:
+        for field_name, val in (
+            ("entry_zone_low", zone_low),
+            ("entry_zone_high", zone_high),
+            ("stop_loss", sl),
+            ("take_profit_1", tp1),
+            ("take_profit_2", tp2),
+        ):
+            if val > 0 and not validate_price_range(val, current_price, profile, field_name):
+                price_warnings.append(f"{field_name}_outside_50pct_of_current_price")
+
+    sp = getattr(ctx, "specialist_payload", None)
+    market_ctx = getattr(ctx, "market_context", None) or {}
+    live_map = getattr(ctx, "live_state", {}) or {}
+    evidence_input = (
+        sp
+        if isinstance(sp, dict) and sp.get("indicators")
+        else {
+            "indicators": market_ctx.get("indicators", {}),
+            "bars": getattr(ctx, "bars_by_tf", {}),
+            "market": live_map.get("tick", {}),
+            "market_status": live_map.get("account", {}),
+        }
+    )
+    ledger = compute_evidence_support(evidence_input, symbol=symbol)
+    groups = ledger.get("groups") or {}
+    bull_sum = sum(
+        float(c.get("support", 0) or 0)
+        for g in groups.values()
+        for c in (g.get("contributions") or [])
+        if c.get("direction") == "bullish"
+    )
+    bear_sum = sum(
+        float(c.get("support", 0) or 0)
+        for g in groups.values()
+        for c in (g.get("contributions") or [])
+        if c.get("direction") == "bearish"
+    )
+
+    return {
+        "ok": True,
+        "wouldPass": bool(val_result["passed"]) and not price_warnings,
+        "validationError": val_result.get("error"),
+        "priceWarnings": price_warnings,
+        "rrMetrics": _compute_rr_metrics(bias, zone_low, zone_high, sl, tp1, tp2),
+        "registeredStructureCount": len(candidates),
+        "evidenceSupport": {
+            "totalScore": ledger.get("total", 0.0),
+            "bullishSupport": round(bull_sum, 4),
+            "bearishSupport": round(bear_sum, 4),
+            "groupScores": {k: v.get("score", 0.0) for k, v in groups.items()},
+            "warnings": ledger.get("warnings", []),
+        },
+    }
+
+
 def create_default_strategy_tool_registry(
     skill_registry: StrategySkillRegistry,
 ) -> StrategyToolRegistry:
-    """装配默认 ReAct 策略工具箱（load_skill + 谐波 + SMC + 缠论/波浪）。"""
+    """装配默认 ReAct 策略工具箱（load_skill + 谐波 + 阶梯闯关 + SMC + 缠论/波浪）。"""
     registry = StrategyToolRegistry()
     registry.register(
         StrategyToolSpec(
@@ -720,9 +1640,9 @@ def create_default_strategy_tool_registry(
         StrategyToolSpec(
             name="scan_harmonic_patterns",
             description=(
-                "Scan completed and forming (X-A-B-C -> projected D/PRZ) harmonic patterns "
-                "(Bat, Gartley, Butterfly, Crab, Deep Crab, Shark, AB=CD) across requested timeframes "
-                "and register their PRZ/SL/TP/watershed structure IDs for plan submission."
+                "Scan 11 completed and forming harmonic patterns (Gartley, Bat, Alt Bat, Butterfly, Crab, "
+                "Deep Crab, Shark, Cypher, 5-0, Three Drives, AB=CD) across requested timeframes and "
+                "register their PRZ/SL/TP/watershed structure IDs for plan submission."
             ),
             parameters={
                 "type": "object",
@@ -798,6 +1718,163 @@ def create_default_strategy_tool_registry(
             },
             handler=_scan_chanlun_wave_handler,
             max_calls_per_run=2,
+        )
+    )
+    registry.register(
+        StrategyToolSpec(
+            name="scan_step_ladder",
+            description=(
+                "Compute local EA multi-resolution Volume Profile (POC, 70% VAH/VAL, HVN clusters, LVN vacuum zones) "
+                "and bidirectional 3-step conditional ladders (gatePrice -> target zone, N-wave/Wave-1 "
+                "Fibonacci extensions, Wave-4 pullback alert zone, full target zone) with registered structure IDs."
+            ),
+            parameters={
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "swing_timeframe": {
+                        "type": "string",
+                        "enum": ["H1", "H4"],
+                        "description": "Primary swing timeframe for wave & macro volume profile (default: 'H1').",
+                    },
+                    "tactical_timeframe": {
+                        "type": "string",
+                        "enum": ["M5", "M15", "M30"],
+                        "description": "Fine EA bar timeframe for near-term 4-day volume profile (default: 'M15').",
+                    },
+                },
+            },
+            handler=_scan_step_ladder_handler,
+            max_calls_per_run=2,
+        )
+    )
+    registry.register(
+        StrategyToolSpec(
+            name="scan_price_action_patterns",
+            description=(
+                "Scan regression trendline chart patterns (channels, rising/falling wedges, symmetrical/ascending/"
+                "descending triangles) and 10 multi-bar candlestick reversal/continuation patterns, registering "
+                "projected upper/lower trendline and breakout structure IDs."
+            ),
+            parameters={
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "timeframes": {
+                        "type": "array",
+                        "items": {"type": "string", "enum": ["D1", "H4", "H1", "M30", "M15"]},
+                        "description": "Timeframes to scan (default: ['H4', 'H1', 'M30']).",
+                    },
+                    "lookback": {
+                        "type": "integer",
+                        "description": "Regression window in bars between 20 and 120 (default: 50).",
+                    },
+                },
+            },
+            handler=_scan_price_action_handler,
+            max_calls_per_run=2,
+        )
+    )
+    registry.register(
+        StrategyToolSpec(
+            name="scan_divergence_and_fibonacci",
+            description=(
+                "Scan multi-timeframe RSI & MACD divergences, Stochastic extreme crossovers, classic Pivot Points, "
+                "institutional psychological round levels, and swing Fibonacci retracements (0.382-0.786) & "
+                "extensions (1.272/1.618/2.0/2.618), registering all levels as candidate structure IDs."
+            ),
+            parameters={
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "timeframes": {
+                        "type": "array",
+                        "items": {"type": "string", "enum": ["D1", "H4", "H1", "M30"]},
+                        "description": "Timeframes to scan (default: ['H4', 'H1', 'M30']).",
+                    },
+                    "swing_lookback": {
+                        "type": "integer",
+                        "description": "Swing window in bars between 20 and 150 (default: 60).",
+                    },
+                },
+            },
+            handler=_scan_divergence_fib_handler,
+            max_calls_per_run=2,
+        )
+    )
+    registry.register(
+        StrategyToolSpec(
+            name="scan_quant_strategy_signals",
+            description=(
+                "Run the deterministic multi-strategy quant engine (Pullback EMA+Fib, Breakout-Retest, Divergence, "
+                "Bollinger two-step Breakout-Pyramid, SMC/Harmonic confluence score 0-10) in read-only mode."
+            ),
+            parameters={
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "include_logs": {
+                        "type": "boolean",
+                        "description": "Include per-strategy filter diagnostic logs (default: true).",
+                    },
+                },
+            },
+            handler=_scan_quant_signals_handler,
+            max_calls_per_run=1,
+        )
+    )
+    registry.register(
+        StrategyToolSpec(
+            name="diagnose_open_positions",
+            description=(
+                "Read-only technical diagnosis of active AI positions and pending tickets (breakeven eligibility, "
+                "L1/L2 ATR profit-lock stage, momentum exhaustion, trend reversal, time decay) ignoring account "
+                "floating PnL. Useful when deciding whether to keep or invalidate an active plan."
+            ),
+            parameters={
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {},
+            },
+            handler=_diagnose_open_positions_handler,
+            max_calls_per_run=1,
+        )
+    )
+    registry.register(
+        StrategyToolSpec(
+            name="preview_plan_validation",
+            description=(
+                "Dry-run a candidate buy/sell strategy plan before calling submit_strategy_plan: verifies structure "
+                "ID references, geometry, exact midpoint & worst-edge R:R (with max/min valid entry zone bounds), "
+                "and returns the deterministic 5-dimension evidence support ledger."
+            ),
+            parameters={
+                "type": "object",
+                "additionalProperties": False,
+                "required": [
+                    "bias",
+                    "entry_zone_low",
+                    "entry_zone_high",
+                    "stop_loss",
+                    "take_profit_1",
+                    "take_profit_2",
+                    "sl_basis",
+                    "tp_basis",
+                ],
+                "properties": {
+                    "bias": {"type": "string", "enum": ["buy", "sell", "hold"]},
+                    "entry_zone_low": {"type": "number"},
+                    "entry_zone_high": {"type": "number"},
+                    "stop_loss": {"type": "number"},
+                    "take_profit_1": {"type": "number"},
+                    "take_profit_2": {"type": "number"},
+                    "invalidation_price": {"type": "number"},
+                    "sl_basis": {"type": "string"},
+                    "tp_basis": {"type": "string"},
+                },
+            },
+            handler=_preview_plan_validation_handler,
+            max_calls_per_run=3,
         )
     )
     return registry

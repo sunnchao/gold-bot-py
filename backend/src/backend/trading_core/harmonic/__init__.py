@@ -9,6 +9,7 @@ from backend.trading_core.harmonic.detector import (
     build_context,
     detect_forming_patterns,
     detect_patterns,
+    detect_zigzag_completed_patterns,
 )
 
 __all__ = [
@@ -18,4 +19,5 @@ __all__ = [
     "build_context",
     "detect_forming_patterns",
     "detect_patterns",
+    "detect_zigzag_completed_patterns",
 ]

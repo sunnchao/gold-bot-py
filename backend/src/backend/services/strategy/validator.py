@@ -128,6 +128,22 @@ def _check_geometry(plan: dict[str, Any], *, bias: str, strict_structure: bool) 
             return "SELL 剧本必须提供正值 invalidation_price"
         if inv > 0 and inv < zone_high:
             return f"SELL 剧本 invalidation_price ({inv}) 必须 ≥ 入场区上沿 ({zone_high})"
+
+    gate_mode_raw = plan.get("gate_trigger_mode")
+    if gate_mode_raw is not None and str(gate_mode_raw).strip():
+        gate_mode = str(gate_mode_raw).strip().lower()
+        if gate_mode not in ("touch", "close_beyond"):
+            return f"gate_trigger_mode 非法 ({gate_mode_raw!r})，仅允许 'touch' 或 'close_beyond'"
+
+    gate_raw = plan.get("gate_trigger_price")
+    if gate_raw is not None:
+        gate = _to_float(gate_raw)
+        if gate <= 0:
+            return "gate_trigger_price 若提供则必须为正数"
+        if bias == "buy" and not (sl < gate < tp1):
+            return f"BUY 剧本 gate_trigger_price ({gate}) 必须位于 SL ({sl}) 与 TP1 ({tp1}) 之间"
+        if bias == "sell" and not (tp1 < gate < sl):
+            return f"SELL 剧本 gate_trigger_price ({gate}) 必须位于 TP1 ({tp1}) 与 SL ({sl}) 之间"
     return None
 
 

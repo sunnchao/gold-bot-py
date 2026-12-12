@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import time
+from pathlib import Path
 from typing import Any
 
 from backend.agents.agents._support import get_symbol_profile
@@ -25,8 +26,96 @@ from backend.persistence.strategy_support import broker_clock_offset_seconds
 from backend.services.patrol.reconcile import parse_split_tickets
 from backend.services.strategy.htf_cache import load_bars_ascending
 from backend.services.strategy.plan_cache import StrategyPlanStateManager
+from backend.services.strategy.skills_registry import parse_skill_markdown
+from backend.trading_core.indicators.candlestick import (
+    detect_all_candlestick_patterns,
+    is_bearish,
+    is_bullish,
+)
 
-__all__ = ["PATROL_ACTION_SCHEMA", "PatrolPipeline"]
+__all__ = [
+    "PATROL_ACTION_SCHEMA",
+    "PatrolPipeline",
+    "extract_patrol_candlestick_signals",
+    "load_patrol_tactical_prompt",
+]
+
+_DEFAULT_PATROL_SKILL_PATH = (
+    Path(__file__).resolve().parent / "skills" / "tactical-execution" / "SKILL.md"
+)
+_FALLBACK_PATROL_PROMPT = (
+    "你是多品种（贵金属/外汇/股指/大宗商品）巡检层战术执行官。只能基于当前剧本方向、入场区、"
+    "触发条件（plan.conditions）和近期 K 线形态，决定 HOLD、MARKET_ORDER、PENDING_ORDER 或 "
+    "CANCEL_PENDING。若 plan.conditions 要求收线企稳或拒绝假突破而当前 K 线未满足，必须输出 HOLD。"
+    "严禁自行计算或推测风控点位。"
+)
+
+
+def load_patrol_tactical_prompt(extra_dir: Path | str | None = None) -> str:
+    """热加载巡检层战术执行 SKILL.md（支持 GB_PATROL_SKILLS_DIR 外部覆盖）。"""
+    env_dir = (os.environ.get("GB_PATROL_SKILLS_DIR") or "").strip()
+    override_root = Path(extra_dir) if extra_dir is not None else (Path(env_dir) if env_dir else None)
+    candidates: list[Path] = []
+    if override_root is not None:
+        candidates.append(override_root / "tactical-execution" / "SKILL.md")
+    candidates.append(_DEFAULT_PATROL_SKILL_PATH)
+    for skill_path in candidates:
+        if not skill_path.is_file():
+            continue
+        try:
+            raw = skill_path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        skill = parse_skill_markdown(
+            raw, fallback_name="tactical-execution", source_path=str(skill_path)
+        )
+        if skill.enabled and skill.body:
+            return skill.body
+    return _FALLBACK_PATROL_PROMPT
+
+
+def extract_patrol_candlestick_signals(recent_bars: list[dict[str, Any]]) -> dict[str, Any]:
+    """对巡检近期 K 线预提取确定性反转/延续形态（末根与前一根），消除快模型裸读数字幻觉。"""
+    valid: list[dict[str, float]] = []
+    for bar in recent_bars:
+        if not isinstance(bar, dict):
+            continue
+        try:
+            o = float(bar.get("open", 0) or 0)
+            h = float(bar.get("high", 0) or 0)
+            lo = float(bar.get("low", 0) or 0)
+            c = float(bar.get("close", 0) or 0)
+        except (TypeError, ValueError):
+            continue
+        if h > 0 and lo > 0 and c > 0:
+            valid.append({"open": o or c, "high": h, "low": lo, "close": c})
+
+    def _tag(signals: list[str]) -> list[dict[str, str]]:
+        return [
+            {
+                "pattern": sig,
+                "bias": "bullish" if is_bullish(sig) else ("bearish" if is_bearish(sig) else "neutral"),
+            }
+            for sig in signals
+        ]
+
+    window = valid[-10:]
+    avg_range = (sum(b["high"] - b["low"] for b in window) / len(window)) if window else 0.0
+    candle_bars = [{**b, "atr": avg_range} for b in window]
+    latest = (
+        detect_all_candlestick_patterns(candle_bars, len(candle_bars) - 1)
+        if len(candle_bars) >= 2
+        else []
+    )
+    previous = (
+        detect_all_candlestick_patterns(candle_bars, len(candle_bars) - 2)
+        if len(candle_bars) >= 3
+        else []
+    )
+    return {
+        "latest_bar": _tag(latest),
+        "previous_bar": _tag(previous),
+    }
 
 _logger = logging.getLogger("goldbot.patrol")
 
@@ -90,7 +179,7 @@ def _env_float(name: str, default: float) -> float:
 
 
 def _resolve_adaptive_zone_buffer(symbol: str, base_buf: float) -> float:
-    """按品种量级自适应巡检近区缓冲区（黄金沿用 base_buf；指数放大；白银/外汇按 H1 波动收敛）。"""
+    """按品种量级自适应巡检近区缓冲区（兼容跨平台黄金、股指、5 位外汇直盘、日元交叉盘、白银与原油）。"""
     if base_buf <= 0:
         return 0.0
     profile = get_symbol_profile(symbol)
@@ -105,6 +194,14 @@ def _resolve_adaptive_zone_buffer(symbol: str, base_buf: float) -> float:
     if 0 < h1_max < base_buf:
         return h1_max
     return base_buf
+
+
+def _symbol_price_precision(symbol: str) -> int:
+    try:
+        prec = int(get_symbol_profile(symbol).get("price_precision") or 2)
+        return max(0, min(6, prec))
+    except (TypeError, ValueError):
+        return 2
 
 
 def _is_ai_position(position: dict[str, Any]) -> bool:
@@ -144,6 +241,64 @@ def _decode_json_dict(raw: Any) -> dict[str, Any]:
         except (TypeError, ValueError):
             return {}
     return {}
+
+
+def _bar_epoch_seconds(bar: dict[str, Any]) -> int | None:
+    raw = bar.get("time", bar.get("bar_time"))
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        val = int(raw)
+        return val if val > 0 else None
+    text = str(raw).strip()
+    if text.isdigit():
+        val = int(text)
+        return val if val > 0 else None
+    ms = timestamp_millis(text)
+    return int(ms // 1000) if ms is not None and ms > 0 else None
+
+
+def _is_gate_trigger_reached(
+    *,
+    bias: str,
+    gate_price: float,
+    gate_mode: str,
+    current_price: float,
+    closed_bar_close: float,
+    recent_bars: list[dict[str, Any]] | None,
+    plan_bar_time: int,
+) -> bool:
+    """纯代码判定前置闯关门禁（摸到 touch 或收线越过 close_beyond）是否已满足。"""
+    post_bars: list[dict[str, Any]] = []
+    for bar in recent_bars or []:
+        if not isinstance(bar, dict):
+            continue
+        b_sec = _bar_epoch_seconds(bar)
+        if plan_bar_time > 0 and b_sec is not None and b_sec < plan_bar_time:
+            continue
+        post_bars.append(bar)
+
+    mode = gate_mode.strip().lower()
+    if bias == "buy":
+        if mode == "close_beyond":
+            return (closed_bar_close >= gate_price) or any(
+                float(b.get("close", 0) or 0) >= gate_price for b in post_bars
+            )
+        return (
+            (current_price >= gate_price)
+            or (closed_bar_close >= gate_price)
+            or any(float(b.get("high", 0) or 0) >= gate_price for b in post_bars)
+        )
+
+    if mode == "close_beyond":
+        return (0 < closed_bar_close <= gate_price) or any(
+            0 < float(b.get("close", 0) or 0) <= gate_price for b in post_bars
+        )
+    return (
+        (0 < current_price <= gate_price)
+        or (0 < closed_bar_close <= gate_price)
+        or any(0 < float(b.get("low", 0) or 0) <= gate_price for b in post_bars)
+    )
 
 
 class PatrolPipeline:
@@ -229,6 +384,7 @@ class PatrolPipeline:
         pending_tickets = pending_tickets or []
         sym_upper = symbol.strip().upper()
         acct_upper = account_id.strip().upper()
+        p_dec = _symbol_price_precision(sym_upper)
 
         # ── 步骤 1：读单活剧本（先检查刷新屏障态） ────────────────────────────
         refreshing = await self._state_manager.is_refreshing(account_id, sym_upper)
@@ -471,7 +627,49 @@ class PatrolPipeline:
                     details={"ticket": pos.get("ticket"), "open_price": pos_open},
                 )
 
-        # ── 步骤 4：严格近区预筛（0 token 直接退出） ─────────────────────────────
+        # ── 步骤 4：前置闯关门禁 + 严格近区预筛（0 token 直接退出） ───────────────────
+        gate_price = float(plan_payload.get("gate_trigger_price") or 0)
+        gate_mode = str(plan_payload.get("gate_trigger_mode") or "touch").strip().lower()
+        gate_triggered = bool(plan_payload.get("gate_triggered", False))
+        if gate_price > 0 and not gate_triggered:
+            plan_bar_sec = int(plan.get("bar_time") or 0)
+            reached = _is_gate_trigger_reached(
+                bias=bias,
+                gate_price=gate_price,
+                gate_mode=gate_mode,
+                current_price=current_price,
+                closed_bar_close=closed_bar_close,
+                recent_bars=recent_bars,
+                plan_bar_time=plan_bar_sec,
+            )
+            if not reached:
+                return await self._log_patrol(
+                    account_id=acct_upper,
+                    symbol=sym_upper,
+                    plan_id=plan_id,
+                    timeframe=timeframe,
+                    bar_time=bar_time,
+                    action_taken="awaiting_gate_trigger",
+                    summary=(
+                        f"尚未触达前置闯关门禁 {gate_price:.{p_dec}f} (mode={gate_mode}, "
+                        f"现价 {current_price:.{p_dec}f}, 收盘 {closed_bar_close:.{p_dec}f})，0 token 等待闯关确认"
+                    ),
+                    details={
+                        "gate_trigger_price": gate_price,
+                        "gate_trigger_mode": gate_mode,
+                        "current_price": current_price,
+                        "closed_bar_close": closed_bar_close,
+                    },
+                )
+            plan_payload = {
+                **plan_payload,
+                "gate_triggered": True,
+                "gate_triggered_bar_time": str(bar_time),
+            }
+            plan = {**plan, "plan_payload_json": plan_payload}
+            await self._store.save_strategy_plan(plan)
+            await self._state_manager.sync_plan(plan)
+
         prefilter_enabled = _env_bool(
             "GB_PATROL_PREFILTER_ENABLED", True, fallback_name="GB_M5_PREFILTER_ENABLED"
         )
@@ -489,7 +687,7 @@ class PatrolPipeline:
                 bar_time=bar_time,
                 action_taken="out_of_zone",
                 summary=(
-                    f"现价 {current_price:.2f} 不在入场区 [{zone_low:.2f}, {zone_high:.2f}]±{buf:g}，"
+                    f"现价 {current_price:.{p_dec}f} 不在入场区 [{zone_low:.{p_dec}f}, {zone_high:.{p_dec}f}]±{buf:g}，"
                     "0 token 退出"
                 ),
                 details={"current_price": current_price, "zone_low": zone_low, "zone_high": zone_high, "buffer": buf},
@@ -517,7 +715,7 @@ class PatrolPipeline:
                 timeframe=timeframe,
                 bar_time=bar_time,
                 action_taken="HOLD",
-                summary=f"AI 战术决策 HOLD（现价 {current_price:.2f}）",
+                summary=f"AI 战术决策 HOLD（现价 {current_price:.{p_dec}f}）",
                 details={"reason": ai_result.get("reason")},
             )
 
@@ -749,7 +947,7 @@ class PatrolPipeline:
                 "event_type": "patrol_entry",
                 "summary": (
                     f"{timeframe} 巡检触发 {cmd_order_type} {bias.upper()} "
-                    f"entry={entry_ref:.2f} SL={sl:.2f} TP1={tp1:.2f} TP2={tp2:.2f}"
+                    f"entry={entry_ref:.{p_dec}f} SL={sl:.{p_dec}f} TP1={tp1:.{p_dec}f} TP2={tp2:.{p_dec}f}"
                 ),
             }
         )
@@ -762,8 +960,8 @@ class PatrolPipeline:
             bar_time=bar_time,
             action_taken=f"dispatched_{cmd_order_type.lower()}",
             summary=(
-                f"巡检下发 {cmd_order_type} {bias.upper()} entry={entry_ref:.2f} "
-                f"SL={sl:.2f} TP1={tp1:.2f} TP2={tp2:.2f}"
+                f"巡检下发 {cmd_order_type} {bias.upper()} entry={entry_ref:.{p_dec}f} "
+                f"SL={sl:.{p_dec}f} TP1={tp1:.{p_dec}f} TP2={tp2:.{p_dec}f}"
             ),
             details={
                 "command_id": order_cmd["command_id"],
@@ -920,25 +1118,37 @@ class PatrolPipeline:
             }
             for b in recent_bars[-12:]
         ]
+        plan_payload = _decode_json_dict(plan.get("plan_payload_json"))
+        plan_ctx: dict[str, Any] = {
+            "bias": plan.get("bias"),
+            "entry_zone_low": plan.get("entry_zone_low"),
+            "entry_zone_high": plan.get("entry_zone_high"),
+            "allowed_order_types": _decode_json_list(plan.get("allowed_order_types")),
+            "confidence": plan.get("confidence"),
+        }
+        conditions_text = str(plan_payload.get("conditions") or "").strip()
+        summary_text = str(plan_payload.get("summary") or "").strip()
+        if conditions_text:
+            plan_ctx["conditions"] = conditions_text
+        if summary_text:
+            plan_ctx["summary"] = summary_text
+        if plan_payload.get("gate_trigger_price"):
+            plan_ctx["gate_trigger_price"] = float(plan_payload["gate_trigger_price"])
+            plan_ctx["gate_trigger_mode"] = str(plan_payload.get("gate_trigger_mode") or "touch")
+            plan_ctx["gate_triggered"] = bool(plan_payload.get("gate_triggered", False))
+
         context = {
+            "symbol": plan.get("symbol") or "",
             "timeframe": timeframe,
-            "plan": {
-                "bias": plan.get("bias"),
-                "entry_zone_low": plan.get("entry_zone_low"),
-                "entry_zone_high": plan.get("entry_zone_high"),
-                "allowed_order_types": _decode_json_list(plan.get("allowed_order_types")),
-                "confidence": plan.get("confidence"),
-            },
+            "plan": plan_ctx,
             "current_price": current_price,
             "spread": spread,
             "positions_count": len(positions),
             "pending_tickets": pending_tickets,
+            "candlestick_signals": extract_patrol_candlestick_signals(recent_bars),
             "recent_bars": compact_bars,
         }
-        system_prompt = (
-            "你是黄金/大宗商品巡检层战术执行官。只能基于当前剧本方向、入场区和近期 K 线形态，"
-            "决定 HOLD、MARKET_ORDER、PENDING_ORDER 或 CANCEL_PENDING。严禁自行计算或推测风控点位。"
-        )
+        system_prompt = load_patrol_tactical_prompt()
         opts = {
             "tools": [
                 {

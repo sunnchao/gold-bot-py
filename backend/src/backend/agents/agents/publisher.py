@@ -408,11 +408,15 @@ def build_feishu_card(account_id: str, symbol: str, result: JSONDict) -> JSONDic
         pattern_map = {
             "gartley": "Gartley 加特利",
             "bat": "Bat 蝙蝠",
+            "alt_bat": "Alternate Bat 变体蝙蝠",
             "butterfly": "Butterfly 蝴蝶",
             "crab": "Crab 螃蟹",
+            "deep_crab": "Deep Crab 深海螃蟹",
             "abcd": "AB=CD",
-            "cypher": "Cypher 密码",
+            "cypher": "Cypher 赛福",
             "shark": "Shark 鲨鱼",
+            "five_zero": "5-0 形态",
+            "three_drives": "Three Drives 三推浪",
             "none": "无形态",
         }
         dir_map = {"bullish": "🟢 看多", "bearish": "🔴 看空", "neutral": "⚪ 中性"}

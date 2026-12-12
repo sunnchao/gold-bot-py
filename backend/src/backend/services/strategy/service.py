@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -38,10 +39,16 @@ from backend.services.strategy.tool_registry import (
     create_default_strategy_tool_registry,
 )
 from backend.services.strategy.validator import validate_strategy_plan
+from backend.trading_core.indicators.index import atr as _compute_atr
+from backend.trading_core.riskgate.riskgate import (
+    evaluate_market_filters,
+    max_spread_for_market_filter,
+)
 
 __all__ = [
     "RunContext",
     "StrategicReviewService",
+    "build_market_regime_summary",
     "format_strategy_memory",
     "summarize_positions_and_pending",
 ]
@@ -116,6 +123,15 @@ def _summarize_active_plan(plan: EaRecord | None) -> dict[str, Any] | None:
         "expires_at_utc": expires_iso,
         "summary": str(payload.get("summary", "") or ""),
         "conditions": str(payload.get("conditions", "") or ""),
+        **(
+            {
+                "gate_trigger_price": float(payload["gate_trigger_price"]),
+                "gate_trigger_mode": str(payload.get("gate_trigger_mode") or "touch"),
+                "gate_triggered": bool(payload.get("gate_triggered", False)),
+            }
+            if payload.get("gate_trigger_price")
+            else {}
+        ),
     }
 
 
@@ -217,6 +233,117 @@ def summarize_positions_and_pending(
         "has_open_ai_positions": any(p["is_ai"] for p in open_positions),
         "all_ai_positions_breakeven": all_ai_breakeven,
         "inflight_commands": inflight_commands,
+    }
+
+
+def _enrich_bars_with_atr(raw_bars: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], float, float]:
+    """为缺失 atr 字段的 K 线补算 ATR(14)，返回 (带 atr 的 bars, 最新 ATR, 历史平均 ATR)。"""
+    if not raw_bars:
+        return [], 0.0, 0.0
+    sliced = raw_bars[-40:]
+    highs = [float(b.get("high", 0) or 0) for b in sliced]
+    lows = [float(b.get("low", 0) or 0) for b in sliced]
+    closes = [float(b.get("close", 0) or 0) for b in sliced]
+    computed = _compute_atr(highs, lows, closes, 14) if len(sliced) >= 15 else []
+    enriched: list[dict[str, Any]] = []
+    valid_vals: list[float] = []
+    for idx, bar in enumerate(sliced):
+        existing = bar.get("atr", bar.get("ATR"))
+        val = 0.0
+        if existing is not None:
+            try:
+                fval = float(existing)
+                if math.isfinite(fval) and fval > 0:
+                    val = fval
+            except (TypeError, ValueError):
+                val = 0.0
+        if val <= 0 and idx < len(computed) and math.isfinite(computed[idx]) and computed[idx] > 0:
+            val = float(computed[idx])
+        item = dict(bar)
+        if val > 0:
+            item["atr"] = val
+            valid_vals.append(val)
+        enriched.append(item)
+    latest_atr = valid_vals[-1] if valid_vals else 0.0
+    hist_vals = valid_vals[:-1]
+    avg_atr = (sum(hist_vals) / len(hist_vals)) if hist_vals else latest_atr
+    return enriched, latest_atr, avg_atr
+
+
+def build_market_regime_summary(
+    *,
+    symbol: str,
+    tick: dict[str, Any] | None,
+    heartbeat: dict[str, Any] | None,
+    bars_by_tf: dict[str, list[dict[str, Any]]] | None = None,
+    now_iso: str | None = None,
+) -> dict[str, Any]:
+    """汇总当前品种的时段窗口、流动性、点差成本比与波动率扩张状态。"""
+    tick_map = tick or {}
+    hb_map = heartbeat or {}
+    bars_map = bars_by_tf or {}
+    resolved_now = now_iso or datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    m30_enriched, m30_latest_atr, m30_avg_atr = _enrich_bars_with_atr(bars_map.get("M30") or [])
+    _, h1_latest_atr, _ = _enrich_bars_with_atr(bars_map.get("H1") or [])
+
+    market_open_raw = hb_map.get("market_open")
+    trade_allowed_raw = hb_map.get("is_trade_allowed")
+    last_tick_at = (
+        tick_map.get("updated_at")
+        or tick_map.get("time")
+        or hb_map.get("updated_at")
+        or resolved_now
+    )
+    spread = float(tick_map.get("spread", 0) or 0)
+    bid = float(tick_map.get("bid", 0) or 0)
+    ask = float(tick_map.get("ask", 0) or 0)
+
+    filters = evaluate_market_filters(
+        {
+            "now": resolved_now,
+            "symbol": symbol,
+            "runtime": {
+                "marketOpen": True if market_open_raw is None else bool(market_open_raw),
+                "isTradeAllowed": True if trade_allowed_raw is None else bool(trade_allowed_raw),
+                "lastTickAt": str(last_tick_at),
+            },
+            "state": {
+                "tick": {
+                    "symbol": symbol,
+                    "bid": bid if bid > 0 else 1.0,
+                    "ask": ask if ask > 0 else 1.0,
+                    "spread": spread,
+                    "maxSpread": tick_map.get("max_spread") or hb_map.get("max_spread"),
+                },
+                "bars": {"M30": m30_enriched},
+            },
+        }
+    )
+
+    spread_limit = float(
+        tick_map.get("max_spread")
+        or hb_map.get("max_spread")
+        or max_spread_for_market_filter(symbol)
+        or 0
+    )
+    spread_price = abs(ask - bid) if (ask > 0 and bid > 0) else 0.0
+    atr_ratio = (m30_latest_atr / m30_avg_atr) if (m30_latest_atr > 0 and m30_avg_atr > 0) else 1.0
+    spread_to_h1_atr_pct = (
+        round((spread_price / h1_latest_atr) * 100.0, 2)
+        if (spread_price > 0 and h1_latest_atr > 0)
+        else 0.0
+    )
+
+    return {
+        "blocked": bool(filters["blocked"]),
+        "blocking_reasons": [item["code"] for item in filters["blocking"]],
+        "warnings": [item["code"] for item in filters["warnings"]],
+        "spread": spread,
+        "spread_limit": round(spread_limit, 4) if spread_limit > 0 else 0.0,
+        "spread_ratio": round(spread / spread_limit, 3) if (spread > 0 and spread_limit > 0) else 0.0,
+        "spread_to_h1_atr_pct": spread_to_h1_atr_pct,
+        "m30_atr_expansion_ratio": round(atr_ratio, 2),
     }
 
 
@@ -567,18 +694,29 @@ class StrategicReviewService:
         full_bars_by_tf: dict[str, list[dict[str, Any]]] = {}
         bars_payload: dict[str, Any] = {}
         for tf in ("D1", "H4", "H1", "M30", "M15"):
-            tf_bars = await load_bars_ascending(self._store, account_id, sym_upper, tf, limit=300)
+            tf_bars = await load_bars_ascending(self._store, account_id, sym_upper, tf, limit=450)
             full_bars_by_tf[tf] = tf_bars
             bars_payload[tf] = tf_bars[-120:]
+        # 额外加载 EA M5 细粒度 K 线供 scan_step_ladder 筹码分布精算，不注入 specialist prompt 零额外 token
+        m5_bars = await load_bars_ascending(self._store, account_id, sym_upper, "M5", limit=600)
+        if m5_bars:
+            full_bars_by_tf["M5"] = m5_bars
 
         # 战略分析不考虑账户浮亏情况：以 balance 作为资金基准，避免账户浮亏导致误判回撤拒单
         balance = float(heartbeat.get("balance", 0) or 0)
         effective_capital = balance if balance > 0 else float(heartbeat.get("equity", 0) or 0)
         active_plan_summary = _summarize_active_plan(active_plan)
 
+        market_regime = build_market_regime_summary(
+            symbol=sym_upper,
+            tick=tick,
+            heartbeat=heartbeat,
+            bars_by_tf=full_bars_by_tf,
+        )
         live_state = {
             **live_summary,
             "active_plan": active_plan_summary,
+            "market_regime": market_regime,
             "account": {
                 "account_id": account_id,
                 "balance": balance,
@@ -665,7 +803,7 @@ class StrategicReviewService:
             f"{active_block}"
             f"{ctx.memory_prompt}\n"
             "要求：先调用 get_market_structure / get_live_state（及按需并行调用 3 专员工具与策略补充工具："
-            "load_skill / scan_harmonic_patterns / scan_smc_structure / scan_chanlun_wave），"
+            "load_skill / scan_harmonic_patterns / scan_step_ladder / scan_smc_structure / scan_chanlun_wave），"
             "战略分析与订单规划不需要考虑账户浮亏/净值回撤情况（仅基于市场结构、技术形态与盈亏比做决策），"
             "严格从候选结构槽位 ID（含策略工具自动注册的 registered_structure_ids）"
             "选取 SL/TP（禁用任何公式与 ATR/points），"
@@ -688,6 +826,8 @@ class StrategicReviewService:
             normalized.setdefault("invalidation_price", None)
             normalized.setdefault("sl_basis", "hold_no_setup")
             normalized.setdefault("tp_basis", "hold_no_setup")
+            normalized.pop("gate_trigger_price", None)
+            normalized.pop("gate_trigger_mode", None)
         else:
             default_orders = (
                 ["MARKET", "BUY_LIMIT", "BUY_STOP"]
@@ -696,6 +836,16 @@ class StrategicReviewService:
             )
             allowed = proposal.get("allowed_order_types") or default_orders
             normalized["allowed_order_types"] = list(allowed)
+            gate_raw = proposal.get("gate_trigger_price")
+            if gate_raw is not None and float(gate_raw or 0) > 0:
+                normalized["gate_trigger_price"] = float(gate_raw)
+                raw_mode = str(proposal.get("gate_trigger_mode") or "touch").strip().lower()
+                normalized["gate_trigger_mode"] = (
+                    raw_mode if raw_mode in ("touch", "close_beyond") else "touch"
+                )
+            else:
+                normalized.pop("gate_trigger_price", None)
+                normalized.pop("gate_trigger_mode", None)
         return normalized
 
     @staticmethod
@@ -713,7 +863,7 @@ class StrategicReviewService:
             trading_days=MAX_PLAN_TRADING_DAYS,
             utc_offset_seconds=utc_offset_seconds,
         )
-        payload = {
+        payload: dict[str, Any] = {
             "summary": approved.get("summary", ""),
             "conditions": approved.get("conditions", ""),
             "ea_symbol": ctx.ea_symbol,
@@ -721,6 +871,11 @@ class StrategicReviewService:
             "skills_used": list(ctx.loaded_skills),
             "strategy_tools_used": list(ctx.tool_trace),
         }
+        gate_price = float(approved.get("gate_trigger_price") or 0)
+        if bias in ("buy", "sell") and gate_price > 0:
+            payload["gate_trigger_price"] = gate_price
+            payload["gate_trigger_mode"] = str(approved.get("gate_trigger_mode") or "touch")
+            payload["gate_triggered"] = False
         return {
             "plan_id": plan_id,
             "account_id": ctx.account_id.strip().upper(),
