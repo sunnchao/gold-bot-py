@@ -155,6 +155,170 @@ export type AuditResponse = {
   events: DashboardEvent[]
 }
 
+export type AgentPlanSummary = {
+  plan_id: string
+  timeframe: string
+  bias: 'buy' | 'sell' | 'hold' | string
+  confidence: number
+  entry_zone_low: number
+  entry_zone_high: number
+  allowed_order_types: string[]
+  stop_loss: number | null
+  take_profit_1: number | null
+  take_profit_2: number | null
+  invalidation_price: number | null
+  sl_basis: string
+  tp_basis: string
+  orders_placed: number
+  max_orders: number
+  active_tickets: number[]
+  created_at: string
+  expires_at: number
+  expires_at_utc: string
+  summary: string
+  conditions: string
+  gate_trigger_price?: number
+  gate_trigger_mode?: string
+  gate_triggered?: boolean
+  status?: string
+  skills_used?: string[]
+}
+
+export type AgentRunTrace = {
+  run_id: string
+  account_id: string
+  symbol: string
+  timeframe: string
+  bar_time: number
+  status: string
+  plan_id: string | null
+  reasoning: string
+  tool_calls: Array<{ tool?: string; name?: string; durationMs?: number; ok?: boolean; error?: string }>
+  skills_used: string[]
+  usage: { inputTokens?: number; outputTokens?: number; cacheReadTokens?: number; totalTokens?: number }
+  duration_ms: number
+  error_text: string
+  created_at: string
+}
+
+export type AgentPatrolLog = {
+  id: string
+  account_id: string
+  symbol: string
+  action_taken: string
+  summary: string
+  created_at: string
+  details?: Record<string, unknown>
+}
+
+export type AgentMacroWindow = {
+  blackout_active: boolean
+  severity: 'NONE' | 'HIGH' | 'CRITICAL' | string
+  active_events: Array<{ event_id: string; title: string; currency: string; minutes_remaining?: number }>
+  upcoming_events: Array<{ event_id: string; title: string; currency: string; minutes_until_start?: number }>
+  guidance: string
+}
+
+export type AgentOverviewResponse = {
+  status: string
+  generated_at: string
+  architecture_mode: string
+  summary: {
+    active_directional_plans: number
+    active_hold_plans: number
+    ai_closed_trades: number
+    ai_win_rate_pct: number
+    ai_net_profit: number
+    tokens_24h: number
+    patrol_action_counts: Record<string, number>
+  }
+  macro_window: AgentMacroWindow
+  custom_blackouts: Array<{
+    event_id: string
+    title: string
+    currency: string
+    severity: string
+    starts_at: number
+    ends_at: number
+  }>
+  accounts: Array<{
+    account_id: string
+    symbols: string[]
+    symbol_plans: Array<{ symbol: string; bias: string; plan_id: string | null; confidence?: number }>
+  }>
+}
+
+export type AgentAccountCockpitResponse = {
+  status: string
+  generated_at: string
+  architecture_mode: string
+  account_id: string
+  symbols: string[]
+  selected_symbol: string
+  symbol_profile: {
+    symbol: string
+    name: string
+    asset_class: string
+    price_precision: number
+  }
+  symbol_tabs: Array<{
+    symbol: string
+    name: string
+    price_precision: number
+    bid: number
+    ask: number
+    bias: string
+    confidence: number
+    gate_trigger_price?: number | null
+    gate_triggered?: boolean
+    orders_placed: number
+  }>
+  tick: {
+    bid: number
+    ask: number
+    spread: number
+    spread_points: number
+    spread_price: number
+    spread_unit: string
+    spread_atr_pct: number | null
+  }
+  active_plan: AgentPlanSummary | null
+  recent_plans: AgentPlanSummary[]
+  traces: AgentRunTrace[]
+  patrol_logs: AgentPatrolLog[]
+  memory: {
+    outcome_logs: Array<{ id: number; plan_id: string | null; event_type: string; summary: string; created_at: string }>
+    review_logs: Array<{ id: number; plan_id: string | null; event_type: string; summary: string; created_at: string }>
+    calibration: {
+      sample_size: number
+      wins?: number
+      losses?: number
+      win_rate_pct: number
+      total_profit: number
+      expectancy: number
+      streak: number
+      by_skill: Record<string, { trades: number; wins: number; profit: number; win_rate_pct: number }>
+      prompt_line: string
+    }
+  }
+  macro_window: AgentMacroWindow
+  cross_asset: {
+    account_exposure: {
+      total_open_market_positions: number
+      total_lots: number
+      total_floating_profit: number
+    }
+    peers: Array<{
+      symbol: string
+      price: number
+      change_24h_pct: number
+      h1_rsi: number | null
+      active_plan_bias: string | null
+    }>
+    confluence_notes: string[]
+  }
+}
+
 const tokenStorageKey = 'gold-bot.dashboard-token'
 
 export function resolveDashboardToken(): string {
@@ -229,4 +393,36 @@ export function getAccountDetail(accountId: string) {
 
 export function getAudit() {
   return requestJSON<AuditResponse>('/api/v1/audit')
+}
+
+export function getAgentOverview() {
+  return requestJSON<AgentOverviewResponse>('/api/v1/agent/overview')
+}
+
+export function getAgentAccountCockpit(accountId: string, symbol?: string) {
+  const qs = symbol ? `?symbol=${encodeURIComponent(symbol)}` : ''
+  return requestJSON<AgentAccountCockpitResponse>(
+    `/api/v1/agent/accounts/${encodeURIComponent(accountId)}${qs}`
+  )
+}
+
+export async function postAgentAccountAction(
+  accountId: string,
+  payload: Record<string, unknown>
+): Promise<Record<string, unknown>> {
+  const token = resolveDashboardToken()
+  const response = await fetch(`/api/v1/agent/accounts/${encodeURIComponent(accountId)}/actions`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { 'X-API-Token': token } : {})
+    },
+    body: JSON.stringify(payload)
+  })
+  const body = (await response.json().catch(() => ({}))) as Record<string, unknown>
+  if (!response.ok) {
+    const msg = typeof body.message === 'string' ? body.message : `${response.status} ${response.statusText}`
+    throw new Error(msg)
+  }
+  return body
 }

@@ -1,8 +1,10 @@
 import { startTransition, useEffect, useState } from 'react'
 import { connectEventStream, type RealtimeStatus } from '../../lib/events'
 import {
+  getAgentOverview,
   getOverview,
   resolveDashboardToken,
+  type AgentOverviewResponse,
   type DashboardEvent,
   type OverviewAccount,
   type OverviewResponse
@@ -11,8 +13,17 @@ import { DashboardShell } from '../../components/dashboard-shell'
 import { EmptyState, Panel, ToneBadge } from '../../components/ui'
 import { formatMoney, formatTimestamp } from '../../lib/format'
 
-export function OverviewPage({ initialData }: { initialData?: OverviewResponse }) {
+export function OverviewPage({
+  initialData,
+  initialAgentOverview
+}: {
+  initialData?: OverviewResponse
+  initialAgentOverview?: AgentOverviewResponse
+}) {
   const [data, setData] = useState<OverviewResponse | null>(initialData ?? null)
+  const [agentOverview, setAgentOverview] = useState<AgentOverviewResponse | null>(
+    initialAgentOverview ?? null
+  )
   const [events, setEvents] = useState<DashboardEvent[]>([])
   const [realtimeStatus, setRealtimeStatus] = useState<RealtimeStatus>('connecting')
   const [loading, setLoading] = useState(!initialData)
@@ -46,10 +57,20 @@ export function OverviewPage({ initialData }: { initialData?: OverviewResponse }
         }
       })
 
+    if (!initialAgentOverview) {
+      void getAgentOverview()
+        .then((res) => {
+          if (!cancelled) {
+            startTransition(() => setAgentOverview(res))
+          }
+        })
+        .catch(() => {})
+    }
+
     return () => {
       cancelled = true
     }
-  }, [initialData])
+  }, [initialData, initialAgentOverview])
 
   useEffect(() => {
     const token = resolveDashboardToken()
@@ -90,6 +111,43 @@ export function OverviewPage({ initialData }: { initialData?: OverviewResponse }
           </Panel>
         ))}
       </div>
+
+      {agentOverview ? (
+        <Panel
+          title="双层智能 Agent 全局态势"
+          subtitle={`架构模式 ${agentOverview.architecture_mode} · 24h Token 消耗 ${agentOverview.summary.tokens_24h}`}
+        >
+          <div className="grid gap-3 md:grid-cols-4">
+            <div className="rounded-2xl bg-black/25 px-4 py-3">
+              <p className="text-xs text-stone-400">活跃方向剧本 / 观望剧本</p>
+              <p className="mt-1 font-mono text-xl font-semibold text-stone-50">
+                {agentOverview.summary.active_directional_plans} / {agentOverview.summary.active_hold_plans}
+              </p>
+            </div>
+            <div className="rounded-2xl bg-black/25 px-4 py-3">
+              <p className="text-xs text-stone-400">AI 已平仓胜率</p>
+              <p className="mt-1 font-mono text-xl font-semibold text-emerald-200">
+                {agentOverview.summary.ai_win_rate_pct}% ({agentOverview.summary.ai_closed_trades} 笔)
+              </p>
+            </div>
+            <div className="rounded-2xl bg-black/25 px-4 py-3">
+              <p className="text-xs text-stone-400">AI 累计净盈亏</p>
+              <p className="mt-1 font-mono text-xl font-semibold text-stone-50">
+                {agentOverview.summary.ai_net_profit >= 0 ? '+' : ''}
+                {agentOverview.summary.ai_net_profit}
+              </p>
+            </div>
+            <div className="rounded-2xl bg-black/25 px-4 py-3">
+              <p className="text-xs text-stone-400">宏观高危数据黑窗</p>
+              <div className="mt-1.5 flex items-center gap-2">
+                <ToneBadge tone={agentOverview.macro_window.blackout_active ? 'red' : 'green'}>
+                  {agentOverview.macro_window.blackout_active ? '黑窗禁开新仓' : '正常开放'}
+                </ToneBadge>
+              </div>
+            </div>
+          </div>
+        </Panel>
+      ) : null}
 
       <div className="grid gap-6 xl:grid-cols-[1.45fr_0.9fr]">
         <Panel

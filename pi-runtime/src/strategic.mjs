@@ -82,9 +82,12 @@ function validExtraTools(extraTools) {
 export function validStrategicRequest(body) {
   if (!isObject(body)) return false;
   const required = ['account_id', 'symbol', 'timeframe', 'bar_time', 'run_id', 'prompt'];
-  const allowed = new Set([...required, 'system_prompt_appendix', 'extra_tools']);
+  const allowed = new Set([...required, 'system_prompt_appendix', 'extra_tools', 'include_trace']);
   if (!required.every(key => Object.hasOwn(body, key))) return false;
   if (Object.keys(body).some(key => !allowed.has(key))) return false;
+  if (body.include_trace !== undefined && typeof body.include_trace !== 'boolean') {
+    return false;
+  }
   if (body.system_prompt_appendix !== undefined
     && (typeof body.system_prompt_appendix !== 'string' || body.system_prompt_appendix.length > 32000)) {
     return false;
@@ -108,6 +111,7 @@ export async function strategic(
     prompt,
     system_prompt_appendix: systemPromptAppendix,
     extra_tools: extraTools = [],
+    include_trace: _includeTrace,
     ...scope
   } = body;
   const startedAt = Date.now();
@@ -116,6 +120,25 @@ export async function strategic(
   let turns = 0;
   let stopReason;
   let timedOut = false;
+  const reasoningParts = [];
+  const toolCalls = [];
+  const usageTotals = {
+    inputTokens: 0,
+    outputTokens: 0,
+    cacheReadTokens: 0,
+    totalTokens: 0,
+  };
+
+  function recordToolCall(name, toolStartedAt, ok, errorMsg = '') {
+    if (toolCalls.length >= 48) return;
+    const item = {
+      tool: name,
+      durationMs: Math.max(0, Date.now() - toolStartedAt),
+      ok,
+    };
+    if (!ok && errorMsg) item.error = String(errorMsg).slice(0, 240);
+    toolCalls.push(item);
+  }
 
   async function callBackend(path, input, toolSignal) {
     const callbackSignal = toolSignal ? AbortSignal.any([signal, toolSignal]) : signal;
@@ -133,8 +156,15 @@ export async function strategic(
     name, label: name, description,
     parameters: { type: 'object', properties: {}, additionalProperties: false },
     async execute(_id, input, toolSignal) {
-      const result = await callBackend(path, input, toolSignal);
-      return { content: [{ type: 'text', text: JSON.stringify(result) }], details: result };
+      const t0 = Date.now();
+      try {
+        const result = await callBackend(path, input, toolSignal);
+        recordToolCall(name, t0, true);
+        return { content: [{ type: 'text', text: JSON.stringify(result) }], details: result };
+      } catch (err) {
+        recordToolCall(name, t0, false, err?.message || 'callback_failed');
+        throw err;
+      }
     },
   }));
   for (const extra of extraTools) {
@@ -144,8 +174,15 @@ export async function strategic(
       description: extra.description,
       parameters: extra.parameters,
       async execute(_id, input, toolSignal) {
-        const result = await callBackend(`strategy-tools/${extra.name}`, input, toolSignal);
-        return { content: [{ type: 'text', text: JSON.stringify(result) }], details: result };
+        const t0 = Date.now();
+        try {
+          const result = await callBackend(`strategy-tools/${extra.name}`, input, toolSignal);
+          recordToolCall(extra.name, t0, true);
+          return { content: [{ type: 'text', text: JSON.stringify(result) }], details: result };
+        } catch (err) {
+          recordToolCall(extra.name, t0, false, err?.message || 'tool_failed');
+          throw err;
+        }
       },
     });
   }
@@ -156,11 +193,14 @@ export async function strategic(
     executionMode: 'sequential',
     async execute(_id, input, toolSignal) {
       if (approvedPlan) throw new Error('Plan already approved');
+      const t0 = Date.now();
       const result = await callBackend('submit-strategy-plan', input, toolSignal);
       if (result?.passed !== true || result.terminate !== true || !isObject(result.plan)) {
         const error = typeof result?.error === 'string' ? result.error.slice(0, 500) : 'Python declined the plan';
+        recordToolCall('submit_strategy_plan', t0, false, error);
         throw new Error(error);
       }
+      recordToolCall('submit_strategy_plan', t0, true);
       approvedPlan = result.plan;
       return { content: [{ type: 'text', text: 'Plan approved' }], details: result.plan, terminate: true };
     },
@@ -197,7 +237,29 @@ export async function strategic(
     },
     finishTurn({ message }) {
       turns += 1;
-      stopReason = message.stopReason;
+      stopReason = message?.stopReason;
+      if (Array.isArray(message?.content)) {
+        for (const block of message.content) {
+          if (block?.type === 'thinking' && typeof block.thinking === 'string' && block.thinking.trim()) {
+            reasoningParts.push(block.thinking.trim());
+          } else if (block?.type === 'text' && typeof block.text === 'string' && block.text.trim()) {
+            reasoningParts.push(block.text.trim());
+          }
+        }
+      } else if (typeof message?.reasoning === 'string' && message.reasoning.trim()) {
+        reasoningParts.push(message.reasoning.trim());
+      }
+      const u = message?.usage;
+      if (isObject(u)) {
+        const inp = Number(u.input ?? u.inputTokens ?? u.input_tokens ?? 0) || 0;
+        const out = Number(u.output ?? u.outputTokens ?? u.output_tokens ?? 0) || 0;
+        const cr = Number(u.cacheRead ?? u.cacheReadTokens ?? u.cache_read_input_tokens ?? 0) || 0;
+        const tot = Number(u.totalTokens ?? u.total_tokens ?? (inp + out)) || 0;
+        usageTotals.inputTokens += inp;
+        usageTotals.outputTokens += out;
+        usageTotals.cacheReadTokens += cr;
+        usageTotals.totalTokens += tot;
+      }
       if (timedOut || stopReason === 'aborted' || stopReason === 'error') {
         return { action: 'end' };
       }
@@ -211,14 +273,21 @@ export async function strategic(
   try {
     await agent.prompt(prompt);
     signal.throwIfAborted();
+    const durationMs = Date.now() - startedAt;
     return {
       plan: approvedPlan,
       stopReason: timedOut ? 'aborted' : stopReason,
       timedOut,
       turns,
+      trace: {
+        turns,
+        reasoning: reasoningParts.join('\n\n').slice(0, 16000),
+        toolCalls,
+      },
+      usage: usageTotals,
       timing: {
         firstContentMs: firstContentAt !== null ? firstContentAt - startedAt : null,
-        durationMs: Date.now() - startedAt,
+        durationMs,
       },
     };
   } finally {

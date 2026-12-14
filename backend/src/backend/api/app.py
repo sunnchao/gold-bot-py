@@ -126,6 +126,20 @@ def to_fastapi_response(json_response: JsonResponse) -> Response:
     return JSONResponse(content=body, status_code=status_code, headers=headers)
 
 
+def _resolve_default_release_root() -> Path:
+    env_root = os.environ.get("GB_RELEASE_ROOT", "").strip()
+    if env_root:
+        return Path(env_root)
+    docker_code = Path("/code")
+    if (docker_code / "apps" / "app-mt").exists() or (docker_code / "scripts").exists():
+        return docker_code
+    here = Path(__file__).resolve()
+    for parent in here.parents:
+        if (parent / "apps" / "app-mt").exists() or (parent / "scripts" / "mt5_ea").exists():
+            return parent
+    return here.parents[3]
+
+
 def create_api_app(options: dict) -> FastAPI:
     """等价 TS createAppServer:装配 EA 兼容端点 + 管理 API + 指标/通知/SSE。
 
@@ -142,7 +156,7 @@ def create_api_app(options: dict) -> FastAPI:
     valid_tokens: set[str] | None = options.get("valid_tokens")
     token_accounts: dict[str, set[str]] | None = options.get("token_accounts")
     admin_tokens: set[str] = options.get("admin_tokens") or set()
-    release_root: str | Path = options.get("release_root") or Path(__file__).resolve().parents[3]
+    release_root: str | Path = options.get("release_root") or _resolve_default_release_root()
     log: Callable[[str], None] | None = options.get("log")
     if log is None:
         log = _default_logger()
@@ -804,8 +818,11 @@ async def _apply_persisted_token_state(state: Any, store: EaStore, options: dict
 
 
 def _register_admin_api(app: FastAPI) -> None:
+    from backend.api.routes.agent_cockpit import create_agent_cockpit_router
+
     app.include_router(users_router, prefix="/api", tags=["users"])
     app.include_router(logs_router, prefix="/api", tags=["logs"])
+    app.include_router(create_agent_cockpit_router(require_admin_route_js, _translate))
 
     @app.api_route(
         "/api/{admin_path:path}",

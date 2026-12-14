@@ -42,7 +42,9 @@ from backend.persistence.records import (
 from backend.persistence.store import EaStore
 from backend.persistence.strategy_support import (
     compute_plan_expires_at,
+    decode_ticket_list,
     normalize_market_bars,
+    parse_split_leg_tickets,
     refreshing_key,
 )
 
@@ -72,6 +74,8 @@ class InMemoryEaStore(EaStore):
         self._strategy_plans: dict[str, EaRecord] = {}
         self._strategy_plans_seq: list[str] = []
         self._strategy_memory_logs: list[EaRecord] = []
+        self._strategic_run_traces: dict[str, EaRecord] = {}
+        self._macro_blackouts: dict[str, EaRecord] = {}
         self._patrol_logs: list[EaRecord] = []
         self._plan_refreshing: dict[str, float] = {}  # key → expires_at (monotonic)
         self._next_memory_log_id = 1
@@ -232,6 +236,37 @@ class InMemoryEaStore(EaStore):
                 key=lambda c: c.get("created_at", ""),
             )
         ]
+
+    async def find_signal_command_by_ticket(self, account_id_: str, ticket: int) -> StoredCommand | None:
+        if isinstance(ticket, bool):
+            return None
+        tid = int(ticket or 0)
+        account = account_id_.strip().upper()
+        if tid <= 0 or not account:
+            return None
+        matches: list[StoredCommand] = []
+        for cmd in self._commands.values():
+            if str(cmd.get("account_id") or "").strip().upper() != account:
+                continue
+            if str(cmd.get("action") or "").strip().upper() != "SIGNAL":
+                continue
+            if not str(cmd.get("plan_id") or "").strip():
+                continue
+            raw_tid = cmd.get("ticket")
+            main_tid = (
+                int(raw_tid)
+                if isinstance(raw_tid, (int, float)) and not isinstance(raw_tid, bool)
+                else None
+            )
+            if tid in parse_split_leg_tickets(main_tid, str(cmd.get("error_text") or ""))[2]:
+                matches.append(cmd)
+        if not matches:
+            return None
+        matches.sort(
+            key=lambda c: (str(c.get("created_at") or ""), str(c.get("command_id") or "")),
+            reverse=True,
+        )
+        return clone_record(matches[0])
 
     async def has_active_ai_approve_pending(self, account_id_: str, symbol: str, side: str, now_iso: str) -> bool:
         return any(is_active_ai_approve_pending(c, account_id_, symbol, side, now_iso) for c in self._commands.values())
@@ -546,11 +581,29 @@ class InMemoryEaStore(EaStore):
 
     # ------------------------------------------------------------------ 已平仓/日权益
     async def save_closed_trade(self, payload: EaRecord) -> None:
+        normalized = {
+            **payload,
+            "position_id": int(payload.get("position_id", 0) or 0),
+            "plan_id": (
+                str(payload["plan_id"]).strip()
+                if isinstance(payload.get("plan_id"), str) and str(payload["plan_id"]).strip()
+                else None
+            ),
+            "comment": str(payload.get("comment", "") or ""),
+        }
         for index, trade in enumerate(self._closed_trades):
-            if trade.get("account_id") == payload.get("account_id") and trade.get("ticket") == payload.get("ticket"):
-                self._closed_trades[index] = {**payload}
+            same_acc = trade.get("account_id") == normalized.get("account_id")
+            if same_acc and trade.get("ticket") == normalized.get("ticket"):
+                merged = {**trade, **normalized}
+                if normalized["position_id"] <= 0 and int(trade.get("position_id", 0) or 0) > 0:
+                    merged["position_id"] = int(trade["position_id"])
+                if normalized["plan_id"] is None and trade.get("plan_id") is not None:
+                    merged["plan_id"] = trade["plan_id"]
+                if not normalized["comment"] and trade.get("comment"):
+                    merged["comment"] = trade["comment"]
+                self._closed_trades[index] = merged
                 return
-        self._closed_trades.append({**payload})
+        self._closed_trades.append(normalized)
 
     async def list_closed_trades(self, account_id_: str, limit: int = 50) -> list[EaRecord]:
         matched = [
@@ -742,6 +795,48 @@ class InMemoryEaStore(EaStore):
         plan = self._strategy_plans.get(plan_id)
         return clone_record(plan) if plan is not None else None
 
+    async def find_strategy_plan_by_ticket(
+        self, account_id_: str, ticket: int, symbol: str = ""
+    ) -> EaRecord | None:
+        if isinstance(ticket, bool):
+            return None
+        tid = int(ticket or 0)
+        account = account_id_.strip().upper()
+        if tid <= 0 or not account:
+            return None
+        sym = symbol.strip().upper()
+        matched = [
+            clone_record(plan)
+            for plan in self._strategy_plans.values()
+            if str(plan.get("account_id", "")).strip().upper() == account
+            and (not sym or str(plan.get("symbol", "")).strip().upper() == sym)
+            and tid in decode_ticket_list(plan.get("active_tickets"))
+        ]
+        if not matched:
+            return None
+        matched.sort(
+            key=lambda p: (int(p.get("bar_time", 0) or 0), str(p.get("updated_at", ""))),
+            reverse=True,
+        )
+        return matched[0]
+
+    async def list_strategy_plans(
+        self, account_id_: str, symbol: str = "", limit: int = 20
+    ) -> list[EaRecord]:
+        account = account_id_.strip().upper()
+        sym = symbol.strip().upper()
+        matched = [
+            clone_record(plan)
+            for plan in self._strategy_plans.values()
+            if str(plan.get("account_id", "")).upper() == account
+            and (not sym or str(plan.get("symbol", "")).upper() == sym)
+        ]
+        matched.sort(
+            key=lambda p: (int(p.get("bar_time", 0) or 0), str(p.get("updated_at", ""))),
+            reverse=True,
+        )
+        return matched[: max(1, int(limit))]
+
     async def update_strategy_plan_status(self, plan_id: str, status: str) -> None:
         plan = self._strategy_plans.get(plan_id)
         if plan is None:
@@ -803,6 +898,18 @@ class InMemoryEaStore(EaStore):
         import time as _time
 
         entry = clone_record(log)
+        entry["account_id"] = str(entry.get("account_id", "")).strip().upper()
+        entry["symbol"] = str(entry.get("symbol", "")).strip().upper()
+        raw_dedupe = entry.get("dedupe_key")
+        dedupe_key = str(raw_dedupe).strip() if isinstance(raw_dedupe, str) and raw_dedupe.strip() else None
+        entry["dedupe_key"] = dedupe_key
+        if dedupe_key is not None:
+            for existing in self._strategy_memory_logs:
+                if (
+                    str(existing.get("account_id", "")).upper() == entry["account_id"]
+                    and existing.get("dedupe_key") == dedupe_key
+                ):
+                    return
         entry.setdefault("id", self._next_memory_log_id)
         self._next_memory_log_id += 1
         entry.setdefault(
@@ -812,18 +919,116 @@ class InMemoryEaStore(EaStore):
         self._strategy_memory_logs.append(entry)
 
     async def get_recent_memory_logs(
-        self, account_id_: str, symbol: str, limit: int = 6
+        self,
+        account_id_: str,
+        symbol: str,
+        limit: int = 6,
+        event_types: list[str] | tuple[str, ...] | None = None,
     ) -> list[EaRecord]:
         account = account_id_.strip().upper()
         sym = symbol.strip().upper()
+        type_set = (
+            {str(et).strip() for et in event_types if str(et).strip()}
+            if event_types
+            else None
+        )
         matched = [
             clone_record(entry)
             for entry in self._strategy_memory_logs
             if str(entry.get("account_id", "")).upper() == account
             and str(entry.get("symbol", "")).upper() == sym
+            and (not type_set or str(entry.get("event_type", "")) in type_set)
         ]
-        matched.sort(key=lambda e: str(e.get("created_at", "")), reverse=True)
-        return matched[:limit]
+        matched.sort(key=lambda e: (str(e.get("created_at", "")), int(e.get("id", 0) or 0)), reverse=True)
+        return matched[: max(1, int(limit))]
+
+    # ------------------------------------------------------- strategic_run_traces & macro_event_blackouts
+    async def save_strategic_run_trace(self, trace: EaRecord) -> None:
+        import json as _json
+
+        run_id = str(trace.get("run_id", "")).strip()
+        if not run_id:
+            return
+        tool_calls = trace.get("tool_calls")
+        if isinstance(tool_calls, str):
+            try:
+                tool_calls = _json.loads(tool_calls)
+            except (TypeError, ValueError):
+                tool_calls = []
+        skills_used = trace.get("skills_used")
+        if isinstance(skills_used, str):
+            try:
+                skills_used = _json.loads(skills_used)
+            except (TypeError, ValueError):
+                skills_used = []
+        usage = trace.get("usage")
+        if isinstance(usage, str):
+            try:
+                usage = _json.loads(usage)
+            except (TypeError, ValueError):
+                usage = {}
+        existing = self._strategic_run_traces.get(run_id, {})
+        record: EaRecord = {
+            "run_id": run_id,
+            "account_id": str(trace.get("account_id", "")).strip().upper(),
+            "symbol": str(trace.get("symbol", "")).strip().upper(),
+            "timeframe": str(trace.get("timeframe", "H1")).strip().upper(),
+            "bar_time": int(trace.get("bar_time", 0) or 0),
+            "status": str(trace.get("status", "ok")).strip().lower(),
+            "plan_id": trace.get("plan_id") if trace.get("plan_id") is not None else existing.get("plan_id"),
+            "reasoning": str(trace.get("reasoning", "") or ""),
+            "tool_calls": list(tool_calls) if isinstance(tool_calls, list) else [],
+            "skills_used": list(skills_used) if isinstance(skills_used, list) else [],
+            "usage": dict(usage) if isinstance(usage, dict) else {},
+            "duration_ms": int(trace.get("duration_ms", 0) or 0),
+            "error_text": str(trace.get("error_text", "") or ""),
+            "created_at": trace.get("created_at") or existing.get("created_at") or current_timestamp(),
+        }
+        record["tool_calls_json"] = _json.dumps(record["tool_calls"], ensure_ascii=False)
+        record["skills_used_json"] = _json.dumps(record["skills_used"], ensure_ascii=False)
+        record["usage_json"] = _json.dumps(record["usage"], ensure_ascii=False)
+        self._strategic_run_traces[run_id] = record
+
+    async def list_strategic_run_traces(
+        self, account_id_: str, symbol: str = "", limit: int = 20
+    ) -> list[EaRecord]:
+        account = account_id_.strip().upper()
+        sym = symbol.strip().upper()
+        matched = [
+            clone_record(rec)
+            for rec in self._strategic_run_traces.values()
+            if str(rec.get("account_id", "")).upper() == account
+            and (not sym or str(rec.get("symbol", "")).upper() == sym)
+        ]
+        matched.sort(key=lambda r: str(r.get("created_at", "")), reverse=True)
+        return matched[: max(1, int(limit))]
+
+    async def save_macro_blackout(self, event: EaRecord) -> None:
+        event_id = str(event.get("event_id", "")).strip()
+        if not event_id:
+            return
+        self._macro_blackouts[event_id] = {
+            "event_id": event_id,
+            "title": str(event.get("title", "")).strip(),
+            "currency": str(event.get("currency", "USD")).strip().upper() or "USD",
+            "severity": str(event.get("severity", "CRITICAL")).strip().upper() or "CRITICAL",
+            "starts_at": int(event.get("starts_at", 0) or 0),
+            "ends_at": int(event.get("ends_at", 0) or 0),
+            "created_at": event.get("created_at") or current_timestamp(),
+        }
+
+    async def list_macro_blackouts(self, active_after: int = 0) -> list[EaRecord]:
+        floor = int(active_after or 0)
+        matched = [
+            clone_record(ev)
+            for ev in self._macro_blackouts.values()
+            if int(ev.get("ends_at", 0) or 0) >= floor
+        ]
+        matched.sort(key=lambda e: int(e.get("starts_at", 0) or 0))
+        return matched
+
+    async def delete_macro_blackout(self, event_id: str) -> bool:
+        return self._macro_blackouts.pop(event_id.strip(), None) is not None
 
     # ------------------------------------------------------- patrol_logs(Spec §7)
     async def save_patrol_log(self, log: EaRecord) -> None:

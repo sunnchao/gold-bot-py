@@ -1008,7 +1008,9 @@ bool RegisterAccount()
       "\"breakout_pyramid\":\"breakout_pyramid\","
       "\"counter_pullback\":\"counter_pullback\","
       "\"range\":\"range\","
-      "\"momentum_scalp\":\"momentum_scalp\""
+      "\"momentum_scalp\":\"momentum_scalp\","
+      "\"ai_signal\":\"ai_signal\","
+      "\"scale_in\":\"scale_in\""
       "},"
       "\"ai_symbols\":%s,%s"
       "}",
@@ -1047,6 +1049,7 @@ void SendHeartbeat()
    // 计算各策略的持仓数量
    int pullbackPos = 0, breakoutPos = 0, divergencePos = 0;
    int pyramidPos = 0, counterPos = 0, rangePos = 0, momentumScalpPos = 0;
+   int aiSignalPos = 0, scaleInPos = 0;
    
    for(int i = 0; i < OrdersTotal(); i++)
    {
@@ -1063,6 +1066,8 @@ void SendHeartbeat()
          else if(m == CounterMagic) counterPos++;
          else if(m == RangeMagic) rangePos++;
          else if(m == MomentumScalpMagic) momentumScalpPos++;
+         else if(m == AISignalMagic) aiSignalPos++;
+         else if(m == ScaleInMagic) scaleInPos++;
       }
    }
    
@@ -1088,7 +1093,9 @@ void SendHeartbeat()
       "\"breakout_pyramid\":{\"enabled\":%s,\"magic\":%d,\"positions\":%d},"
       "\"counter_pullback\":{\"enabled\":%s,\"magic\":%d,\"positions\":%d},"
       "\"range\":{\"enabled\":%s,\"magic\":%d,\"positions\":%d},"
-      "\"momentum_scalp\":{\"enabled\":%s,\"magic\":%d,\"positions\":%d}"
+      "\"momentum_scalp\":{\"enabled\":%s,\"magic\":%d,\"positions\":%d},"
+      "\"ai_signal\":{\"enabled\":%s,\"magic\":%d,\"positions\":%d},"
+      "\"scale_in\":{\"enabled\":%s,\"magic\":%d,\"positions\":%d}"
       "},"
       "\"ai_symbols\":%s,%s,"
       "\"comm\":{\"timeout_ms\":%d,\"retries\":%d,\"backoff_ms\":%d,\"budget_ms\":%d,\"fails\":%d,\"last_err\":%d}"
@@ -1106,6 +1113,8 @@ void SendHeartbeat()
       (EnableCounter ? "true" : "false"), CounterMagic, counterPos,
       (EnableRange ? "true" : "false"), RangeMagic, rangePos,
       (EnableMomentumScalp ? "true" : "false"), MomentumScalpMagic, momentumScalpPos,
+      (EnableAISignal ? "true" : "false"), AISignalMagic, aiSignalPos,
+      (EnableScaleIn ? "true" : "false"), ScaleInMagic, scaleInPos,
       aiSymbolsJson, BuildAITimeframesJson(),
       httpTimeout, HttpRetries, HttpRetryBackoffMs, HttpRetryBudgetMs, g_httpFailTotal, g_httpLastErr
    );
@@ -1373,8 +1382,8 @@ string StrategyFromComment(string comment)
 
 void SendPositions()
 {
-   // 动态初始化 MagicNumber 数组
-   int magics[8];
+   // 动态初始化 MagicNumber 数组（补齐 ScaleInMagic）
+   int magics[9];
    magics[0] = PullbackMagic;
    magics[1] = BreakoutMagic;
    magics[2] = DivergenceMagic;
@@ -1383,6 +1392,7 @@ void SendPositions()
    magics[5] = RangeMagic;
    magics[6] = MomentumScalpMagic;
    magics[7] = AISignalMagic;
+   magics[8] = ScaleInMagic;
    
    for(int s = 0; s < g_symbolCount; s++)
    {
@@ -1401,7 +1411,7 @@ void SendPositions()
             
             // 检查是否属于任一策略
             bool isOurOrder = false;
-            for(int j = 0; j < 8; j++)
+            for(int j = 0; j < 9; j++)
             {
                if(OrderMagicNumber() == magics[j])
                {
@@ -1474,10 +1484,11 @@ void SendTradeHistory()
 
       if(count > 0) trades += ",";
       trades += StringFormat(
-         "{\"account_id\":\"%s\",\"ticket\":%d,\"magic\":%d,\"symbol\":\"%s\","
+         "{\"account_id\":\"%s\",\"ticket\":%d,\"position_id\":%d,\"comment\":\"%s\",\"magic\":%d,\"symbol\":\"%s\","
          "\"side\":\"%s\",\"open_price\":%.5f,\"close_price\":%.5f,\"lots\":%.2f,"
          "\"profit\":%.2f,\"open_time\":\"%s\",\"close_time\":\"%s\"}",
-         AccountID, OrderTicket(), OrderMagicNumber(), JsonSafeText(OrderSymbol()),
+         AccountID, OrderTicket(), OrderTicket(), JsonSafeText(OrderComment()),
+         OrderMagicNumber(), JsonSafeText(OrderSymbol()),
          side, OrderOpenPrice(), OrderClosePrice(), OrderLots(),
          netProfit,
          TimeToStr(OrderOpenTime(), TIME_DATE|TIME_SECONDS),
@@ -1504,41 +1515,39 @@ void SendTradeHistory()
 // ============================================================
 void PollAndExecute()
 {
-   for(int s = 0; s < g_symbolCount; s++)
+   if(g_symbolCount <= 0) return;
+   string primarySymbol = g_symbols[0];
+   string json = StringFormat("{\"account_id\":\"%s\",\"symbol\":\"%s\",\"magic\":%d}", AccountID, primarySymbol, PullbackMagic);
+   string response = HttpPost("/poll", json);
+   
+   if(StringLen(response) == 0) return;
+   
+   int count = GetJsonInt(response, "count");
+   if(count == 0) return;
+   
+   Print("📨 收到 ", count, " 条指令");
+   string commands_str = GetJsonArraySafe(response, "commands");
+   
+   for(int i = 0; i < count; i++)
    {
-      string baseSymbol = g_symbols[s];
-      string json = StringFormat("{\"account_id\":\"%s\",\"symbol\":\"%s\",\"magic\":%d}", AccountID, baseSymbol, PullbackMagic);
-      string response = HttpPost("/poll", json);
-      
-      if(StringLen(response) == 0) continue;
-      
-      int count = GetJsonInt(response, "count");
-      if(count == 0) continue;
-      
-      Print("📨 [", baseSymbol, "] 收到 ", count, " 条指令");
-      string commands_str = GetJsonArraySafe(response, "commands");
-      
-      for(int i = 0; i < count; i++)
-      {
-         string cmd = GetArrayElement(commands_str, i);
-         if(StringLen(cmd) == 0) continue;
+      string cmd = GetArrayElement(commands_str, i);
+      if(StringLen(cmd) == 0) continue;
 
-         string action = GetJsonStringSafe(cmd, "action");
-         string cmd_id = GetJsonStringSafe(cmd, "command_id");
+      string action = GetJsonStringSafe(cmd, "action");
+      string cmd_id = GetJsonStringSafe(cmd, "command_id");
 
-         if(action == "SIGNAL")
-            ExecuteSignal(cmd, cmd_id);
-         else if(action == "MODIFY")
-            ExecuteModify(cmd, cmd_id);
-         else if(action == "CLOSE")
-            ExecuteClose(cmd, cmd_id);
-         else if(action == "PENDING")
-            ExecutePending(cmd, cmd_id);
-         else if(action == "CANCEL_PENDING")
-            ExecuteCancelPending(cmd, cmd_id);
-         else
-            Print("未知指令类型：", action);
-      }
+      if(action == "SIGNAL")
+         ExecuteSignal(cmd, cmd_id);
+      else if(action == "MODIFY")
+         ExecuteModify(cmd, cmd_id);
+      else if(action == "CLOSE")
+         ExecuteClose(cmd, cmd_id);
+      else if(action == "PENDING")
+         ExecutePending(cmd, cmd_id);
+      else if(action == "CANCEL_PENDING")
+         ExecuteCancelPending(cmd, cmd_id);
+      else
+         Print("未知指令类型：", action);
    }
 }
 

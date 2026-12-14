@@ -251,3 +251,85 @@ async def test_update_strategy_plan_execution_updates_tickets_and_quota(store: E
     assert updated is not None
     assert updated["active_tickets"] == [2001, 2002]
     assert updated["orders_placed"] == 0
+
+
+async def test_find_strategy_plan_by_ticket_across_history_and_exact_match(
+    store: EaStore,
+) -> None:
+    """find_strategy_plan_by_ticket 可穿透历史 superseded 剧本并严格按整数 ticket 精确匹配。"""
+    old_plan = _plan(
+        bar_time=NOW_SEC - 15 * 3600,
+        status="superseded",
+        active_tickets=[1234, 5678],
+    )
+    await store.save_strategy_plan(old_plan)
+    for idx in range(1, 10):
+        await store.save_strategy_plan(
+            _plan(
+                bar_time=NOW_SEC - (15 - idx) * 3600,
+                status="active" if idx == 9 else "superseded",
+                active_tickets=[9000 + idx],
+            )
+        )
+
+    found = await store.find_strategy_plan_by_ticket("acc-1", 5678)
+    assert found is not None
+    assert found["plan_id"] == old_plan["plan_id"]
+
+    # 子串 123 / 678 不得误命中 [1234, 5678]
+    assert await store.find_strategy_plan_by_ticket("acc-1", 123) is None
+    assert await store.find_strategy_plan_by_ticket("acc-1", 678) is None
+    assert await store.find_strategy_plan_by_ticket("acc-1", 1234, symbol="EURUSD") is None
+
+
+async def test_find_signal_command_by_ticket_handles_splits_ignores_cancel_and_exact_match(
+    store: EaStore,
+) -> None:
+    """find_signal_command_by_ticket 支持拆单 A/B、忽略 CANCEL_PENDING 且避免子串误匹配。"""
+    await store.enqueue_command(
+        "acc-1",
+        {
+            "command_id": "cmd_sig_split",
+            "action": "SIGNAL",
+            "source": "patrol",
+            "strategy": "ai_signal",
+            "symbol": "XAUUSD",
+            "type": "BUY",
+            "plan_id": "plan_orig_1",
+        },
+    )
+    await store.poll_commands("acc-1")
+    await store.reconcile_command_result(
+        "acc-1",
+        "cmd_sig_split",
+        "OK",
+        ticket=1242519731,
+        error_text="split_pending;A=1242519731_0.06;B=1242519732_0.04",
+    )
+
+    # 同 ticket 后续若有新剧本的 CANCEL_PENDING，不得覆盖原 SIGNAL 归因
+    await store.enqueue_command(
+        "acc-1",
+        {
+            "command_id": "cancel_superseded_acc-1_XAUUSD_1242519732_1",
+            "action": "CANCEL_PENDING",
+            "source": "patrol",
+            "strategy": "ai_signal",
+            "symbol": "XAUUSD",
+            "ticket": 1242519732,
+            "plan_id": "plan_newer_2",
+        },
+    )
+    await store.poll_commands("acc-1")
+    await store.reconcile_command_result(
+        "acc-1", "cancel_superseded_acc-1_XAUUSD_1242519732_1", "OK", ticket=1242519732
+    )
+
+    cmd_a = await store.find_signal_command_by_ticket("ACC-1", 1242519731)
+    cmd_b = await store.find_signal_command_by_ticket("ACC-1", 1242519732)
+    assert cmd_a is not None and cmd_a["plan_id"] == "plan_orig_1"
+    assert cmd_b is not None and cmd_b["plan_id"] == "plan_orig_1"
+
+    # 子串 124251 / 242519732 不得误匹配
+    assert await store.find_signal_command_by_ticket("ACC-1", 124251) is None
+    assert await store.find_signal_command_by_ticket("ACC-1", 242519732) is None

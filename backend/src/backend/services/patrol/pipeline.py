@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from backend.agents.agents._support import get_symbol_profile
+from backend.agents.config.symbol_profile import normalize_tick_spread
 from backend.persistence.helpers import timestamp_millis
 from backend.persistence.store import EaStore
 from backend.persistence.strategy_support import broker_clock_offset_seconds
@@ -314,6 +315,9 @@ class PatrolPipeline:
         cooldown_seconds: int = 0,
         enqueue_commands: bool = False,
         inflight_ttl_seconds: float | None = None,
+        position_monitor: Any = None,
+        macro_events: Any = None,
+        on_invalidation_review: Any = None,
     ) -> None:
         self._store = store
         self._ai = ai_client
@@ -322,6 +326,9 @@ class PatrolPipeline:
         self._cooldown_seconds = max(0, int(cooldown_seconds))
         self._enqueue_commands = enqueue_commands
         self._inflight_ttl_seconds = inflight_ttl_seconds
+        self._position_monitor = position_monitor
+        self._macro_events = macro_events
+        self._on_invalidation_review = on_invalidation_review
         self._last_dispatch_ts: dict[tuple[str, str, str], float] = {}
         self.on_command: Any = None
 
@@ -459,6 +466,24 @@ class PatrolPipeline:
                         "reason": "hard_invalidation_price_breached",
                     },
                 )
+            closed_positions: list[int] = []
+            if self._position_monitor is not None and open_ai_positions:
+                closed_positions = await self._position_monitor.close_invalidated_plan_positions(
+                    account_id=account_id,
+                    symbol=sym_upper,
+                    plan=plan,
+                    open_ai_positions=open_ai_positions,
+                    ea_symbol=target_symbol,
+                )
+            triggered_review = False
+            if self._on_invalidation_review is not None:
+                outcome = self._on_invalidation_review(account_id, sym_upper)
+                if inspect.isawaitable(outcome):
+                    triggered_review = bool(await outcome)
+                else:
+                    triggered_review = bool(outcome)
+
+            close_note = f"，平掉在途单 {closed_positions}" if closed_positions else ""
             await self._store.save_strategy_memory_log(
                 {
                     "account_id": acct_upper,
@@ -468,15 +493,15 @@ class PatrolPipeline:
                     "summary": (
                         f"硬失效熔断: {bias.upper()} 剧本收盘价 {closed_bar_close} "
                         f"{'<=' if bias == 'buy' else '>='} 失效位 {inv_price}，"
-                        f"撤销 {len(tickets_to_cancel)} 个挂单"
+                        f"撤销 {len(tickets_to_cancel)} 个挂单{close_note}"
                     ),
                 }
             )
             return {
                 "action": "invalidated",
                 "cancelled_tickets": tickets_to_cancel,
-                "closed_positions": [],
-                "triggered_strategic_review": False,
+                "closed_positions": closed_positions,
+                "triggered_strategic_review": triggered_review,
             }
 
         if refreshing:
@@ -625,6 +650,25 @@ class PatrolPipeline:
                     action_taken="blocked_overlapping_zone",
                     summary=f"持仓 #{pos.get('ticket')} 开仓价 {pos_open} 落在新剧本入场区",
                     details={"ticket": pos.get("ticket"), "open_price": pos_open},
+                )
+
+        # ── 步骤 3.5：高危宏观事件黑窗阻断（CPI / 非农 NFP / FOMC / 自定义黑窗） ──────
+        if self._macro_events is not None:
+            macro_window = await self._macro_events.get_window(sym_upper)
+            if macro_window.get("blackout_active") is True:
+                active_titles = ", ".join(
+                    str(e.get("title", "Macro Event"))
+                    for e in (macro_window.get("active_events") or [])
+                )
+                return await self._log_patrol(
+                    account_id=acct_upper,
+                    symbol=sym_upper,
+                    plan_id=plan_id,
+                    timeframe=timeframe,
+                    bar_time=bar_time,
+                    action_taken="blocked_macro_blackout",
+                    summary=f"高危宏观数据黑窗禁开新仓（{active_titles}），0 token 退出",
+                    details={"macro_window": macro_window},
                 )
 
         # ── 步骤 4：前置闯关门禁 + 严格近区预筛（0 token 直接退出） ───────────────────
@@ -1137,12 +1181,20 @@ class PatrolPipeline:
             plan_ctx["gate_trigger_mode"] = str(plan_payload.get("gate_trigger_mode") or "touch")
             plan_ctx["gate_triggered"] = bool(plan_payload.get("gate_triggered", False))
 
+        sym_for_spread = str(plan.get("symbol") or "")
+        spread_info = normalize_tick_spread(
+            sym_for_spread,
+            raw_spread_points=float(spread or 0.0),
+        )
         context = {
-            "symbol": plan.get("symbol") or "",
+            "symbol": sym_for_spread,
             "timeframe": timeframe,
             "plan": plan_ctx,
             "current_price": current_price,
-            "spread": spread,
+            "spread": spread_info["spread_points"],
+            "spread_points": spread_info["spread_points"],
+            "spread_price": spread_info["spread_price"],
+            "spread_unit": "points",
             "positions_count": len(positions),
             "pending_tickets": pending_tickets,
             "candlestick_signals": extract_patrol_candlestick_signals(recent_bars),

@@ -1,25 +1,54 @@
-import { startTransition, useEffect, useRef, useState } from 'react'
+import { startTransition, useCallback, useEffect, useRef, useState } from 'react'
 import {
   getAccountDetail,
+  getAgentAccountCockpit,
   resolveDashboardToken,
   type AccountDetail,
+  type AgentAccountCockpitResponse,
   type DecisionEvent
 } from '../../lib/api'
 import { connectEventStream } from '../../lib/events'
 import { DashboardShell } from '../../components/dashboard-shell'
+import { DualLayerCockpitPanel } from '../../components/dual-layer-cockpit'
 import { EmptyState, JsonPreview, Panel, ToneBadge } from '../../components/ui'
 import { formatMoney, formatNumber, formatTimestamp } from '../../lib/format'
 
 export function AccountDetailPage({
   accountId,
-  initialData
+  initialData,
+  initialAgentData
 }: {
   accountId: string
   initialData?: AccountDetail
+  initialAgentData?: AgentAccountCockpitResponse
 }) {
   const [data, setData] = useState<AccountDetail | null>(initialData ?? null)
+  const [agentCockpit, setAgentCockpit] = useState<AgentAccountCockpitResponse | null>(
+    initialAgentData ?? null
+  )
+  const [selectedSymbol, setSelectedSymbol] = useState<string>(
+    initialAgentData?.selected_symbol ?? ''
+  )
+  const selectedSymbolRef = useRef(selectedSymbol)
+  useEffect(() => {
+    selectedSymbolRef.current = selectedSymbol
+  }, [selectedSymbol])
   const [error, setError] = useState('')
   const refreshSeq = useRef(0)
+
+  const loadAgentCockpit = useCallback((sym?: string) => {
+    if (!accountId) return
+    void getAgentAccountCockpit(accountId, sym || undefined)
+      .then((res) => {
+        startTransition(() => {
+          setAgentCockpit(res)
+          setSelectedSymbol(res.selected_symbol)
+        })
+      })
+      .catch(() => {
+        // 旧单层模式或无权限时静默退回基础详情视图
+      })
+  }, [accountId])
 
   useEffect(() => {
     if (!accountId || initialData) {
@@ -43,10 +72,14 @@ export function AccountDetailPage({
         }
       })
 
+    if (!initialAgentData) {
+      loadAgentCockpit(selectedSymbolRef.current)
+    }
+
     return () => {
       cancelled = true
     }
-  }, [accountId, initialData])
+  }, [accountId, initialData, initialAgentData, loadAgentCockpit])
 
   // WebSocket 实时订阅:该账户的账户/分析/策略事件到达时拉取最新详情。
   useEffect(() => {
@@ -63,6 +96,7 @@ export function AccountDetailPage({
       }
       const seq = refreshSeq.current + 1
       refreshSeq.current = seq
+      loadAgentCockpit(selectedSymbolRef.current)
       void getAccountDetail(accountId)
         .then((next) => {
           if (refreshSeq.current !== seq) {
@@ -77,7 +111,7 @@ export function AccountDetailPage({
           // 实时刷新失败保留当前数据;错误已由初始加载路径呈现
         })
     })
-  }, [accountId])
+  }, [accountId, loadAgentCockpit])
 
   return (
     <DashboardShell
@@ -148,6 +182,18 @@ export function AccountDetailPage({
               </div>
             </Panel>
           </div>
+
+          {agentCockpit ? (
+            <DualLayerCockpitPanel
+              accountId={accountId}
+              cockpit={agentCockpit}
+              onSelectSymbol={(sym) => {
+                setSelectedSymbol(sym)
+                loadAgentCockpit(sym)
+              }}
+              onRefresh={() => loadAgentCockpit(selectedSymbol)}
+            />
+          ) : null}
 
           <DecisionCockpit data={data} />
 

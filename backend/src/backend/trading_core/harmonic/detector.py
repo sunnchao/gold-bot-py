@@ -1466,7 +1466,7 @@ def detect_forming_patterns(
                 )
                 for item in matches:
                     window_has_xabcd = True
-                    key = (
+                    key: tuple[Any, ...] = (
                         item["type"],
                         item["direction"],
                         item["xPrice"],

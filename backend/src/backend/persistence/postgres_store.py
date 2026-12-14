@@ -108,7 +108,7 @@ def _postgres_migration_statements(migration: Migration) -> list[str]:
     # AUTOINCREMENT → BIGSERIAL (strategy_memory_logs id column is version 18)
     if migration.version in {5, 11, 18}:
         sql = sql.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "BIGSERIAL PRIMARY KEY")
-    if migration.version in {8, 9, 10}:
+    if migration.version in {8, 9, 10, 20}:
         sql = sql.replace("ADD COLUMN ", "ADD COLUMN IF NOT EXISTS ")
     # SQLite partial-index WHERE clause is PG-compatible; no rewrite needed.
     # SQLite REAL → PG DOUBLE PRECISION is semantically equivalent; no rewrite needed.

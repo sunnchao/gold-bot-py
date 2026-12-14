@@ -829,7 +829,15 @@ async def handle_trade_history(
         if raw is None or not isinstance(raw, dict):
             continue
         magic = _ts_number(raw.get("magic"))
-        strategy = DEFAULT_STRATEGY_MAPPING.get(_ts_number_string(magic), "unknown")
+        comment_str = _ts_string(raw.get("comment"))
+        from_comment = strategy_from_comment(comment_str) if comment_str else ""
+        raw_strategy = _ts_string(raw.get("strategy")).strip()
+        if len(from_comment) > 0:
+            strategy = from_comment
+        elif len(raw_strategy) > 0 and _is_ea_strategy_name(raw_strategy):
+            strategy = raw_strategy
+        else:
+            strategy = DEFAULT_STRATEGY_MAPPING.get(_ts_number_string(magic), "unknown")
         open_time = normalize_mt_time(raw.get("open_time"))
         close_time = normalize_mt_time(raw.get("close_time"))
         open_ms = _parse_date_millis(open_time)
@@ -842,11 +850,14 @@ async def handle_trade_history(
         if side_raw is None:
             side_raw = raw.get("type", "")
         ticket = _ts_number(raw.get("ticket"))
+        position_id = _ts_number(raw.get("position_id"))
         profit = _ts_number(raw.get("profit"))
         account_str = _ts_string(raw.get("account_id"))
         trade = {
             "account_id": account_str,
             "ticket": ticket,
+            "position_id": int(position_id) if isinstance(position_id, (int, float)) else 0,
+            "comment": comment_str,
             "magic": magic,
             "symbol": str(raw.get("symbol", "")),
             "strategy": strategy,
@@ -945,12 +956,24 @@ def _parse_date_millis(value: str) -> float | None:
 # ---------------------------------------------------------------- EA 版本/下载(app.ts)
 
 
+def _resolve_ea_dir(release_root: str | Path, ea_dir: str) -> Path:
+    """兼容容器发布目录 apps/app-mt/{mt4_ea,mt5_ea} 与源码目录 scripts/{mt4_ea,mt5_ea}。"""
+    root = Path(release_root)
+    primary = root / "apps" / "app-mt" / ea_dir
+    if primary.exists():
+        return primary
+    alt = root / "scripts" / ea_dir
+    if alt.exists():
+        return alt
+    return primary
+
+
 def current_ea_release(release_root: str | Path, platform: str = "mt4") -> dict:
-    """等价 currentEaRelease:读 apps/app-mt/{mt4_ea,mt5_ea}/version.json。"""
+    """等价 currentEaRelease:读 apps/app-mt/{mt4_ea,mt5_ea}/version.json（回退 scripts/）。"""
     fallback = {"version": "0.0.0", "build": 0, "changelog": ""}
     is_mt5 = platform.lower() == "mt5"
     ea_dir = "mt5_ea" if is_mt5 else "mt4_ea"
-    version_file = Path(release_root) / "apps" / "app-mt" / ea_dir / "version.json"
+    version_file = _resolve_ea_dir(release_root, ea_dir) / "version.json"
     try:
         raw = version_file.read_text(encoding="utf-8")
     except FileNotFoundError:
@@ -996,7 +1019,7 @@ def ea_download_response(release_root: str | Path, platform: str = "mt4") -> Jso
     is_mt5 = platform.lower() == "mt5"
     filename = "GoldBolt_Client.mq5" if is_mt5 else "GoldBolt_Client.mq4"
     ea_dir = "mt5_ea" if is_mt5 else "mt4_ea"
-    file_path = Path(release_root) / "apps" / "app-mt" / ea_dir / filename
+    file_path = _resolve_ea_dir(release_root, ea_dir) / filename
     try:
         payload = file_path.read_bytes()
     except OSError:

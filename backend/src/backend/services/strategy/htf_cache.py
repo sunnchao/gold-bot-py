@@ -8,8 +8,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import math
 from typing import Any
 
 from backend.agents.agents._support import analyze_chanlun, analyze_elliott_wave
@@ -38,11 +40,95 @@ from backend.trading_core.indicators.index import (
     rsi as _rsi,
 )
 
-__all__ = ["HtfStructureRefreshService", "load_bars_ascending"]
+__all__ = [
+    "HtfStructureRefreshService",
+    "align_bars_to_close_boundary",
+    "load_bars_ascending",
+    "select_closed_bars_for_anchor",
+]
 
 _logger = logging.getLogger("goldbot.strategy.htf_cache")
 
 _STRUCTURE_TFS = ("D1", "H4", "H1", "M30", "M15")
+_TF_SECONDS: dict[str, int] = {
+    "M1": 60,
+    "M5": 300,
+    "M15": 900,
+    "M30": 1800,
+    "H1": 3600,
+    "H4": 14400,
+    "D1": 86400,
+}
+
+
+def _bar_epoch_sec(bar: EaRecord) -> int:
+    raw = bar.get("bar_time", bar.get("time"))
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        val = int(raw)
+        return val // 1000 if val > 10_000_000_000 else val
+    if isinstance(raw, str) and raw.strip().isdigit():
+        val = int(raw.strip())
+        return val // 1000 if val > 10_000_000_000 else val
+    return 0
+
+
+def compute_close_end_ts(trigger_timeframe: str, bar_time: str | int) -> int:
+    """由触发周期与已收盘 K 线开盘时间戳计算真实收盘截止时刻（秒）。"""
+    tf_sec = _TF_SECONDS.get(trigger_timeframe.strip().upper(), 0)
+    if tf_sec <= 0:
+        return 0
+    try:
+        raw_val = int(str(bar_time).strip())
+    except (TypeError, ValueError):
+        return 0
+    if raw_val <= 0:
+        return 0
+    if raw_val > 10_000_000_000:
+        raw_val //= 1000
+    return raw_val + tf_sec
+
+
+def align_bars_to_close_boundary(
+    bars: list[dict[str, Any]],
+    timeframe: str,
+    *,
+    trigger_timeframe: str,
+    close_end_ts: int,
+) -> list[dict[str, Any]]:
+    """对齐多周期 K 线至触发收盘边界：
+    - 同周期/下级周期（tf <= trigger_tf）：剔除 `bar_time >= close_end_ts` 的刚开盘 1 秒新芽线（shift=0），
+      100% 保留截至最新收盘时刻（如最近走完的 1 小时）的完整数据；
+    - 上级周期（tf > trigger_tf，如 H1 收盘时的 H4/D1）：保留 `bar_time < close_end_ts` 的当根形成中 K 线，
+      确保日内/当前 4h 已走出的最新行情与高低极值不丢失（仅剔除恰好在整点刚跳出的未来新芽线）。
+    """
+    if not bars or close_end_ts <= 0:
+        return bars
+    first_ts = _bar_epoch_sec(bars[0])
+    last_ts = _bar_epoch_sec(bars[-1])
+    # 若测试合成数据的时间轴与 bar_time 不在同一纪元区间，不做误裁剪
+    if first_ts <= 0 or last_ts <= 0 or first_ts >= close_end_ts:
+        return bars
+    trimmed = [b for b in bars if 0 < _bar_epoch_sec(b) < close_end_ts]
+    return trimmed if len(trimmed) >= 2 else bars
+
+
+def select_closed_bars_for_anchor(
+    bars: list[dict[str, Any]],
+    timeframe: str,
+    *,
+    close_end_ts: int,
+) -> list[dict[str, Any]]:
+    """选取已完整收盘的 K 线序列用于 Pivot 等静态基准锚计算（防止盘中未走完的 D1/H4 K 线引发每小时失锚撤单）。"""
+    if len(bars) < 2:
+        return bars
+    tf_sec = _TF_SECONDS.get(timeframe.strip().upper(), 0)
+    if close_end_ts > 0 and tf_sec > 0:
+        first_ts = _bar_epoch_sec(bars[0])
+        if 0 < first_ts < close_end_ts:
+            closed = [b for b in bars if 0 < _bar_epoch_sec(b) + tf_sec <= close_end_ts]
+            if closed:
+                return closed
+    return bars
 
 
 async def load_bars_ascending(
@@ -107,11 +193,29 @@ class HtfStructureRefreshService:
     def get_cached(self, account_id: str, symbol: str) -> dict[str, Any] | None:
         return self._cache.get((account_id.strip().upper(), symbol.strip().upper()))
 
-    async def get_or_refresh_context(self, account_id: str, symbol: str) -> dict[str, Any]:
+    async def get_or_refresh_context(
+        self,
+        account_id: str,
+        symbol: str,
+        *,
+        trigger_timeframe: str = "H1",
+        bar_time: str = "",
+    ) -> dict[str, Any]:
+        close_end_ts = compute_close_end_ts(trigger_timeframe, bar_time)
         cached = self.get_cached(account_id, symbol)
-        if cached is not None:
+        if (
+            cached is not None
+            and close_end_ts > 0
+            and cached.get("close_end_ts") == close_end_ts
+            and cached.get("trigger_timeframe") == trigger_timeframe.strip().upper()
+        ):
             return cached
-        return await self.refresh_structure(account_id, symbol)
+        return await self.refresh_structure(
+            account_id,
+            symbol,
+            trigger_timeframe=trigger_timeframe,
+            bar_time=bar_time,
+        )
 
     async def refresh_structure(
         self,
@@ -122,16 +226,38 @@ class HtfStructureRefreshService:
     ) -> dict[str, Any]:
         account_key = account_id.strip().upper()
         symbol_key = symbol.strip().upper()
+        trigger_tf = trigger_timeframe.strip().upper() or "H1"
+        close_end_ts = compute_close_end_ts(trigger_tf, bar_time)
         sym_precision = get_symbol_profile(symbol_key).pricePrecision
 
         bars_by_tf: dict[str, list[dict[str, Any]]] = {}
+        closed_bars_by_tf: dict[str, list[dict[str, Any]]] = {}
         indicators_by_tf: dict[str, dict[str, Any]] = {}
-        for tf in _STRUCTURE_TFS:
-            tf_bars = await load_bars_ascending(self._store, account_id, symbol_key, tf, limit=300)
+        raw_tf_batches = await asyncio.gather(
+            *(
+                load_bars_ascending(self._store, account_id, symbol_key, tf, limit=300)
+                for tf in _STRUCTURE_TFS
+            )
+        )
+        for tf, raw_tf_bars in zip(_STRUCTURE_TFS, raw_tf_batches, strict=True):
+            tf_bars = align_bars_to_close_boundary(
+                raw_tf_bars,
+                tf,
+                trigger_timeframe=trigger_tf,
+                close_end_ts=close_end_ts,
+            )
+            closed_tf_bars = select_closed_bars_for_anchor(
+                tf_bars,
+                tf,
+                close_end_ts=close_end_ts,
+            )
             bars_by_tf[tf] = tf_bars
+            closed_bars_by_tf[tf] = closed_tf_bars
             if tf_bars:
                 indicators_by_tf[tf] = _extract_indicator_summary(
-                    tf_bars, price_precision=sym_precision
+                    tf_bars,
+                    closed_anchor_bars=closed_tf_bars,
+                    price_precision=sym_precision,
                 )
 
         wave_summary: dict[str, Any] = {}
@@ -271,7 +397,7 @@ class HtfStructureRefreshService:
                             }
                         )
 
-            # 4) 局部摆动点 & Pivot 点位
+            # 4) 局部摆动点 & Pivot 点位（Pivot 严格取已完整收盘 K 线，避免盘中 H4/D1 未走完引发每小时失锚撤单）
             bar_data = _to_bar_data(tf_bars[-120:])
             swings_sr = calculate_swing_points(bar_data, lookback=10)
             for idx, pt in enumerate(swings_sr.highs[-2:], start=1):
@@ -296,7 +422,10 @@ class HtfStructureRefreshService:
                             "description": f"{tf} 结构摆动低点 @ {pt.price}",
                         }
                     )
-            pivot = calculate_pivot_points(bar_data)
+
+            closed_tf_bars = closed_bars_by_tf.get(tf) or tf_bars
+            closed_anchor_data = _to_bar_data(closed_tf_bars[-5:])
+            pivot = calculate_pivot_points(closed_anchor_data)
             if pivot is not None:
                 for label, p_val in (
                     ("PP", pivot.pivot),
@@ -313,15 +442,43 @@ class HtfStructureRefreshService:
                                 "timeframe": tf,
                                 "kind": "pivot",
                                 "price": p_rounded,
-                                "description": f"{tf} Pivot {label} @ {p_rounded}",
+                                "description": f"{tf} 已收盘基准 Pivot {label} @ {p_rounded}",
                             }
                         )
+
+            # 当 D1 / H4 当前周期仍在形成中（len(tf_bars) > len(closed_tf_bars)），
+            # 额外暴露截至最新一小时的日内/当根实时高低极值
+            if tf in ("D1", "H4") and len(tf_bars) > len(closed_tf_bars):
+                forming_bar = tf_bars[-1]
+                intraday_high = round(_safe_float(forming_bar.get("high")), sym_precision)
+                intraday_low = round(_safe_float(forming_bar.get("low")), sym_precision)
+                if intraday_high > 0:
+                    candidate_structures.append(
+                        {
+                            "id": f"{tf}_INTRADAY_HIGH",
+                            "timeframe": tf,
+                            "kind": "intraday_extreme_high",
+                            "price": intraday_high,
+                            "description": f"{tf} 当期已走出实时高点 @ {intraday_high}",
+                        }
+                    )
+                if intraday_low > 0:
+                    candidate_structures.append(
+                        {
+                            "id": f"{tf}_INTRADAY_LOW",
+                            "timeframe": tf,
+                            "kind": "intraday_extreme_low",
+                            "price": intraday_low,
+                            "description": f"{tf} 当期已走出实时低点 @ {intraday_low}",
+                        }
+                    )
 
         snapshot: dict[str, Any] = {
             "account_id": account_id,
             "symbol": symbol_key,
-            "trigger_timeframe": trigger_timeframe.strip().upper(),
+            "trigger_timeframe": trigger_tf,
             "bar_time": bar_time,
+            "close_end_ts": close_end_ts,
             "indicators": indicators_by_tf,
             "wave": wave_summary,
             "chanlun": chanlun_summary,
@@ -348,10 +505,21 @@ def _infer_price_decimals(ref_price: float) -> int:
     return 5
 
 
+def _finite_round(value: Any, ndigits: int) -> float | None:
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return None
+    return round(f, ndigits) if math.isfinite(f) else None
+
+
 def _extract_indicator_summary(
-    bars: list[EaRecord], *, price_precision: int | None = None
+    bars: list[EaRecord],
+    *,
+    closed_anchor_bars: list[EaRecord] | None = None,
+    price_precision: int | None = None,
 ) -> dict[str, Any]:
-    """提取最新一根 K 线的指标摘要；按品种动态保留小数精度（兼容 5 位外汇直盘、3 位日元/白银、2 位黄金/股指）。"""
+    """提取最新一根 K 线的指标摘要；按品种动态保留小数精度并严防 NaN/Inf 导致 JSON 序列化 500。"""
     if not bars:
         return {}
     latest_bar = bars[-1]
@@ -376,7 +544,12 @@ def _extract_indicator_summary(
     summary: dict[str, Any] = {}
     for field in fields:
         if field in latest_bar and latest_bar[field] is not None:
-            summary[field] = latest_bar[field]
+            raw_v = latest_bar[field]
+            if isinstance(raw_v, (int, float)) and not isinstance(raw_v, bool):
+                if math.isfinite(float(raw_v)):
+                    summary[field] = raw_v
+            else:
+                summary[field] = raw_v
 
     closes = [float(b.get("close", 0) or 0) for b in bars]
     highs = [float(b.get("high", 0) or 0) for b in bars]
@@ -391,26 +564,64 @@ def _extract_indicator_summary(
     )
     osc_dec = max(3, price_dec)
 
+    def _put_if_finite(key: str, val: Any, dec: int) -> None:
+        if key in summary:
+            return
+        r = _finite_round(val, dec)
+        if r is not None:
+            summary[key] = r
+
     try:
         for period, key in ((20, "ema20"), (50, "ema50"), (200, "ema200")):
             if key not in summary and len(closes) >= period:
-                summary[key] = round(_ema(closes, period)[-1], price_dec)
+                _put_if_finite(key, _ema(closes, period)[-1], price_dec)
         if "rsi" not in summary and len(closes) >= 15:
-            summary["rsi"] = round(_rsi(closes, 14)[-1], 2)
+            rsi_val = _rsi(closes, 14)[-1]
+            # 单边全涨/全跌 14 根时部分实现可能出 NaN，按金融定义收敛为 100 / 0 或忽略 NaN
+            if isinstance(rsi_val, float) and math.isnan(rsi_val):
+                diffs = [closes[i] - closes[i - 1] for i in range(len(closes) - 14, len(closes))]
+                if all(d >= 0 for d in diffs) and any(d > 0 for d in diffs):
+                    rsi_val = 100.0
+                elif all(d <= 0 for d in diffs) and any(d < 0 for d in diffs):
+                    rsi_val = 0.0
+            _put_if_finite("rsi", rsi_val, 2)
         if "atr" not in summary and len(closes) >= 15:
-            summary["atr"] = round(_atr(highs, lows, closes, 14)[-1], osc_dec)
+            _put_if_finite("atr", _atr(highs, lows, closes, 14)[-1], osc_dec)
         if "adx" not in summary and len(closes) >= 29:
-            summary["adx"] = round(_adx(highs, lows, closes, 14)[-1], 2)
+            _put_if_finite("adx", _adx(highs, lows, closes, 14)[-1], 2)
         if "macd" not in summary and len(closes) >= 35:
             macd_pack = _macd(closes)
-            summary["macd"] = round(macd_pack["macd"][-1], osc_dec)
-            summary["macd_signal"] = round(macd_pack["signal"][-1], osc_dec)
-            summary["macd_hist"] = round(macd_pack["histogram"][-1], osc_dec)
+            _put_if_finite("macd", macd_pack["macd"][-1], osc_dec)
+            _put_if_finite("macd_signal", macd_pack["signal"][-1], osc_dec)
+            _put_if_finite("macd_hist", macd_pack["histogram"][-1], osc_dec)
         if "bb_upper" not in summary and len(closes) >= 20:
             bb = _bollinger(closes, 20, 2.0)
-            summary["bb_upper"] = round(bb["upper"][-1], price_dec)
-            summary["bb_middle"] = round(bb["mid"][-1], price_dec)
-            summary["bb_lower"] = round(bb["lower"][-1], price_dec)
+            _put_if_finite("bb_upper", bb["upper"][-1], price_dec)
+            _put_if_finite("bb_middle", bb["mid"][-1], price_dec)
+            _put_if_finite("bb_lower", bb["lower"][-1], price_dec)
+
+        # 补齐已收盘基准 Pivot（pp/r1/r2/s1/s2）与近期波段 Fib（fib_236..786），消除 Specialist null 输入
+        anchor_src = closed_anchor_bars if closed_anchor_bars else bars
+        pivot_obj = calculate_pivot_points(_to_bar_data(anchor_src[-3:]))
+        if pivot_obj is not None:
+            summary.setdefault("pp", round(pivot_obj.pivot, price_dec))
+            summary.setdefault("r1", round(pivot_obj.r1, price_dec))
+            summary.setdefault("r2", round(pivot_obj.r2, price_dec))
+            summary.setdefault("s1", round(pivot_obj.s1, price_dec))
+            summary.setdefault("s2", round(pivot_obj.s2, price_dec))
+
+        window_highs = [h for h in highs[-60:] if h > 0]
+        window_lows = [lw for lw in lows[-60:] if lw > 0]
+        if window_highs and window_lows:
+            hi = max(window_highs)
+            lo = min(window_lows)
+            span = hi - lo
+            if span > 0:
+                summary.setdefault("fib_236", round(hi - span * 0.236, price_dec))
+                summary.setdefault("fib_382", round(hi - span * 0.382, price_dec))
+                summary.setdefault("fib_500", round(hi - span * 0.500, price_dec))
+                summary.setdefault("fib_618", round(hi - span * 0.618, price_dec))
+                summary.setdefault("fib_786", round(hi - span * 0.786, price_dec))
     except (IndexError, ValueError, ZeroDivisionError) as exc:  # 指标计算失败不应中断结构刷新
         _logger.warning("indicator computation failed: %s", exc)
     return summary

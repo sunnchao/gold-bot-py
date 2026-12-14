@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
-import re
+import json
 from typing import Any
 
+from backend.agents.config.symbol_profile import canonicalize_broker_symbol, get_symbol_profile
+from backend.persistence.records import EaRecord
 from backend.persistence.store import EaStore
+from backend.persistence.strategy_support import parse_split_leg_tickets
 from backend.services.strategy.plan_cache import StrategyPlanStateManager
 
 __all__ = [
@@ -13,9 +16,6 @@ __all__ = [
     "reconcile_patrol_order_result",
     "record_closed_trades_to_memory",
 ]
-
-_LEG_A_RE = re.compile(r"A=(\d+)")
-_LEG_B_RE = re.compile(r"B=(\d+)")
 
 
 def _ticket_from_command_id(command_id: str) -> int:
@@ -72,18 +72,7 @@ def parse_split_tickets(ticket: int | None, error_text: str) -> list[int]:
     - `split_pending;A=2001_0.06;B=2002_0.04`
     - 无拆单仅 `ticket=1001`
     """
-    out: list[int] = []
-    for regex in (_LEG_A_RE, _LEG_B_RE):
-        match = regex.search(error_text or "")
-        if match:
-            val = int(match.group(1))
-            if val > 0 and val not in out:
-                out.append(val)
-    if ticket is not None and not isinstance(ticket, bool):
-        main_tid = int(ticket)
-        if main_tid > 0 and main_tid not in out:
-            out.append(main_tid)
-    return out
+    return parse_split_leg_tickets(ticket, error_text)[2]
 
 
 async def reconcile_patrol_order_result(
@@ -240,59 +229,254 @@ async def _has_filled_trade_for_tickets(
         if int(pos.get("ticket", 0) or 0) in candidate_tickets:
             return True
     for trade in await store.list_closed_trades(account_id, limit=50):
-        if int(trade.get("ticket", 0) or 0) in candidate_tickets:
+        tid = int(trade.get("ticket", 0) or 0)
+        pos_id = int(trade.get("position_id", 0) or 0)
+        if tid in candidate_tickets or (pos_id > 0 and pos_id in candidate_tickets):
             return True
     return False
+
+
+def _decode_plan_payload(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            return parsed if isinstance(parsed, dict) else {}
+        except (TypeError, ValueError):
+            return {}
+    return {}
+
+
+def _resolve_canonical_account_symbol(
+    raw_symbol: str,
+    matched_plan: EaRecord | None,
+    account_symbols: list[str],
+) -> str:
+    if matched_plan is not None:
+        plan_sym = str(matched_plan.get("symbol") or "").strip().upper()
+        if plan_sym:
+            return plan_sym
+    sym_upper = raw_symbol.strip().upper()
+    target_canon = canonicalize_broker_symbol(sym_upper)
+    for candidate in account_symbols:
+        cand_up = candidate.strip().upper()
+        if cand_up == sym_upper:
+            return cand_up
+    for candidate in account_symbols:
+        cand_up = candidate.strip().upper()
+        if cand_up and canonicalize_broker_symbol(cand_up) == target_canon:
+            return cand_up
+    return sym_upper
+
+
+def _match_plan_for_closed_trade(
+    trade: EaRecord,
+    recent_plans: list[EaRecord],
+    command_plan_by_ticket: dict[int, str],
+    plans_by_id: dict[str, EaRecord],
+) -> EaRecord | None:
+    existing_plan_id = str(trade.get("plan_id") or "").strip()
+    if existing_plan_id and existing_plan_id in plans_by_id:
+        return plans_by_id[existing_plan_id]
+
+    ticket = int(trade.get("ticket", 0) or 0)
+    pos_id = int(trade.get("position_id", 0) or 0)
+    probe_ids = [t for t in (pos_id, ticket) if t > 0]
+
+    # 1) active_tickets 直接命中（兼容 MT4 order ticket 与 MT5 position_id）
+    for pid in probe_ids:
+        for plan in recent_plans:
+            active = [int(t) for t in (plan.get("active_tickets") or []) if int(t) > 0]
+            if pid in active:
+                return plan
+
+    # 2) 历史下单指令拆单号反查（即使 active_tickets 已被清理仍可追溯）
+    for pid in probe_ids:
+        cmd_plan_id = command_plan_by_ticket.get(pid)
+        if cmd_plan_id and cmd_plan_id in plans_by_id:
+            return plans_by_id[cmd_plan_id]
+
+    # 3) 旧版 MT5 EA 仅上报 dealTicket 无 position_id 时的同品种同向已下单剧本兜底匹配
+    trade_canon = canonicalize_broker_symbol(str(trade.get("symbol") or ""))
+    side = str(trade.get("side") or "").strip().upper()
+    expected_bias = "buy" if side == "BUY" else ("sell" if side == "SELL" else "")
+    if expected_bias and trade_canon:
+        for plan in recent_plans:
+            if canonicalize_broker_symbol(str(plan.get("symbol") or "")) != trade_canon:
+                continue
+            if str(plan.get("bias") or "").strip().lower() != expected_bias:
+                continue
+            if int(plan.get("orders_placed", 0) or 0) > 0 or (plan.get("active_tickets") or []):
+                return plan
+    return None
+
+
+def _classify_close_outcome(
+    *,
+    side: str,
+    open_p: float,
+    close_p: float,
+    profit: float,
+    matched_plan: EaRecord | None,
+) -> tuple[str, float | None]:
+    realized_r: float | None = None
+    outcome = "WIN" if profit > 0 else ("LOSS" if profit < 0 else "BE")
+    if matched_plan is None or open_p <= 0 or close_p <= 0:
+        return outcome, realized_r
+
+    sl = float(matched_plan.get("stop_loss") or 0)
+    tp1 = float(matched_plan.get("take_profit_1") or 0)
+    tp2 = float(matched_plan.get("take_profit_2") or 0)
+    inv = float(matched_plan.get("invalidation_price") or 0)
+    signed_move = (close_p - open_p) if side == "BUY" else (open_p - close_p)
+
+    if sl > 0 and abs(open_p - sl) > 1e-9:
+        realized_r = round(signed_move / abs(open_p - sl), 2)
+
+    tol = max(open_p * 0.0005, 1e-5)
+    if tp2 > 0 and ((side == "BUY" and close_p >= tp2 - tol) or (side == "SELL" and close_p <= tp2 + tol)):
+        outcome = "TP2"
+    elif tp1 > 0 and ((side == "BUY" and close_p >= tp1 - tol) or (side == "SELL" and close_p <= tp1 + tol)):
+        outcome = "TP1"
+    elif abs(close_p - open_p) <= tol * 1.5:
+        outcome = "BE"
+    elif sl > 0 and ((side == "BUY" and close_p <= sl + tol) or (side == "SELL" and close_p >= sl - tol)):
+        outcome = "SL"
+    elif inv > 0 and ((side == "BUY" and close_p <= inv + tol) or (side == "SELL" and close_p >= inv - tol)):
+        outcome = "INVALIDATION_EXIT"
+    return outcome, realized_r
 
 
 async def record_closed_trades_to_memory(
     store: EaStore,
     account_id: str,
     seen_tickets: set[tuple[str, int]] | None = None,
+    state_manager: StrategyPlanStateManager | None = None,
 ) -> int:
-    """将已平仓的 `ai_signal` 交易摘要幂等写入 `strategy_memory_logs`（Spec §5.2）。"""
+    """将已平仓 `ai_signal` 交易因果归因（关联 `plan_id` / `skills_used` / `R`）幂等写入记忆表。"""
     trades = await store.list_closed_trades(account_id, limit=50)
+    if not trades:
+        return 0
+
+    recent_plans = await store.list_strategy_plans(account_id, limit=40)
+    plans_by_id = {str(p["plan_id"]): p for p in recent_plans if p.get("plan_id")}
+    account_symbols = await store.list_symbols(account_id)
+
+    command_plan_by_ticket: dict[int, str] = {}
+    for cmd in await store.list_commands(account_id):
+        if str(cmd.get("action") or "").strip().upper() != "SIGNAL":
+            continue
+        c_plan = str(cmd.get("plan_id") or "").strip()
+        if not c_plan:
+            continue
+        raw_tid = cmd.get("ticket")
+        main_tid = int(raw_tid) if isinstance(raw_tid, (int, float)) and not isinstance(raw_tid, bool) else None
+        for parsed_tid in parse_split_tickets(main_tid, str(cmd.get("error_text") or "")):
+            command_plan_by_ticket.setdefault(parsed_tid, c_plan)
+
     logged = 0
     existing_by_sym: dict[str, str] = {}
+    acc_upper = account_id.strip().upper()
 
     for trade in reversed(trades):
         strategy = str(trade.get("strategy", "")).strip().lower()
-        if strategy != "ai_signal":
+        comment = str(trade.get("comment", "") or "").strip()
+        if strategy != "ai_signal" and not comment.startswith("GB_ai_signal"):
             continue
         ticket = int(trade.get("ticket", 0) or 0)
         if ticket <= 0:
             continue
-        sym_upper = str(trade.get("symbol", "")).strip().upper()
-        if not sym_upper:
+        raw_sym = str(trade.get("symbol", "")).strip().upper()
+        if not raw_sym:
             continue
-        key = (account_id.strip().upper(), ticket)
+        key = (acc_upper, ticket)
         if seen_tickets is not None and key in seen_tickets:
             continue
 
+        existing_pid = str(trade.get("plan_id") or "").strip()
+        if existing_pid and existing_pid not in plans_by_id:
+            loaded_existing = await store.get_strategy_plan(existing_pid)
+            if loaded_existing is not None:
+                plans_by_id[existing_pid] = loaded_existing
+        for pid in (int(trade.get("position_id", 0) or 0), ticket):
+            if pid <= 0:
+                continue
+            cmd_plan_id = command_plan_by_ticket.get(pid)
+            if cmd_plan_id and cmd_plan_id not in plans_by_id:
+                loaded_plan = await store.get_strategy_plan(cmd_plan_id)
+                if loaded_plan is not None:
+                    plans_by_id[cmd_plan_id] = loaded_plan
+
+        matched_plan = _match_plan_for_closed_trade(
+            trade, recent_plans, command_plan_by_ticket, plans_by_id
+        )
+        resolved_plan_id = (
+            str(matched_plan["plan_id"])
+            if matched_plan is not None and matched_plan.get("plan_id")
+            else (str(trade.get("plan_id")).strip() if trade.get("plan_id") else None)
+        )
+        sym_upper = _resolve_canonical_account_symbol(raw_sym, matched_plan, account_symbols)
+
+        # 回写 plan_id 到 closed_trades 以便长期绩效统计与驾驶舱归因查询
+        if resolved_plan_id and trade.get("plan_id") != resolved_plan_id:
+            await store.save_closed_trade({**trade, "plan_id": resolved_plan_id, "strategy": "ai_signal"})
+
+        # 清理已平仓订单在原剧本 active_tickets 中的残留
+        if matched_plan is not None and resolved_plan_id:
+            pos_id = int(trade.get("position_id", 0) or 0)
+            active_list = [int(t) for t in (matched_plan.get("active_tickets") or []) if int(t) > 0]
+            cleaned_active = [t for t in active_list if t not in {ticket, pos_id}]
+            if len(cleaned_active) != len(active_list):
+                updated_plan = await store.update_strategy_plan_execution(
+                    resolved_plan_id, active_tickets=cleaned_active
+                )
+                matched_plan["active_tickets"] = cleaned_active
+                if updated_plan is not None and state_manager is not None:
+                    if str(updated_plan.get("status", "")).lower() in ("active", "refreshing"):
+                        await state_manager.sync_plan(updated_plan)
+
         if sym_upper not in existing_by_sym:
-            recent = await store.get_recent_memory_logs(account_id, sym_upper, limit=20)
+            recent = await store.get_recent_memory_logs(
+                account_id, sym_upper, limit=25, event_types=("trade_closed",)
+            )
             existing_by_sym[sym_upper] = "\n".join(str(r.get("summary", "")) for r in recent)
         if f"#{ticket}" in existing_by_sym[sym_upper]:
             if seen_tickets is not None:
                 seen_tickets.add(key)
             continue
 
+        precision = max(0, int(get_symbol_profile(sym_upper).pricePrecision))
         side = str(trade.get("side", "")).strip().upper() or "TRADE"
         open_p = float(trade.get("open_price", 0) or 0)
         close_p = float(trade.get("close_price", 0) or 0)
         profit = float(trade.get("profit", 0) or 0)
         duration = int(trade.get("duration_min", 0) or 0)
+
+        outcome_tag, realized_r = _classify_close_outcome(
+            side=side, open_p=open_p, close_p=close_p, profit=profit, matched_plan=matched_plan
+        )
+        r_part = f" R={realized_r:+.2f}R" if realized_r is not None else ""
+        skills_part = ""
+        if matched_plan is not None:
+            payload = _decode_plan_payload(matched_plan.get("plan_payload_json"))
+            skills = payload.get("skills_used")
+            if isinstance(skills, list) and skills:
+                skills_part = f" skills=[{','.join(str(s) for s in skills[:3])}]"
+
         summary = (
-            f"已平仓 #{ticket} {side} {open_p:.2f}->{close_p:.2f} "
-            f"盈亏={profit:+.2f} 持仓={duration}min"
+            f"已平仓 #{ticket} [{outcome_tag}] {side} "
+            f"{open_p:.{precision}f}->{close_p:.{precision}f} "
+            f"盈亏={profit:+.2f}{r_part} 持仓={duration}min{skills_part}"
         )
         await store.save_strategy_memory_log(
             {
-                "account_id": account_id.strip().upper(),
+                "account_id": acc_upper,
                 "symbol": sym_upper,
-                "plan_id": None,
+                "plan_id": resolved_plan_id,
                 "event_type": "trade_closed",
                 "summary": summary,
+                "dedupe_key": f"trade_closed:{ticket}",
             }
         )
         existing_by_sym[sym_upper] += f"\n{summary}"

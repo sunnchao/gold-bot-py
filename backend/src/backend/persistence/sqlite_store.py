@@ -39,6 +39,7 @@ from backend.persistence.helpers import (
     update_pending_signal_payload,
 )
 from backend.persistence.records import EaRecord, StoredCommand, is_runtime_mode
+from backend.persistence.strategy_support import decode_ticket_list, parse_split_leg_tickets
 
 
 class SqliteEaStore:
@@ -474,6 +475,50 @@ class SqliteEaStore:
                 account=account_id_,
             )
             return [build_runtime_command(row["command_id"], row)[0] for row in rows]
+
+    async def find_signal_command_by_ticket(self, account_id_: str, ticket: int) -> StoredCommand | None:
+        if isinstance(ticket, bool):
+            return None
+        tid = int(ticket or 0)
+        acc = account_id_.strip()
+        if tid <= 0 or not acc:
+            return None
+        acc_variants = list(dict.fromkeys([acc, acc.upper(), acc.lower()]))
+        if len(acc_variants) == 1:
+            account_clause = "account_id = :acc_0"
+        else:
+            placeholders = ", ".join(f":acc_{idx}" for idx in range(len(acc_variants)))
+            account_clause = f"account_id IN ({placeholders})"
+        params: dict[str, Any] = {
+            **{f"acc_{idx}": val for idx, val in enumerate(acc_variants)},
+            "ticket": tid,
+            "ticket_like": f"%{tid}%",
+        }
+        sql = f"""
+            SELECT command_id, account_id, status, source, payload_json, result, ticket,
+                   created_at, delivered_at, acked_at, failed_at, error_text
+            FROM runtime_commands
+            WHERE {account_clause}
+              AND (ticket = :ticket OR error_text LIKE :ticket_like)
+            ORDER BY created_at DESC, command_id DESC
+        """
+        async with self._connect() as conn:
+            rows = await self._rows(conn, sql, **params)
+        for row in rows:
+            cmd = build_runtime_command(row["command_id"], row)[0]
+            if str(cmd.get("action") or "").strip().upper() != "SIGNAL":
+                continue
+            if not str(cmd.get("plan_id") or "").strip():
+                continue
+            raw_tid = cmd.get("ticket")
+            main_tid = (
+                int(raw_tid)
+                if isinstance(raw_tid, (int, float)) and not isinstance(raw_tid, bool)
+                else None
+            )
+            if tid in parse_split_leg_tickets(main_tid, str(cmd.get("error_text") or ""))[2]:
+                return clone_record(cmd)
+        return None
 
     async def has_active_ai_approve_pending(self, account_id_: str, symbol: str, side: str, now_iso: str) -> bool:
         async with self._connect() as conn:
@@ -1069,23 +1114,42 @@ class SqliteEaStore:
 
     # ------------------------------------------------------------------ 已平仓/日权益
     async def save_closed_trade(self, payload: EaRecord) -> None:
+        position_id = int(payload.get("position_id", 0) or 0)
+        raw_plan_id = payload.get("plan_id")
+        plan_id = str(raw_plan_id).strip() if isinstance(raw_plan_id, str) and raw_plan_id.strip() else None
+        comment = str(payload.get("comment", "") or "")
         async with self._connect() as conn:
             await conn.execute(
                 text(
                     """
                     INSERT INTO closed_trades
-                      (account_id, ticket, magic, symbol, strategy, side, open_price, close_price,
-                       lots, profit, open_time, close_time, duration_min)
-                    VALUES (:account_id, :ticket, :magic, :symbol, :strategy, :side, :open_price, :close_price,
-                            :lots, :profit, :open_time, :close_time, :duration_min)
+                      (account_id, ticket, position_id, plan_id, comment, magic, symbol, strategy, side,
+                       open_price, close_price, lots, profit, open_time, close_time, duration_min)
+                    VALUES (:account_id, :ticket, :position_id, :plan_id, :comment, :magic, :symbol,
+                            :strategy, :side, :open_price, :close_price, :lots, :profit, :open_time,
+                            :close_time, :duration_min)
                     ON CONFLICT(account_id, ticket) DO UPDATE SET
-                      profit = excluded.profit, close_price = excluded.close_price,
-                      close_time = excluded.close_time, duration_min = excluded.duration_min
+                      profit = excluded.profit,
+                      close_price = excluded.close_price,
+                      close_time = excluded.close_time,
+                      duration_min = excluded.duration_min,
+                      position_id = CASE
+                        WHEN excluded.position_id > 0 THEN excluded.position_id
+                        ELSE closed_trades.position_id
+                      END,
+                      plan_id = COALESCE(excluded.plan_id, closed_trades.plan_id),
+                      comment = CASE
+                        WHEN excluded.comment != '' THEN excluded.comment
+                        ELSE closed_trades.comment
+                      END
                     """
                 ),
                 {
                     "account_id": payload.get("account_id", ""),
                     "ticket": payload.get("ticket", 0),
+                    "position_id": position_id,
+                    "plan_id": plan_id,
+                    "comment": comment,
                     "magic": payload.get("magic", 0),
                     "symbol": payload.get("symbol", ""),
                     "strategy": payload.get("strategy", ""),
@@ -1107,7 +1171,8 @@ class SqliteEaStore:
                 text(
                     """
                     SELECT account_id, ticket, magic, symbol, strategy, side,
-                           open_price, close_price, lots, profit, open_time, close_time, duration_min
+                           open_price, close_price, lots, profit, open_time, close_time, duration_min,
+                           position_id, plan_id, comment
                     FROM closed_trades
                     WHERE account_id = :account
                     ORDER BY close_time DESC, ticket DESC
@@ -1131,6 +1196,9 @@ class SqliteEaStore:
             "open_time",
             "close_time",
             "duration_min",
+            "position_id",
+            "plan_id",
+            "comment",
         )
         return [dict(zip(keys, row, strict=False)) for row in rows]
 
@@ -1516,6 +1584,50 @@ class SqliteEaStore:
             row = result.fetchone()
         return self._plan_from_row(row) if row is not None else None
 
+    async def find_strategy_plan_by_ticket(
+        self, account_id_: str, ticket: int, symbol: str = ""
+    ) -> EaRecord | None:
+        if isinstance(ticket, bool):
+            return None
+        tid = int(ticket or 0)
+        account = account_id_.strip().upper()
+        if tid <= 0 or not account:
+            return None
+        sql = "SELECT * FROM strategy_plans WHERE account_id = :account AND active_tickets LIKE :ticket_like"
+        params: dict[str, Any] = {
+            "account": account,
+            "ticket_like": f"%{tid}%",
+        }
+        if symbol.strip():
+            sql += " AND symbol = :symbol"
+            params["symbol"] = symbol.strip().upper()
+        sql += " ORDER BY bar_time DESC, updated_at DESC"
+        async with self._connect() as conn:
+            result = await conn.execute(text(sql), params)
+            rows = result.fetchall()
+        for row in rows:
+            plan = self._plan_from_row(row)
+            if tid in decode_ticket_list(plan.get("active_tickets")):
+                return plan
+        return None
+
+    async def list_strategy_plans(
+        self, account_id_: str, symbol: str = "", limit: int = 20
+    ) -> list[EaRecord]:
+        sql = "SELECT * FROM strategy_plans WHERE account_id = :account"
+        params: dict[str, Any] = {
+            "account": account_id_.strip().upper(),
+            "lim": max(1, int(limit)),
+        }
+        if symbol.strip():
+            sql += " AND symbol = :symbol"
+            params["symbol"] = symbol.strip().upper()
+        sql += " ORDER BY bar_time DESC, updated_at DESC LIMIT :lim"
+        async with self._connect() as conn:
+            result = await conn.execute(text(sql), params)
+            rows = result.fetchall()
+        return [self._plan_from_row(row) for row in rows]
+
     @staticmethod
     def _plan_from_row(row: Any) -> EaRecord:
         import json as _json
@@ -1632,12 +1744,15 @@ class SqliteEaStore:
 
     # ------------------------------------------------------- strategy_memory_logs(Spec §5.2)
     async def save_strategy_memory_log(self, log: EaRecord) -> None:
+        raw_dedupe = log.get("dedupe_key")
+        dedupe_key = str(raw_dedupe).strip() if isinstance(raw_dedupe, str) and raw_dedupe.strip() else None
         async with self._connect() as conn:
             await conn.execute(
                 text(
                     "INSERT INTO strategy_memory_logs "
-                    "(account_id, symbol, plan_id, event_type, summary, created_at) "
-                    "VALUES (:account, :symbol, :plan_id, :event_type, :summary, :created_at)"
+                    "(account_id, symbol, plan_id, event_type, summary, dedupe_key, created_at) "
+                    "VALUES (:account, :symbol, :plan_id, :event_type, :summary, :dedupe_key, :created_at) "
+                    "ON CONFLICT(account_id, dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING"
                 ),
                 {
                     "account": str(log.get("account_id", "")).strip().upper(),
@@ -1645,30 +1760,191 @@ class SqliteEaStore:
                     "plan_id": log.get("plan_id"),
                     "event_type": log.get("event_type", "strategic_review"),
                     "summary": log.get("summary", ""),
+                    "dedupe_key": dedupe_key,
                     "created_at": log.get("created_at") or current_timestamp(),
                 },
             )
             await conn.commit()
 
     async def get_recent_memory_logs(
-        self, account_id_: str, symbol: str, limit: int = 6
+        self,
+        account_id_: str,
+        symbol: str,
+        limit: int = 6,
+        event_types: list[str] | tuple[str, ...] | None = None,
     ) -> list[EaRecord]:
+        sql = (
+            "SELECT id, account_id, symbol, plan_id, event_type, summary, created_at "
+            "FROM strategy_memory_logs WHERE account_id = :account AND symbol = :symbol"
+        )
+        params: dict[str, Any] = {
+            "account": account_id_.strip().upper(),
+            "symbol": symbol.strip().upper(),
+            "lim": max(1, int(limit)),
+        }
+        if event_types:
+            cleaned = [str(et).strip() for et in event_types if str(et).strip()]
+            if cleaned:
+                placeholders: list[str] = []
+                for idx, val in enumerate(cleaned):
+                    key = f"et_{idx}"
+                    placeholders.append(f":{key}")
+                    params[key] = val
+                sql += f" AND event_type IN ({', '.join(placeholders)})"
+        sql += " ORDER BY created_at DESC, id DESC LIMIT :lim"
         async with self._connect() as conn:
-            result = await conn.execute(
-                text(
-                    "SELECT id, account_id, symbol, plan_id, event_type, summary, created_at "
-                    "FROM strategy_memory_logs WHERE account_id = :account AND symbol = :symbol "
-                    "ORDER BY created_at DESC, id DESC LIMIT :lim"
-                ),
-                {
-                    "account": account_id_.strip().upper(),
-                    "symbol": symbol.strip().upper(),
-                    "lim": limit,
-                },
-            )
+            result = await conn.execute(text(sql), params)
             rows = result.fetchall()
         keys = ("id", "account_id", "symbol", "plan_id", "event_type", "summary", "created_at")
         return [dict(zip(keys, row, strict=False)) for row in rows]
+
+    # ------------------------------------------------------- strategic_run_traces & macro_event_blackouts
+    async def save_strategic_run_trace(self, trace: EaRecord) -> None:
+        import json as _json
+
+        tool_calls = trace.get("tool_calls")
+        if not isinstance(tool_calls, str):
+            tool_calls = _json.dumps(tool_calls if isinstance(tool_calls, list) else [], ensure_ascii=False)
+        skills_used = trace.get("skills_used")
+        if not isinstance(skills_used, str):
+            skills_used = _json.dumps(skills_used if isinstance(skills_used, list) else [], ensure_ascii=False)
+        usage = trace.get("usage")
+        if not isinstance(usage, str):
+            usage = _json.dumps(usage if isinstance(usage, dict) else {}, ensure_ascii=False)
+
+        async with self._connect() as conn:
+            await conn.execute(
+                text(
+                    """
+                    INSERT INTO strategic_run_traces (
+                      run_id, account_id, symbol, timeframe, bar_time, status, plan_id,
+                      reasoning, tool_calls_json, skills_used_json, usage_json,
+                      duration_ms, error_text, created_at
+                    ) VALUES (
+                      :run_id, :account_id, :symbol, :timeframe, :bar_time, :status, :plan_id,
+                      :reasoning, :tool_calls_json, :skills_used_json, :usage_json,
+                      :duration_ms, :error_text, :created_at
+                    )
+                    ON CONFLICT(run_id) DO UPDATE SET
+                      status = excluded.status,
+                      plan_id = COALESCE(excluded.plan_id, strategic_run_traces.plan_id),
+                      reasoning = excluded.reasoning,
+                      tool_calls_json = excluded.tool_calls_json,
+                      skills_used_json = excluded.skills_used_json,
+                      usage_json = excluded.usage_json,
+                      duration_ms = excluded.duration_ms,
+                      error_text = excluded.error_text
+                    """
+                ),
+                {
+                    "run_id": str(trace.get("run_id", "")).strip(),
+                    "account_id": str(trace.get("account_id", "")).strip().upper(),
+                    "symbol": str(trace.get("symbol", "")).strip().upper(),
+                    "timeframe": str(trace.get("timeframe", "H1")).strip().upper(),
+                    "bar_time": int(trace.get("bar_time", 0) or 0),
+                    "status": str(trace.get("status", "ok")).strip().lower(),
+                    "plan_id": trace.get("plan_id"),
+                    "reasoning": str(trace.get("reasoning", "") or ""),
+                    "tool_calls_json": tool_calls,
+                    "skills_used_json": skills_used,
+                    "usage_json": usage,
+                    "duration_ms": int(trace.get("duration_ms", 0) or 0),
+                    "error_text": str(trace.get("error_text", "") or ""),
+                    "created_at": trace.get("created_at") or current_timestamp(),
+                },
+            )
+            await conn.commit()
+
+    async def list_strategic_run_traces(
+        self, account_id_: str, symbol: str = "", limit: int = 20
+    ) -> list[EaRecord]:
+        import json as _json
+
+        sql = (
+            "SELECT run_id, account_id, symbol, timeframe, bar_time, status, plan_id, "
+            "reasoning, tool_calls_json, skills_used_json, usage_json, duration_ms, "
+            "error_text, created_at FROM strategic_run_traces WHERE account_id = :account"
+        )
+        params: dict[str, Any] = {
+            "account": account_id_.strip().upper(),
+            "lim": max(1, int(limit)),
+        }
+        if symbol.strip():
+            sql += " AND symbol = :symbol"
+            params["symbol"] = symbol.strip().upper()
+        sql += " ORDER BY created_at DESC LIMIT :lim"
+        async with self._connect() as conn:
+            result = await conn.execute(text(sql), params)
+            rows = result.fetchall()
+        keys = (
+            "run_id", "account_id", "symbol", "timeframe", "bar_time", "status", "plan_id",
+            "reasoning", "tool_calls_json", "skills_used_json", "usage_json", "duration_ms",
+            "error_text", "created_at",
+        )
+        out: list[EaRecord] = []
+        for row in rows:
+            rec = dict(zip(keys, row, strict=False))
+            for raw_k, dst_k, fallback in (
+                ("tool_calls_json", "tool_calls", []),
+                ("skills_used_json", "skills_used", []),
+                ("usage_json", "usage", {}),
+            ):
+                try:
+                    rec[dst_k] = _json.loads(rec[raw_k]) if rec.get(raw_k) else fallback
+                except (TypeError, ValueError):
+                    rec[dst_k] = fallback
+            out.append(rec)
+        return out
+
+    async def save_macro_blackout(self, event: EaRecord) -> None:
+        async with self._connect() as conn:
+            await conn.execute(
+                text(
+                    """
+                    INSERT INTO macro_event_blackouts
+                      (event_id, title, currency, severity, starts_at, ends_at, created_at)
+                    VALUES (:event_id, :title, :currency, :severity, :starts_at, :ends_at, :created_at)
+                    ON CONFLICT(event_id) DO UPDATE SET
+                      title = excluded.title,
+                      currency = excluded.currency,
+                      severity = excluded.severity,
+                      starts_at = excluded.starts_at,
+                      ends_at = excluded.ends_at
+                    """
+                ),
+                {
+                    "event_id": str(event.get("event_id", "")).strip(),
+                    "title": str(event.get("title", "")).strip(),
+                    "currency": str(event.get("currency", "USD")).strip().upper() or "USD",
+                    "severity": str(event.get("severity", "CRITICAL")).strip().upper() or "CRITICAL",
+                    "starts_at": int(event.get("starts_at", 0) or 0),
+                    "ends_at": int(event.get("ends_at", 0) or 0),
+                    "created_at": event.get("created_at") or current_timestamp(),
+                },
+            )
+            await conn.commit()
+
+    async def list_macro_blackouts(self, active_after: int = 0) -> list[EaRecord]:
+        async with self._connect() as conn:
+            result = await conn.execute(
+                text(
+                    "SELECT event_id, title, currency, severity, starts_at, ends_at, created_at "
+                    "FROM macro_event_blackouts WHERE ends_at >= :floor ORDER BY starts_at ASC"
+                ),
+                {"floor": int(active_after or 0)},
+            )
+            rows = result.fetchall()
+        keys = ("event_id", "title", "currency", "severity", "starts_at", "ends_at", "created_at")
+        return [dict(zip(keys, row, strict=False)) for row in rows]
+
+    async def delete_macro_blackout(self, event_id: str) -> bool:
+        async with self._connect() as conn:
+            result = await conn.execute(
+                text("DELETE FROM macro_event_blackouts WHERE event_id = :event_id"),
+                {"event_id": event_id.strip()},
+            )
+            await conn.commit()
+            return bool(result.rowcount and result.rowcount > 0)
 
     # ------------------------------------------------------- patrol_logs(Spec §7)
     async def save_patrol_log(self, log: EaRecord) -> None:

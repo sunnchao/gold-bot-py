@@ -53,6 +53,7 @@ if architecture_mode == "dual_layer":
         {
             "bar_close_events": dual_runtime.router,
             "internal_router": dual_runtime.internal_router,
+            "on_positions_saved": dual_runtime.on_positions_saved,
             "on_trades_saved": dual_runtime.on_trades_saved,
         }
     )

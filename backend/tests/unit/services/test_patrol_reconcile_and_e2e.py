@@ -481,6 +481,83 @@ async def test_record_closed_trades_to_memory_idempotent(store: EaStore) -> None
     assert len(logs) == 1 and "#9100" in logs[0]["summary"]
 
 
+async def test_record_closed_trades_to_memory_resolves_plan_older_than_40_via_signal_command(
+    store: EaStore,
+) -> None:
+    """超过最近 40 份剧本的旧单平仓后，仍可通过 SIGNAL 指令精确回填原 plan_id 并忽略 CANCEL_PENDING。"""
+    now = int(time.time())
+    old_plan = _plan(plan_id="plan_very_old")
+    old_plan["bar_time"] = now - 50 * 3600
+    old_plan["status"] = "superseded"
+    await store.save_strategy_plan(old_plan)
+    await store.enqueue_command(
+        "ACC-1",
+        {
+            "command_id": "cmd_old_sig",
+            "action": "SIGNAL",
+            "source": "patrol",
+            "strategy": "ai_signal",
+            "symbol": "XAUUSD",
+            "type": "BUY",
+            "plan_id": "plan_very_old",
+        },
+    )
+    await store.poll_commands("ACC-1")
+    await store.reconcile_command_result(
+        "ACC-1",
+        "cmd_old_sig",
+        "OK",
+        ticket=6001,
+        error_text="split;A=6001_0.06;B=6002_0.04",
+    )
+
+    for idx in range(1, 45):
+        newer = _plan(plan_id=f"plan_newer_{idx}")
+        newer["bar_time"] = now - (45 - idx) * 3600
+        newer["status"] = "active" if idx == 44 else "superseded"
+        await store.save_strategy_plan(newer)
+
+    # 即使更新剧本曾经对 6002 发过 CANCEL_PENDING，也不能覆盖原 SIGNAL 归因
+    await store.enqueue_command(
+        "ACC-1",
+        {
+            "command_id": "cancel_superseded_ACC-1_XAUUSD_6002_1",
+            "action": "CANCEL_PENDING",
+            "source": "patrol",
+            "strategy": "ai_signal",
+            "symbol": "XAUUSD",
+            "ticket": 6002,
+            "plan_id": "plan_newer_44",
+        },
+    )
+
+    await store.save_closed_trade(
+        {
+            "account_id": "ACC-1",
+            "ticket": 996002,
+            "position_id": 6002,
+            "symbol": "XAUUSD",
+            "strategy": "ai_signal",
+            "side": "BUY",
+            "open_price": 3000.0,
+            "close_price": 3060.0,
+            "lots": 0.04,
+            "profit": 240.0,
+            "open_time": "2026-12-01T00:00:00Z",
+            "close_time": "2026-12-03T01:00:00Z",
+            "duration_min": 2940,
+        }
+    )
+
+    written = await record_closed_trades_to_memory(store, "ACC-1", set())
+    assert written == 1
+    trades = await store.list_closed_trades("ACC-1", limit=10)
+    assert trades[0]["plan_id"] == "plan_very_old"
+    logs = await store.get_recent_memory_logs("ACC-1", "XAUUSD", limit=10, event_types=("trade_closed",))
+    assert len(logs) == 1
+    assert logs[0]["plan_id"] == "plan_very_old"
+
+
 async def test_full_dual_layer_bar_close_e2e_flow(store: EaStore) -> None:
     """全链路闭环：/register(H4+M5) -> 冷启动仅落库 -> H4收线出剧本 -> M5收线发指令 -> /poll -> /order_result。"""
     strategic_calls = 0

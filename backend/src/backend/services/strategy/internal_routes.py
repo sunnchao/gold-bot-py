@@ -111,7 +111,15 @@ def create_pi_internal_router(
         if err is not None or body is None:
             return err or JSONResponse(status_code=400, content={"error": "invalid"})
         ctx = await _get_ctx(body)
-        res = await run_risk_specialist(specialist_client, None, ctx.specialist_payload, ctx.symbol)
+        tech_summary = {
+            "symbol": ctx.symbol,
+            "timeframe": ctx.timeframe,
+            "indicators": (ctx.market_context or {}).get("indicators", {}),
+            "wave": (ctx.market_context or {}).get("wave", {}),
+            "market_regime": (ctx.live_state or {}).get("market_regime", {}),
+            "economic_events": (ctx.live_state or {}).get("economic_events", {}),
+        }
+        res = await run_risk_specialist(specialist_client, tech_summary, ctx.specialist_payload, ctx.symbol)
         return JSONResponse(status_code=200, content=res)
 
     @router.post("/strategy-tools/{tool_name}")

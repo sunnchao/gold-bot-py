@@ -1331,7 +1331,9 @@ bool RegisterAccount()
       "\"breakout_pyramid\":\"breakout_pyramid\","
       "\"counter_pullback\":\"counter_pullback\","
       "\"range\":\"range\","
-      "\"momentum_scalp\":\"momentum_scalp\""
+      "\"momentum_scalp\":\"momentum_scalp\","
+      "\"ai_signal\":\"ai_signal\","
+      "\"scale_in\":\"scale_in\""
       "},"
       "\"ai_symbols\":%s,%s"
       "}",
@@ -1366,6 +1368,7 @@ void SendHeartbeat()
 
    int pullbackPos = 0, breakoutPos = 0, divergencePos = 0;
    int pyramidPos = 0, counterPos = 0, rangePos = 0, momentumScalpPos = 0;
+   int aiSignalPos = 0, scaleInPos = 0;
 
    for(int i = 0; i < PositionsTotal(); i++)
    {
@@ -1383,6 +1386,8 @@ void SendHeartbeat()
       else if(m == CounterMagic) counterPos++;
       else if(m == RangeMagic) rangePos++;
       else if(m == MomentumScalpMagic) momentumScalpPos++;
+      else if(m == AISignalMagic) aiSignalPos++;
+      else if(m == ScaleInMagic) scaleInPos++;
    }
 
    string json = StringFormat(
@@ -1407,7 +1412,9 @@ void SendHeartbeat()
       "\"breakout_pyramid\":{\"enabled\":%s,\"magic\":%d,\"positions\":%d},"
       "\"counter_pullback\":{\"enabled\":%s,\"magic\":%d,\"positions\":%d},"
       "\"range\":{\"enabled\":%s,\"magic\":%d,\"positions\":%d},"
-      "\"momentum_scalp\":{\"enabled\":%s,\"magic\":%d,\"positions\":%d}"
+      "\"momentum_scalp\":{\"enabled\":%s,\"magic\":%d,\"positions\":%d},"
+      "\"ai_signal\":{\"enabled\":%s,\"magic\":%d,\"positions\":%d},"
+      "\"scale_in\":{\"enabled\":%s,\"magic\":%d,\"positions\":%d}"
       "},"
       "\"ai_symbols\":%s,%s,"
       "\"comm\":{\"timeout_ms\":%d,\"retries\":%d,\"backoff_ms\":%d,\"budget_ms\":%d,\"fails\":%d,\"last_err\":%d}"
@@ -1430,6 +1437,8 @@ void SendHeartbeat()
       (EnableCounter ? "true" : "false"), CounterMagic, counterPos,
       (EnableRange ? "true" : "false"), RangeMagic, rangePos,
       (EnableMomentumScalp ? "true" : "false"), MomentumScalpMagic, momentumScalpPos,
+      (EnableAISignal ? "true" : "false"), AISignalMagic, aiSignalPos,
+      (EnableScaleIn ? "true" : "false"), ScaleInMagic, scaleInPos,
       aiSymbolsJson, BuildAITimeframesJson(),
       httpTimeout, HttpRetries, HttpRetryBackoffMs, HttpRetryBudgetMs, g_httpFailTotal, g_httpLastErr
    );
@@ -1834,9 +1843,10 @@ datetime g_lastReportedCloseTime = 0;
 
 void SendTradeHistory()
 {
-   // 只拉取最近 7 天的历史，避免全量扫描
+   // 只拉取最近 7 天的历史，避免全量扫描（HistorySelect 含起点，推进 +1s 防止边界重复扫描）
    datetime from = TimeCurrent() - 7 * 24 * 3600;
-   if(g_lastReportedCloseTime > from) from = g_lastReportedCloseTime;
+   if(g_lastReportedCloseTime >= from && g_lastReportedCloseTime > 0)
+      from = g_lastReportedCloseTime + 1;
    if(!HistorySelect(from, TimeCurrent())) return;
 
    int total = HistoryDealsTotal();
@@ -1901,9 +1911,10 @@ void SendTradeHistory()
 
       if(StringLen(symbol) == 0) continue;
 
-      // 反查开仓 deal
+      // 反查开仓 deal（同时提取原始 GB_ai_signal 等开仓 comment，避免被平仓 [tp]/[sl] 覆盖）
       double   openPrice = 0;
       datetime openTime  = closeTime;
+      string   effectiveComment = HistoryDealGetString(dealTicket, DEAL_COMMENT);
       int      posDeals  = HistoryDealsTotal();
       for(int j = 0; j < posDeals; j++)
       {
@@ -1912,15 +1923,19 @@ void SendTradeHistory()
          if((ENUM_DEAL_ENTRY)HistoryDealGetInteger(inTicket, DEAL_ENTRY) != DEAL_ENTRY_IN) continue;
          openPrice = HistoryDealGetDouble(inTicket, DEAL_PRICE);
          openTime  = (datetime)HistoryDealGetInteger(inTicket, DEAL_TIME);
+         string inComment = HistoryDealGetString(inTicket, DEAL_COMMENT);
+         if(StringLen(inComment) > 0)
+            effectiveComment = inComment;
          break;
       }
 
       if(emitted > 0) trades += ",";
       trades += StringFormat(
-         "{\"account_id\":\"%s\",\"ticket\":%s,\"magic\":%s,\"symbol\":\"%s\","
+         "{\"account_id\":\"%s\",\"ticket\":%s,\"position_id\":%s,\"comment\":\"%s\",\"magic\":%s,\"symbol\":\"%s\","
          "\"side\":\"%s\",\"open_price\":%.5f,\"close_price\":%.5f,\"lots\":%.2f,"
          "\"profit\":%.2f,\"open_time\":\"%s\",\"close_time\":\"%s\"}",
-         AccountID, FormatULongValue(dealTicket), FormatLongValue(magic), symbol,
+         AccountID, FormatULongValue(dealTicket), FormatLongValue(positionId),
+         JsonSafeText(effectiveComment), FormatLongValue(magic), JsonSafeText(symbol),
          side, openPrice, closePrice, lots,
          netProfit,
          TimeToString(openTime, TIME_DATE|TIME_SECONDS),
@@ -1946,49 +1961,48 @@ void SendTradeHistory()
 // ============================================================
 void PollAndExecute()
 {
-   for(int s = 0; s < g_symbolCount; s++)
+   if(g_symbolCount <= 0) return;
+   // 服务端 /poll 按 account_id 一次性下发全账户待执行队列，单次请求即可避免 N 倍冗余轮询
+   string primarySymbol = g_symbols[0];
+   string json = StringFormat("{\"account_id\":\"%s\",\"symbol\":\"%s\",\"magic\":%d}", AccountID, primarySymbol, PullbackMagic);
+   string response = HttpPost("/poll", json);
+
+   if(StringLen(response) == 0) return;
+
+   int count = GetJsonInt(response, "count");
+   if(count == 0) return;
+
+   Print("📨 收到 ", count, " 条指令");
+   string commands_str = GetJsonArraySafe(response, "commands");
+
+   for(int i = 0; i < count; i++)
    {
-      string baseSymbol = g_symbols[s];
-      string json = StringFormat("{\"account_id\":\"%s\",\"symbol\":\"%s\",\"magic\":%d}", AccountID, baseSymbol, PullbackMagic);
-      string response = HttpPost("/poll", json);
+      string cmd = GetArrayElement(commands_str, i);
+      if(StringLen(cmd) == 0) continue;
 
-      if(StringLen(response) == 0) continue;
+      string action = GetJsonStringSafe(cmd, "action");
+      string cmd_id = GetJsonStringSafe(cmd, "command_id");
 
-      int count = GetJsonInt(response, "count");
-      if(count == 0) continue;
-
-      Print("📨 收到 ", count, " 条指令");
-      string commands_str = GetJsonArraySafe(response, "commands");
-
-      for(int i = 0; i < count; i++)
-      {
-         string cmd = GetArrayElement(commands_str, i);
-         if(StringLen(cmd) == 0) continue;
-
-         string action = GetJsonStringSafe(cmd, "action");
-         string cmd_id = GetJsonStringSafe(cmd, "command_id");
-
-         if(action == "SIGNAL")
-            ExecuteSignal(cmd, cmd_id);
-         else if(action == "MODIFY")
-            ExecuteModify(cmd, cmd_id);
-         else if(action == "CLOSE")
-            ExecuteClose(cmd, cmd_id);
-         else if(action == "PENDING")
-            ExecutePending(cmd, cmd_id);
-         else if(action == "CANCEL_PENDING")
-            ExecuteCancelPending(cmd, cmd_id);
-         else if(action == "CLOSE_PARTIAL")
-            ExecuteClosePartial(cmd, cmd_id);
-         else if(action == "CLOSE_ALL")
-            ExecuteCloseAll(cmd, cmd_id);
-         else if(action == "OPEN")
-            ExecuteOpen(cmd, cmd_id);
-         else if(action == "ADD")
-            ExecuteAdd(cmd, cmd_id);
-         else
-            Print("未知指令类型：", action);
-      }
+      if(action == "SIGNAL")
+         ExecuteSignal(cmd, cmd_id);
+      else if(action == "MODIFY")
+         ExecuteModify(cmd, cmd_id);
+      else if(action == "CLOSE")
+         ExecuteClose(cmd, cmd_id);
+      else if(action == "PENDING")
+         ExecutePending(cmd, cmd_id);
+      else if(action == "CANCEL_PENDING")
+         ExecuteCancelPending(cmd, cmd_id);
+      else if(action == "CLOSE_PARTIAL")
+         ExecuteClosePartial(cmd, cmd_id);
+      else if(action == "CLOSE_ALL")
+         ExecuteCloseAll(cmd, cmd_id);
+      else if(action == "OPEN")
+         ExecuteOpen(cmd, cmd_id);
+      else if(action == "ADD")
+         ExecuteAdd(cmd, cmd_id);
+      else
+         Print("未知指令类型：", action);
    }
 }
 

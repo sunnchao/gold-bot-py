@@ -20,6 +20,7 @@ __all__ = [
     "canonicalize_broker_symbol",
     "detect_cross_instrument_price",
     "get_symbol_profile",
+    "normalize_tick_spread",
 ]
 
 DEFAULT_MIN_LOTS = 0.01
@@ -420,6 +421,48 @@ def detect_cross_instrument_price(
             return other_symbol
 
     return None
+
+
+def normalize_tick_spread(
+    symbol: str,
+    *,
+    bid: float = 0.0,
+    ask: float = 0.0,
+    raw_spread_points: float = 0.0,
+    h1_atr: float = 0.0,
+) -> dict[str, float | str | None]:
+    """统一经纪商微点点差(points)与真实价格点差(price)双字段语义，防止把 30 points 误读为 $30。"""
+    profile = get_symbol_profile(symbol)
+    precision = max(0, int(profile.pricePrecision))
+    point_size = 10.0 ** (-precision)
+    b = float(bid or 0.0) if _is_finite(bid) else 0.0
+    a = float(ask or 0.0) if _is_finite(ask) else 0.0
+    raw_pts = max(0.0, float(raw_spread_points or 0.0)) if _is_finite(raw_spread_points) else 0.0
+
+    if b > 0 and a > 0 and a >= b:
+        spread_price = round(a - b, max(precision, 2))
+    else:
+        spread_price = round(raw_pts * point_size, max(precision, 2))
+
+    if raw_pts > 0:
+        spread_points = round(raw_pts, 1)
+    elif spread_price > 0 and point_size > 0:
+        spread_points = round(spread_price / point_size, 1)
+    else:
+        spread_points = 0.0
+
+    atr_val = float(h1_atr or 0.0) if _is_finite(h1_atr) else 0.0
+    spread_atr_pct = round((spread_price / atr_val) * 100.0, 2) if atr_val > 0 else None
+
+    return {
+        "bid": b,
+        "ask": a,
+        "spread": spread_points,
+        "spread_points": spread_points,
+        "spread_price": spread_price,
+        "spread_unit": "points",
+        "spread_atr_pct": spread_atr_pct,
+    }
 
 
 def _is_finite(value: float) -> bool:

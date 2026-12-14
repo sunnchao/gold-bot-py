@@ -32,15 +32,33 @@ def build_specialist_pi_client(
     fallback_model: str | None = None,
     transport: Any = None,
 ) -> PiClient:
-    """构建绑定快模型的 PiClient（thinking=disabled 由 pi-runtime 侧按模型映射下发）。"""
+    """构建绑定快模型的 PiClient（显式下发 thinking=disabled，避免冗余深度推理延迟）。"""
     config = PiClientConfig(
         base_url=base_url,
         main_model=SPECIALIST_MODEL,
         fallback_model=fallback_model,
+        thinking_disabled=True,
     )
     if transport is not None:
         return PiClient(config, transport=transport)
     return PiClient(config)
+
+
+def _sanitize_specialist_advisory(result: dict[str, Any]) -> dict[str, Any]:
+    """标记专员输出为只读研判参考，剥离未在 candidate_structures 注册的裸公式 SL/TP 点位，
+    防止战略层误引被 validator 422 拒单。
+    """
+    if not isinstance(result, dict):
+        return {"advisory_only": True, "summary": str(result)}
+    cleaned = dict(result)
+    for forbidden_key in ("suggestedSL", "suggestedTP", "suggested_sl", "suggested_tp", "stopLoss", "takeProfit"):
+        cleaned.pop(forbidden_key, None)
+    cleaned["advisory_only"] = True
+    cleaned["price_anchor_notice"] = (
+        "Specialist outputs are qualitative advisory only; "
+        "always pick SL/TP strictly from registered candidate_structures IDs."
+    )
+    return cleaned
 
 
 async def run_technical_specialist(
@@ -50,7 +68,7 @@ async def run_technical_specialist(
 ) -> dict[str, Any]:
     """多周期指标共振（ADX/MACD/RSI/EMA）与趋势定性（只读研判）。"""
     service = TechnicalAnalystService(client)
-    return await service.run(payload, symbol)
+    return _sanitize_specialist_advisory(await service.run(payload, symbol))
 
 
 async def run_sr_specialist(
@@ -60,7 +78,7 @@ async def run_sr_specialist(
 ) -> dict[str, Any]:
     """结合计算好的关键位清洗并分级支撑阻力带（只读研判）。"""
     service = SrAnalystService(client)
-    return await service.run(payload, symbol)
+    return _sanitize_specialist_advisory(await service.run(payload, symbol))
 
 
 async def run_risk_specialist(
@@ -71,4 +89,4 @@ async def run_risk_specialist(
 ) -> dict[str, Any]:
     """账户余额、持仓敞口、事件黑窗与风险等级评估（不以 ATR 算点位）。"""
     service = RiskManagerService(client)
-    return await service.run(technical, payload, symbol)
+    return _sanitize_specialist_advisory(await service.run(technical, payload, symbol))

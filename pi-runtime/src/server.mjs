@@ -422,7 +422,16 @@ export function createPiServer({
         return;
       }
 
-      send(response, 200, { plan: result.plan, terminate: true });
+      const responsePayload = body.include_trace === true
+        ? {
+            plan: result.plan,
+            terminate: true,
+            trace: result.trace ?? { turns: result.turns ?? 0, reasoning: '', toolCalls: [] },
+            usage: result.usage ?? {},
+            timing: result.timing ?? {},
+          }
+        : { plan: result.plan, terminate: true };
+      send(response, 200, responsePayload);
       logRequest({
         endpoint, model: reqModel, status: 200, stopReason: result.stopReason ?? 'toolUse',
         durationMs: result.timing?.durationMs ?? (Date.now() - startedAt),

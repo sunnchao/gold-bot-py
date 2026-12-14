@@ -77,6 +77,7 @@ class PiClientConfig:
     connect_timeout_seconds: float = _CONNECT_TIMEOUT_SECONDS
     write_timeout_seconds: float = _WRITE_TIMEOUT_SECONDS
     pool_timeout_seconds: float = _POOL_TIMEOUT_SECONDS
+    thinking_disabled: bool = False
 
 
 class PiStopReasonError(RuntimeError):
@@ -186,7 +187,8 @@ class PiClient:
         reasoning = str(result.get("reasoning") or "")
         raw_usage = result.get("usage")
         usage: dict[str, Any] = raw_usage if isinstance(raw_usage, dict) else {}
-        input_details = usage.get("input_tokens_details") if isinstance(usage.get("input_tokens_details"), dict) else {}
+        raw_input_details = usage.get("input_tokens_details")
+        input_details: dict[str, Any] = raw_input_details if isinstance(raw_input_details, dict) else {}
         cache_read = int(
             usage.get("cacheReadTokens")
             or usage.get("cache_read_input_tokens")
@@ -264,7 +266,8 @@ class PiClient:
         reasoning = str(result.get("reasoning") or "")
         raw_usage = result.get("usage")
         usage: dict[str, Any] = raw_usage if isinstance(raw_usage, dict) else {}
-        input_details = usage.get("input_tokens_details") if isinstance(usage.get("input_tokens_details"), dict) else {}
+        raw_input_details = usage.get("input_tokens_details")
+        input_details: dict[str, Any] = raw_input_details if isinstance(raw_input_details, dict) else {}
         cache_read = int(
             usage.get("cacheReadTokens")
             or usage.get("cache_read_input_tokens")
@@ -377,7 +380,10 @@ class PiClient:
         如 reasoning_effort / thinking / prompt_cache_key，避免跨模型继承）。
         """
         resolve = opts if callable(opts) else (lambda _model: opts or {})
-        body = self._build_complete_body(self._config.main_model, messages, resolve(self._config.main_model))
+        primary_opts = dict(resolve(self._config.main_model) or {})
+        if self._config.thinking_disabled and "thinking" not in primary_opts:
+            primary_opts["thinking"] = {"type": "disabled"}
+        body = self._build_complete_body(self._config.main_model, messages, primary_opts)
         try:
             return await self._post_complete(body)
         except PiAbortedError:
@@ -385,7 +391,9 @@ class PiClient:
         except Exception:
             if not self._config.fallback_model or self._config.fallback_model == self._config.main_model:
                 raise
-            fallback_opts = resolve(self._config.fallback_model)
+            fallback_opts = dict(resolve(self._config.fallback_model) or {})
+            if self._config.thinking_disabled and "thinking" not in fallback_opts:
+                fallback_opts["thinking"] = {"type": "disabled"}
             fallback_body = self._build_complete_body(self._config.fallback_model, messages, fallback_opts)
             return await self._post_complete(fallback_body)
 

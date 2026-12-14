@@ -892,3 +892,39 @@ test('strategic submit_strategy_plan forwards gate_trigger_price and gate_trigge
   assert.equal(receivedInput.gate_trigger_price, 3754.0);
   assert.equal(receivedInput.gate_trigger_mode, 'touch');
 });
+
+test('strategic returns reasoning trace, toolCalls, usage and timing when include_trace is true', async t => {
+  let turnIdx = 0;
+  const approved = { plan_id: 'plan-traced', bias: 'buy', confidence: 84 };
+  const request = await start(t, {
+    fetch: async () => {
+      turnIdx += 1;
+      if (turnIdx === 1) {
+        return simpleToolResp('mem_1', 'get_strategy_memory', {});
+      }
+      return simpleToolResp('sub_2', 'submit_strategy_plan', {
+        active_plan_status: 'none',
+        bias: 'buy',
+        confidence: 84,
+        summary: 'H1 pullback confirmed',
+      });
+    },
+    callbackFetch: async url => {
+      const path = new URL(url).pathname;
+      if (path === '/_internal/pi/memory') return Response.json({ formatted: 'Recent wins' });
+      return Response.json({ passed: true, terminate: true, plan: approved });
+    },
+  });
+
+  const res = await request('/v1/agent/strategic', { ...strategy, include_trace: true });
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  assert.deepEqual(data.plan, approved);
+  assert.equal(data.terminate, true);
+  assert.equal(data.trace.turns, 2);
+  assert.equal(data.trace.toolCalls.length, 2);
+  assert.equal(data.trace.toolCalls[0].tool, 'get_strategy_memory');
+  assert.equal(data.trace.toolCalls[1].tool, 'submit_strategy_plan');
+  assert.ok(typeof data.timing.durationMs === 'number');
+  assert.ok(typeof data.usage.totalTokens === 'number');
+});

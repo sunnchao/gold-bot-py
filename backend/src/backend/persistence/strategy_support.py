@@ -162,3 +162,73 @@ def contains_formula_keyword(text: str) -> bool:
 # ---------------------------------------------------------------- 刷新屏障
 def refreshing_key(account_id: str, symbol: str) -> str:
     return f"{account_id.strip().upper()}\x00{symbol.strip().upper()}"
+
+
+# ---------------------------------------------------------------- 拆单与 Ticket 解析
+_LEG_A_RE = re.compile(r"\bA(?:_ok)?=(\d+)")
+_LEG_B_RE = re.compile(r"\bB(?:_ok)?=(\d+)")
+
+
+def decode_ticket_list(raw: Any) -> list[int]:
+    """解析 JSON 字符串或列表形式的 ticket 集合，保留正整数并去重保序。"""
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except (TypeError, ValueError):
+            return []
+    if not isinstance(raw, list):
+        return []
+    out: list[int] = []
+    seen: set[int] = set()
+    for item in raw:
+        if isinstance(item, bool):
+            continue
+        try:
+            val = int(item)
+        except (TypeError, ValueError):
+            continue
+        if val > 0 and val not in seen:
+            seen.add(val)
+            out.append(val)
+    return out
+
+
+def parse_split_leg_tickets(
+    ticket: int | None, error_text: str
+) -> tuple[int | None, int | None, list[int]]:
+    """解析 EA `/order_result` 拆单回报，返回 `(leg_a, leg_b, ordered_unique_tickets)`。
+
+    支持格式：
+    - `split;A=1001_0.06;B=1002_0.04`
+    - `split_pending;A=2001_0.06;B=2002_0.04`
+    - `split_pending;A=2001;B=2002`
+    - `split;A_ok=1001;B_failed_err=...`
+    - `split;A_failed;B_ok=1002`
+    - 无拆单仅 `ticket=1001`
+    """
+    text = error_text or ""
+    leg_a: int | None = None
+    leg_b: int | None = None
+    match_a = _LEG_A_RE.search(text)
+    if match_a:
+        val_a = int(match_a.group(1))
+        if val_a > 0:
+            leg_a = val_a
+    match_b = _LEG_B_RE.search(text)
+    if match_b:
+        val_b = int(match_b.group(1))
+        if val_b > 0:
+            leg_b = val_b
+
+    out: list[int] = []
+    for cand in (leg_a, leg_b):
+        if cand is not None and cand not in out:
+            out.append(cand)
+    if ticket is not None and not isinstance(ticket, bool):
+        try:
+            main_tid = int(ticket)
+        except (TypeError, ValueError):
+            main_tid = 0
+        if main_tid > 0 and main_tid not in out:
+            out.append(main_tid)
+    return leg_a, leg_b, out

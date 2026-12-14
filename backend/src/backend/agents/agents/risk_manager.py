@@ -154,10 +154,22 @@ def build_dynamic_data(
         position_summary = "No open positions"
     else:
         pieces = [
-            f"{p.get('direction')} lots @ {p.get('entry_price')}, PnL={p.get('profit')}"
+            (
+                f"{p.get('direction') or p.get('type')} {p.get('lots')} lots @ "
+                f"{p.get('entry_price') or p.get('open_price')}, PnL={p.get('profit', 0)}"
+            )
             for p in positions
         ]
         position_summary = f"{len(positions)} open position(s): {'; '.join(pieces)}"
+
+    spread_points = market.get("spread_points", market.get("spread"))
+    spread_price = market.get("spread_price")
+    spread_line = (
+        f"{spread_points} points (price={spread_price})"
+        if spread_price is not None
+        else f"{spread_points} points"
+    )
+    first_side = (positions[0].get("direction") or positions[0].get("type")) if len(positions) > 0 else "none"
 
     return f"""## REAL-TIME DATA (changes every request)
 
@@ -165,16 +177,16 @@ CRITICAL REMINDER: You are analyzing {profile['symbol']} — typical price range
 Current Price: {current_price:.{profile['price_precision']}f}
 
 Account:
-- Balance: {account.get('balance')} {account.get('currency')}
-- Leverage: 1:{account.get('leverage')}
+- Balance: {account.get('balance')} {account.get('currency') or 'USD'}
+- Leverage: 1:{account.get('leverage') or 100}
 - Rule: Ignore account unrealized floating loss or equity drawdown; size risk strictly against Balance.
 
 Positions:
 {position_summary}
-Current position side: {positions[0].get('direction') if len(positions) > 0 else 'none'}
+Current position side: {first_side}
 
 Market:
-- Spread: {market.get('spread')} points
+- Spread: {spread_line}
 - ATR(H1): {h1.get('atr')}
 
 INSTRUMENT VERIFICATION CHECK:

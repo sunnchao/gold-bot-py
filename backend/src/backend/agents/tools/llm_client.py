@@ -389,7 +389,8 @@ class LLMClient:
         """从 pi-runtime 响应的 usage 对象提取 CacheStats（兼容 Responses input_tokens_details）。"""
         if usage is None or not isinstance(usage, dict):
             return CacheStats()
-        input_details = usage.get("input_tokens_details") if isinstance(usage.get("input_tokens_details"), dict) else {}
+        raw_input_details = usage.get("input_tokens_details")
+        input_details: dict[str, Any] = raw_input_details if isinstance(raw_input_details, dict) else {}
         input_tokens = int(usage.get("inputTokens") or usage.get("input_tokens") or 0)
         cache_read = int(
             usage.get("cacheReadTokens")
