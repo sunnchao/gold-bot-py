@@ -169,7 +169,12 @@ def create_dual_layer_runtime(
     source = env if env is not None else os.environ
     pi_url = (source.get("PI_RUNTIME_URL") or "http://pi-runtime:3000").strip()
     strategic_model = (source.get("PI_STRATEGIC_MODEL") or STRATEGIC_MODEL).strip()
-    fast_model = (source.get("PI_FAST_MODEL") or PATROL_MODEL).strip()
+    fast_model = (
+        (source.get("PI_FAST_MODEL") or "").strip()
+        or (source.get("LLM_TRADE_MODEL") or "").strip()
+        or (source.get("LLM_SPECIALIST_MODEL") or "").strip()
+        or PATROL_MODEL
+    )
     shared_secret = (source.get("PI_RUNTIME_SHARED_SECRET") or "").strip()
     redis_url = (source.get("GB_REDIS_URL") or source.get("REDIS_URL") or "").strip()
 

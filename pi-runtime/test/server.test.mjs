@@ -8,6 +8,7 @@ import { createThinkTagSplitter, splitReasoningAndContent, splitVisibleText } fr
 
 const strategic = 'qwen4-max';
 const deepseek = 'deepseek-v4.1-flash';
+const deepseek1214 = 'deepseek-v4.1-flash-1214';
 const schema = { type: 'object', properties: { confidence: { type: 'integer' } }, required: ['confidence'] };
 const completion = {
   model: strategic,
@@ -128,6 +129,60 @@ function delayedRespSse(steps, signal) {
           }
         }
         if (!signal?.aborted) {
+          controller.close();
+        }
+      } catch {
+        // aborted by idle watchdog or client disconnect
+      } finally {
+        signal?.removeEventListener('abort', onAbort);
+      }
+    },
+  });
+  return new Response(stream, { headers: { 'content-type': 'text/event-stream' } });
+}
+
+// ── OpenAI Chat Completions SSE fixture helpers ──────────────────────────────
+
+function chatChunk(delta = {}, { finishReason = null, usage = undefined, id = 'chatcmpl_fixture', model = deepseek1214 } = {}) {
+  const chunk = {
+    id,
+    object: 'chat.completion.chunk',
+    created: 1797302489,
+    model,
+    choices: delta === null ? [] : [{ index: 0, delta, finish_reason: finishReason }],
+  };
+  if (usage !== undefined) chunk.usage = usage;
+  return chunk;
+}
+
+function chatSse(chunks, { includeDone = true } = {}) {
+  const frames = chunks.map(chunk => `data: ${JSON.stringify(chunk)}\n\n`).join('')
+    + (includeDone ? 'data: [DONE]\n\n' : '');
+  return new Response(frames, { headers: { 'content-type': 'text/event-stream' } });
+}
+
+function delayedChatSse(steps, signal, { includeDone = true } = {}) {
+  const encoder = new TextEncoder();
+  const stream = new ReadableStream({
+    async start(controller) {
+      const onAbort = () => {
+        try { controller.error(signal.reason ?? new Error('aborted')); } catch {}
+      };
+      if (signal?.aborted) {
+        onAbort();
+        return;
+      }
+      signal?.addEventListener('abort', onAbort, { once: true });
+      try {
+        for (const step of steps) {
+          if (step.waitMs) await delay(step.waitMs, undefined, { signal });
+          if (signal?.aborted) return;
+          if (step.chunk !== undefined) {
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify(step.chunk)}\n\n`));
+          }
+        }
+        if (!signal?.aborted) {
+          if (includeDone) controller.enqueue(encoder.encode('data: [DONE]\n\n'));
           controller.close();
         }
       } catch {
@@ -927,4 +982,312 @@ test('strategic returns reasoning trace, toolCalls, usage and timing when includ
   assert.equal(data.trace.toolCalls[1].tool, 'submit_strategy_plan');
   assert.ok(typeof data.timing.durationMs === 'number');
   assert.ok(typeof data.usage.totalTokens === 'number');
+});
+
+test('chat-completions fast model uses /v1/chat/completions SSE, separates reasoning/content, translates json_schema and thinking, and extracts usage', async t => {
+  const seen = [];
+  const request = await start(t, {
+    modelIds: [strategic, deepseek, deepseek1214],
+    chatCompletionsModels: [deepseek1214],
+    fetch: async (resource, init) => {
+      seen.push({ url: String(resource), body: JSON.parse(init.body) });
+      return chatSse([
+        chatChunk({ role: 'assistant', content: '' }),
+        chatChunk({ content: '', reasoning_content: 'step-1 ' }),
+        chatChunk({ content: '', reasoning_content: 'step-2 ' }),
+        chatChunk({ content: '<th' }),
+        chatChunk({ content: 'ink>tag-reason</thi' }),
+        chatChunk({ content: 'nk>{"bias":"bullish","confidence":91}' }),
+        chatChunk({}, { finishReason: 'stop' }),
+        chatChunk(null, {
+          usage: {
+            prompt_tokens: 120,
+            completion_tokens: 24,
+            total_tokens: 144,
+            prompt_tokens_details: { cached_tokens: 40 },
+            completion_tokens_details: { reasoning_tokens: 10 },
+          },
+        }),
+      ]);
+    },
+  });
+
+  const res = await request('/v1/complete', {
+    model: deepseek1214,
+    messages: [
+      { role: 'system', content: 'Return strict JSON.' },
+      { role: 'user', content: 'Analyze XAUUSD.' },
+    ],
+    text: {
+      format: {
+        type: 'json_schema',
+        name: 'technical_analysis',
+        strict: true,
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['bias', 'confidence'],
+          properties: { bias: { type: 'string' }, confidence: { type: 'integer' } },
+        },
+      },
+    },
+    thinking: { type: 'disabled' },
+    max_output_tokens: 2048,
+    prompt_cache_key: 'gold-analysis',
+    stream: true,
+  });
+
+  assert.equal(res.status, 200);
+  const events = parseSseText(await res.text());
+  const reasoningDeltas = events.filter(e => e.event === 'reasoning').map(e => e.data.delta).join('');
+  const contentDeltas = events.filter(e => e.event === 'content').map(e => e.data.delta).join('');
+  const done = events.find(e => e.event === 'done');
+
+  assert.equal(reasoningDeltas, 'step-1 step-2 tag-reason');
+  assert.equal(contentDeltas, '{"bias":"bullish","confidence":91}');
+  assert.ok(done);
+  assert.equal(done.data.reasoning, 'step-1 step-2 tag-reason');
+  assert.equal(done.data.content, '{"bias":"bullish","confidence":91}');
+  assert.equal(done.data.stopReason, 'stop');
+  assert.equal(done.data.usage.inputTokens, 120);
+  assert.equal(done.data.usage.outputTokens, 24);
+  assert.equal(done.data.usage.cacheReadTokens, 40);
+  assert.equal(done.data.usage.reasoningTokens, 10);
+  assert.equal(done.data.usage.totalTokens, 144);
+  assert.equal(done.data.rawUsage.completion_tokens, 24);
+
+  assert.equal(seen[0].url, 'https://gateway.invalid/v1/chat/completions');
+  assert.deepEqual(seen[0].body.messages, [
+    { role: 'system', content: 'Return strict JSON.' },
+    { role: 'user', content: 'Analyze XAUUSD.' },
+  ]);
+  assert.equal(seen[0].body.max_tokens, 2048);
+  assert.equal(seen[0].body.max_completion_tokens, undefined);
+  assert.equal(seen[0].body.store, undefined);
+  assert.equal(seen[0].body.text, undefined);
+  assert.equal(seen[0].body.reasoning, undefined);
+  assert.equal(seen[0].body.reasoning_effort, undefined);
+  assert.deepEqual(seen[0].body.thinking, { type: 'disabled' });
+  assert.equal(seen[0].body.prompt_cache_key, 'gold-analysis');
+  assert.deepEqual(seen[0].body.stream_options, { include_usage: true });
+  assert.deepEqual(seen[0].body.response_format, {
+    type: 'json_schema',
+    json_schema: {
+      name: 'technical_analysis',
+      strict: true,
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['bias', 'confidence'],
+        properties: { bias: { type: 'string' }, confidence: { type: 'integer' } },
+      },
+    },
+  });
+});
+
+test('chat-completions fast model supports patrol_decision tool_choice and lowest-index valid tool selection', async t => {
+  let upstream;
+  const patrolSchema = {
+    type: 'object',
+    properties: {
+      action: { type: 'string', enum: ['HOLD', 'ENTER'] },
+      entry_price: { type: 'number' },
+    },
+    required: ['action'],
+  };
+
+  const request = await start(t, {
+    modelIds: [strategic, deepseek, deepseek1214],
+    chatCompletionsModels: [deepseek1214],
+    fetch: async (resource, init) => {
+      assert.equal(String(resource), 'https://gateway.invalid/v1/chat/completions');
+      upstream = JSON.parse(init.body);
+      return chatSse([
+        chatChunk({ role: 'assistant', content: '' }),
+        // Index 2 (higher index) arrives before index 1 (valid) and index 0 (malformed JSON)
+        chatChunk({
+          content: '',
+          tool_calls: [{ index: 2, id: 'call_late', type: 'function', function: { name: 'patrol_decision', arguments: '{"action":"ENTER"}' } }],
+        }),
+        chatChunk({
+          content: '',
+          tool_calls: [{ index: 0, id: 'call_bad', type: 'function', function: { name: 'patrol_decision', arguments: '{"action":' } }],
+        }),
+        chatChunk({
+          content: '',
+          tool_calls: [{ index: 1, id: 'call_best', type: 'function', function: { name: 'patrol_decision', arguments: '' } }],
+        }),
+        chatChunk({
+          content: '',
+          tool_calls: [{ index: 1, type: 'function', function: { arguments: '{"action":"HOLD",' } }],
+        }),
+        chatChunk({
+          content: '',
+          tool_calls: [{ index: 1, type: 'function', function: { arguments: '"entry_price":3750.5}' } }],
+        }),
+        chatChunk({}, { finishReason: 'tool_calls' }),
+        chatChunk(null, { usage: { prompt_tokens: 80, completion_tokens: 12, total_tokens: 92 } }),
+      ]);
+    },
+  });
+
+  const res = await request('/v1/complete', {
+    model: deepseek1214,
+    messages: [{ role: 'system', content: 'Patrol rules' }, { role: 'user', content: 'Check bar' }],
+    tools: [{ name: 'patrol_decision', description: 'Output decision', parameters: patrolSchema }],
+    tool_choice: { type: 'function', name: 'patrol_decision' },
+    thinking: { type: 'disabled' },
+    stream: true,
+  });
+
+  assert.equal(res.status, 200);
+  const events = parseSseText(await res.text());
+  assert.ok(events.some(e => e.event === 'tool_call'));
+  const done = events.find(e => e.event === 'done');
+  assert.ok(done);
+  assert.equal(done.data.stopReason, 'toolUse');
+  assert.deepEqual(done.data.toolUse, {
+    id: 'call_best',
+    name: 'patrol_decision',
+    input: { action: 'HOLD', entry_price: 3750.5 },
+  });
+  assert.equal(done.data.usage.inputTokens, 80);
+  assert.equal(done.data.usage.outputTokens, 12);
+
+  assert.deepEqual(upstream.tools[0], {
+    type: 'function',
+    function: {
+      name: 'patrol_decision',
+      description: 'Output decision',
+      parameters: patrolSchema,
+    },
+  });
+  assert.deepEqual(upstream.tool_choice, {
+    type: 'function',
+    function: { name: 'patrol_decision' },
+  });
+  assert.deepEqual(upstream.thinking, { type: 'disabled' });
+});
+
+test('chat-completions idle watchdog resets on real deltas, rejects empty keepalives/stalls with 504, and rejects truncated streams with 502', async t => {
+  const activeReq = await start(t, {
+    modelIds: [strategic, deepseek, deepseek1214],
+    chatCompletionsModels: [deepseek1214],
+    idleTimeoutMs: 120,
+    fetch: async (_url, init) => delayedChatSse([
+      { waitMs: 10, chunk: chatChunk({ role: 'assistant', content: '' }) },
+      { waitMs: 45, chunk: chatChunk({ content: '', reasoning_content: 'r1 ' }) },
+      { waitMs: 45, chunk: chatChunk({ content: '', reasoning_content: 'r2' }) },
+      { waitMs: 45, chunk: chatChunk({ content: 'ok ' }) },
+      { waitMs: 45, chunk: chatChunk({ content: 'done' }) },
+      { waitMs: 10, chunk: chatChunk({}, { finishReason: 'stop' }) },
+    ], init.signal),
+  });
+  const activeRes = await activeReq('/v1/complete', {
+    model: deepseek1214,
+    messages: [{ role: 'user', content: 'slow chat stream' }],
+    stream: true,
+  });
+  assert.equal(activeRes.status, 200);
+  const activeEvents = parseSseText(await activeRes.text());
+  const activeDone = activeEvents.find(e => e.event === 'done');
+  assert.ok(activeDone, 'active Chat Completions stream exceeding idleTimeoutMs total must succeed');
+  assert.equal(activeDone.data.reasoning, 'r1 r2');
+  assert.equal(activeDone.data.content, 'ok done');
+  assert.ok(activeDone.data.timing.durationMs >= 180);
+
+  const emptyFramesReq = await start(t, {
+    modelIds: [strategic, deepseek, deepseek1214],
+    chatCompletionsModels: [deepseek1214],
+    idleTimeoutMs: 90,
+    fetch: async (_url, init) => delayedChatSse([
+      { waitMs: 20, chunk: chatChunk({ role: 'assistant', content: '' }) },
+      { waitMs: 25, chunk: chatChunk({ content: '' }) },
+      { waitMs: 25, chunk: chatChunk({ content: '', reasoning_content: '' }) },
+      { waitMs: 25, chunk: chatChunk({ content: '' }) },
+      { waitMs: 25, chunk: chatChunk({ content: 'too late' }) },
+      { waitMs: 5, chunk: chatChunk({}, { finishReason: 'stop' }) },
+    ], init.signal),
+  });
+  const stalledRes = await emptyFramesReq('/v1/complete', {
+    model: deepseek1214,
+    messages: [{ role: 'user', content: 'empty frames' }],
+  });
+  assert.equal(stalledRes.status, 504);
+  assert.deepEqual(await stalledRes.json(), { error: 'deadline_exceeded' });
+
+  const truncatedReq = await start(t, {
+    modelIds: [strategic, deepseek, deepseek1214],
+    chatCompletionsModels: [deepseek1214],
+    fetch: async () => chatSse([
+      chatChunk({ role: 'assistant', content: '' }),
+      chatChunk({ content: 'partial' }),
+    ], { includeDone: false }),
+  });
+  const truncatedRes = await truncatedReq('/v1/complete', {
+    model: deepseek1214,
+    messages: [{ role: 'user', content: 'truncated' }],
+  });
+  assert.equal(truncatedRes.status, 502);
+  assert.deepEqual(await truncatedRes.json(), { error: 'upstream_completion_failed', stopReason: 'error' });
+});
+
+test('strategic qwen4-max and Responses fallback model always stay on /v1/responses even when chatCompletionsModels includes strategic', async t => {
+  const urls = [];
+  const request = await start(t, {
+    modelIds: [strategic, deepseek, deepseek1214],
+    chatCompletionsModels: [strategic, deepseek1214],
+    fetch: async (resource, init) => {
+      const url = String(resource);
+      const body = JSON.parse(init.body);
+      urls.push({ model: body.model, url });
+      if (url.endsWith('/chat/completions')) {
+        return chatSse([
+          chatChunk({ content: 'chat-ok' }),
+          chatChunk({}, { finishReason: 'stop' }),
+        ]);
+      }
+      if (body.tools?.some(entry => entry.name === 'submit_strategy_plan')) {
+        return simpleToolResp('s1', 'submit_strategy_plan', {
+          active_plan_status: 'none',
+          bias: 'hold',
+          confidence: 70,
+          summary: 'Hold via Responses',
+        });
+      }
+      return simpleTextResp('resp-ok');
+    },
+    callbackFetch: async () => Response.json({ passed: true, terminate: true, plan: { bias: 'hold', confidence: 70 } }),
+  });
+
+  const strategicAgentRes = await request('/v1/agent/strategic', strategy);
+  assert.equal(strategicAgentRes.status, 200);
+
+  const strategicCompRes = await request('/v1/complete', {
+    model: strategic,
+    messages: [{ role: 'user', content: 'hi' }],
+  });
+  assert.equal(strategicCompRes.status, 200);
+  assert.equal((await strategicCompRes.json()).content, 'resp-ok');
+
+  const fallbackCompRes = await request('/v1/complete', {
+    model: deepseek,
+    messages: [{ role: 'user', content: 'hi' }],
+  });
+  assert.equal(fallbackCompRes.status, 200);
+  assert.equal((await fallbackCompRes.json()).content, 'resp-ok');
+
+  const fastCompRes = await request('/v1/complete', {
+    model: deepseek1214,
+    messages: [{ role: 'user', content: 'hi' }],
+  });
+  assert.equal(fastCompRes.status, 200);
+  assert.equal((await fastCompRes.json()).content, 'chat-ok');
+
+  assert.deepEqual(urls, [
+    { model: strategic, url: 'https://gateway.invalid/v1/responses' },
+    { model: strategic, url: 'https://gateway.invalid/v1/responses' },
+    { model: deepseek, url: 'https://gateway.invalid/v1/responses' },
+    { model: deepseek1214, url: 'https://gateway.invalid/v1/chat/completions' },
+  ]);
 });

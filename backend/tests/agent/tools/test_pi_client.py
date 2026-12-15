@@ -554,3 +554,35 @@ async def test_specialists_attach_responses_json_schema_text_format() -> None:
     for b in seen:
         assert b["text"]["format"]["type"] == "json_schema"
         assert b["text"]["format"]["strict"] is True
+
+
+def test_dual_layer_runtime_resolves_fast_and_strategic_models() -> None:
+    """优先读 PI_FAST_MODEL 并回落至 LLM_TRADE_MODEL/LLM_SPECIALIST_MODEL，战略层保持 qwen4-max。"""
+    from unittest.mock import MagicMock
+
+    from backend.services.strategy.runtime import create_dual_layer_runtime
+
+    rt_default = create_dual_layer_runtime(store=MagicMock(), env={})
+    assert rt_default.strategic_pi_client.get_model() == "qwen4-max"
+    assert rt_default.fast_pi_client.get_model() == "deepseek-v4.1-flash"
+
+    rt_trade_fallback = create_dual_layer_runtime(
+        store=MagicMock(),
+        env={"LLM_TRADE_MODEL": "deepseek-v4.1-flash-1214"},
+    )
+    assert rt_trade_fallback.strategic_pi_client.get_model() == "qwen4-max"
+    assert rt_trade_fallback.fast_pi_client.get_model() == "deepseek-v4.1-flash-1214"
+
+    rt_pi_fast = create_dual_layer_runtime(
+        store=MagicMock(),
+        env={
+            "PI_FAST_MODEL": "deepseek-v4.1-flash-1214",
+            "LLM_TRADE_MODEL": "deepseek-v4.1-flash",
+            "LLM_SPECIALIST_MODEL": "deepseek-v4.1-flash",
+            "LLM_FALLBACK_MODEL": "deepseek-v4.1-flash",
+        },
+    )
+    assert rt_pi_fast.strategic_pi_client.get_model() == "qwen4-max"
+    assert rt_pi_fast.strategic_pi_client._config.fallback_model == "deepseek-v4.1-flash"
+    assert rt_pi_fast.fast_pi_client.get_model() == "deepseek-v4.1-flash-1214"
+    assert rt_pi_fast.fast_pi_client._config.thinking_disabled is True

@@ -66,6 +66,11 @@ function parseOptionalInt(value) {
   return Number(value);
 }
 
+function parseCsvList(value) {
+  if (typeof value !== 'string') return [];
+  return value.split(',').map(item => item.trim()).filter(Boolean);
+}
+
 async function readBody(request) {
   const chunks = [];
   let length = 0;
@@ -120,6 +125,7 @@ export function createPiServer({
   baseUrl,
   apiKey,
   modelIds = [STRATEGIC_MODEL, FAST_MODEL],
+  chatCompletionsModels = [],
   callbackBaseUrl = 'http://backend:8000',
   sharedSecret,
   callbackFetch = globalThis.fetch,
@@ -163,7 +169,15 @@ export function createPiServer({
     || resolvedMaxCompletionInFlight < 1 || resolvedMaxCompletionInFlight > 128) {
     throw new Error('Invalid timeout, turn, retry or concurrency configuration');
   }
-  const allowedModels = new Set(modelIds.map(value => value.trim()).filter(Boolean));
+  const resolvedChatCompletionsModels = new Set(
+    Array.from(chatCompletionsModels ?? [], value => String(value).trim()).filter(Boolean),
+  );
+  resolvedChatCompletionsModels.delete(STRATEGIC_MODEL);
+
+  const allowedModels = new Set([
+    ...modelIds.map(value => value.trim()).filter(Boolean),
+    ...resolvedChatCompletionsModels,
+  ]);
   if (![STRATEGIC_MODEL, FAST_MODEL].every(model => allowedModels.has(model))) {
     throw new Error('Both strategic and specialist models must be configured');
   }
@@ -172,6 +186,7 @@ export function createPiServer({
     baseUrl: target.href.replace(/\/$/, ''),
     apiKey,
     modelIds: [...allowedModels],
+    chatCompletionsModels: [...resolvedChatCompletionsModels],
     fetch,
     maxRetries,
     enablePromptCaching,
@@ -471,6 +486,7 @@ export function createPiServer({
       host,
       port: typeof bound === 'object' && bound ? bound.port : port,
       models: [...allowedModels],
+      chatCompletionsModels: [...resolvedChatCompletionsModels],
       maxStrategicInFlight: resolvedMaxStrategicInFlight,
       maxCompletionInFlight: resolvedMaxCompletionInFlight,
       idleTimeoutMs: resolvedIdleTimeoutMs,
@@ -484,17 +500,22 @@ export function createPiServer({
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const env = process.env;
+  const chatCompletionsModels = parseCsvList(env.PI_CHAT_COMPLETIONS_MODELS);
   const server = createPiServer({
     baseUrl: env.LLM_BASE_URL || 'https://api.openai.com/v1',
     apiKey: env.LLM_API_KEY,
     modelIds: [
       STRATEGIC_MODEL,
       FAST_MODEL,
+      env.PI_STRATEGIC_MODEL,
+      env.PI_FAST_MODEL,
       env.LLM_MODEL,
       env.LLM_TRADE_MODEL,
       env.LLM_SPECIALIST_MODEL,
       env.LLM_FALLBACK_MODEL,
+      ...chatCompletionsModels,
     ].filter(Boolean),
+    chatCompletionsModels,
     callbackBaseUrl: env.PI_CALLBACK_BASE_URL || 'http://backend:8000',
     sharedSecret: env.PI_RUNTIME_SHARED_SECRET,
     enablePromptCaching: env.LLM_ENABLE_PROMPT_CACHING === 'true',

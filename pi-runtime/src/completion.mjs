@@ -1,3 +1,4 @@
+import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completions.lazy';
 import { openAIResponsesApi } from '@earendil-works/pi-ai/api/openai-responses.lazy';
 import { createModels, createProvider } from '@earendil-works/pi-ai/models';
 import { createThinkTagSplitter, extractThinking, splitReasoningAndContent } from './thinking.mjs';
@@ -30,11 +31,14 @@ export function hasContentActivity(delta) {
 }
 
 /**
- * 检测 OpenAI Responses SSE 事件是否包含真实内容/推理/工具增量（用于空闲看门狗重置）。
- * response.created / response.in_progress / 空 delta 等保活帧一律返回 false。
+ * 检测 OpenAI Responses SSE 事件或 Chat Completions chunk 是否包含真实内容/推理/工具增量（用于空闲看门狗重置）。
+ * response.created / response.in_progress / 空 delta / 仅 usage 尾帧一律返回 false。
  */
 export function hasProviderEventActivity(event) {
   if (!event || typeof event !== 'object') return false;
+  if (Array.isArray(event.choices)) {
+    return hasContentActivity(event.choices[0]?.delta);
+  }
   switch (event.type) {
     case 'response.output_text.delta':
     case 'response.refusal.delta':
@@ -97,32 +101,74 @@ export function createIdleWatchdog(idleTimeoutMs, parentSignal) {
   };
 }
 
-export function createGateway({ baseUrl, apiKey, modelIds, fetch, maxRetries, enablePromptCaching }) {
+export function createGateway({
+  baseUrl,
+  apiKey,
+  modelIds,
+  chatCompletionsModels = [],
+  fetch,
+  maxRetries,
+  enablePromptCaching,
+}) {
+  const chatModels = new Set(
+    Array.from(chatCompletionsModels ?? [], id => String(id).trim()).filter(Boolean),
+  );
+  // 硬约束：战略主模型始终走 OpenAI Responses (/v1/responses)
+  chatModels.delete(STRATEGIC_MODEL);
+
   const models = createModels({ identity: { attribution: null } });
   models.setProvider(createProvider({
     id: provider,
     auth: { apiKey: { name: 'Gateway key', resolve: async () => ({ auth: { apiKey } }) } },
-    api: openAIResponsesApi(),
-    models: Array.from(modelIds, id => ({
-      id,
-      name: id,
-      api: 'openai-responses',
-      provider,
-      baseUrl,
-      input: ['text'],
-      reasoning: true,
-      contextWindow: 128000,
-      maxTokens: 32768,
-      thinkingLevelMap: { off: null },
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      compat: {
-        supportsDeveloperRole: false,
-        supportsStrictMode: false,
-        supportsLongCacheRetention: false,
-        supportsMaxOutputTokens: true,
-        promptCacheKeyMode: 'auto',
-      },
-    })),
+    api: {
+      'openai-responses': openAIResponsesApi(),
+      'openai-completions': openAICompletionsApi(),
+    },
+    models: Array.from(modelIds, id => (chatModels.has(id)
+      ? {
+          id,
+          name: id,
+          api: 'openai-completions',
+          provider,
+          baseUrl,
+          input: ['text'],
+          reasoning: true,
+          contextWindow: 128000,
+          maxTokens: 32768,
+          thinkingLevelMap: { off: null },
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+          compat: {
+            supportsStore: false,
+            supportsDeveloperRole: false,
+            supportsReasoningEffort: true,
+            supportsUsageInStreaming: true,
+            supportsFinishReason: true,
+            supportsStrictMode: false,
+            supportsLongCacheRetention: false,
+            maxTokensField: 'max_tokens',
+            promptCacheKeyMode: 'auto',
+          },
+        }
+      : {
+          id,
+          name: id,
+          api: 'openai-responses',
+          provider,
+          baseUrl,
+          input: ['text'],
+          reasoning: true,
+          contextWindow: 128000,
+          maxTokens: 32768,
+          thinkingLevelMap: { off: null },
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+          compat: {
+            supportsDeveloperRole: false,
+            supportsStrictMode: false,
+            supportsLongCacheRetention: false,
+            supportsMaxOutputTokens: true,
+            promptCacheKeyMode: 'auto',
+          },
+        })),
   }));
 
   return {
@@ -134,34 +180,88 @@ export function createGateway({ baseUrl, apiKey, modelIds, fetch, maxRetries, en
         reasoningEffort,
         reasoning,
         text,
+        toolChoice,
         onProviderStreamEvent,
         ...streamOptions
       } = options;
 
       const samplingParams = {};
       let resolvedReasoningEffort = reasoningEffort;
+      let resolvedToolChoice = toolChoice;
+      const isChatCompletions = model?.api === 'openai-completions';
 
-      if (thinking?.type === 'disabled') {
-        resolvedReasoningEffort = undefined;
-        samplingParams.reasoning = { effort: 'none' };
-      } else if (isObject(reasoning)) {
-        resolvedReasoningEffort = undefined;
-        samplingParams.reasoning = reasoning;
-      } else if (typeof reasoning === 'string' && resolvedReasoningEffort === undefined) {
-        resolvedReasoningEffort = reasoning;
-      } else if (thinking?.type === 'enabled' && resolvedReasoningEffort === undefined) {
-        resolvedReasoningEffort = 'medium';
+      if (isChatCompletions) {
+        if (thinking?.type === 'disabled') {
+          resolvedReasoningEffort = undefined;
+          samplingParams.thinking = { type: 'disabled' };
+        } else if (thinking?.type === 'enabled') {
+          samplingParams.thinking = { type: 'enabled' };
+          if (resolvedReasoningEffort === 'none') {
+            resolvedReasoningEffort = undefined;
+          }
+        } else if (isObject(reasoning)) {
+          if (reasoning.effort === 'none') {
+            resolvedReasoningEffort = undefined;
+            samplingParams.thinking = { type: 'disabled' };
+          } else if (typeof reasoning.effort === 'string') {
+            resolvedReasoningEffort = reasoning.effort;
+          }
+        } else if (typeof reasoning === 'string' && resolvedReasoningEffort === undefined) {
+          if (reasoning === 'none') {
+            samplingParams.thinking = { type: 'disabled' };
+          } else {
+            resolvedReasoningEffort = reasoning;
+          }
+        }
+        if (resolvedReasoningEffort === 'none') {
+          resolvedReasoningEffort = undefined;
+          samplingParams.thinking = { type: 'disabled' };
+        }
+
+        if (isObject(text?.format)) {
+          if (text.format.type === 'json_schema') {
+            samplingParams.response_format = {
+              type: 'json_schema',
+              json_schema: {
+                name: text.format.name,
+                schema: text.format.schema,
+                ...(text.format.strict !== undefined ? { strict: text.format.strict } : {}),
+                ...(text.format.description !== undefined ? { description: text.format.description } : {}),
+              },
+            };
+          } else if (text.format.type === 'json_object' || text.format.type === 'text') {
+            samplingParams.response_format = { type: text.format.type };
+          }
+        }
+
+        if (isObject(resolvedToolChoice) && resolvedToolChoice.type === 'function' && typeof resolvedToolChoice.name === 'string') {
+          resolvedToolChoice = { type: 'function', function: { name: resolvedToolChoice.name } };
+        }
+      } else {
+        if (thinking?.type === 'disabled') {
+          resolvedReasoningEffort = undefined;
+          samplingParams.reasoning = { effort: 'none' };
+        } else if (isObject(reasoning)) {
+          resolvedReasoningEffort = undefined;
+          samplingParams.reasoning = reasoning;
+        } else if (typeof reasoning === 'string' && resolvedReasoningEffort === undefined) {
+          resolvedReasoningEffort = reasoning;
+        } else if (thinking?.type === 'enabled' && resolvedReasoningEffort === undefined) {
+          resolvedReasoningEffort = 'medium';
+        }
+
+        if (text !== undefined) {
+          samplingParams.text = text;
+        }
       }
 
-      if (text !== undefined) {
-        samplingParams.text = text;
-      }
       if (enablePromptCaching || requestCacheKey === cacheKey) {
         samplingParams.prompt_cache_key = cacheKey;
       }
 
       return models.stream(model, context, {
         ...streamOptions,
+        toolChoice: resolvedToolChoice,
         fetch,
         maxRetries,
         cacheRetention: 'none',
@@ -360,7 +460,11 @@ function usageTotals(usage, raw) {
     ?? billing?.prompt_tokens
     ?? (usage.input + usage.cacheRead + usage.cacheWrite);
   const outputTokens = raw?.output_tokens ?? raw?.completion_tokens ?? billing?.completion_tokens ?? usage.output ?? 0;
-  const reasoningTokens = raw?.output_tokens_details?.reasoning_tokens ?? usage.reasoning ?? 0;
+  const reasoningTokens = raw?.output_tokens_details?.reasoning_tokens
+    ?? raw?.completion_tokens_details?.reasoning_tokens
+    ?? raw?.reasoning_tokens
+    ?? usage.reasoning
+    ?? 0;
   const totalTokens = raw?.total_tokens ?? (inputTokens + outputTokens);
   return {
     inputTokens,
@@ -427,6 +531,50 @@ export async function complete(
       onProviderStreamEvent: event => {
         seenProviderFrame = true;
         if (!event || typeof event !== 'object') return;
+
+        if (Array.isArray(event.choices)) {
+          const choice = event.choices[0];
+          if (isObject(event.usage)) {
+            rawUsage = event.usage;
+          } else if (isObject(choice?.usage)) {
+            rawUsage = choice.usage;
+          }
+
+          const delta = choice?.delta;
+          if (isObject(delta)) {
+            if (Array.isArray(delta.tool_calls)) {
+              for (const tc of delta.tool_calls) {
+                if (isObject(tc) && typeof tc.id === 'string' && tc.id.length > 0) {
+                  const tcIdx = Number.isSafeInteger(tc.index) ? tc.index : indices.size;
+                  if (!indices.has(tc.id)) indices.set(tc.id, tcIdx);
+                }
+              }
+            }
+
+            const active = hasContentActivity(delta);
+            if (active) {
+              if (firstContentAt === null) firstContentAt = Date.now();
+              watchdog.touch();
+            }
+
+            const thinkingDelta = extractThinking(delta);
+            if (thinkingDelta.length > 0) {
+              emittedReasoningDelta = true;
+              reasoningParts.push(thinkingDelta);
+              onEvent?.('reasoning', { delta: thinkingDelta });
+            }
+
+            if (typeof delta.content === 'string' && delta.content.length > 0) {
+              emittedTextDelta = true;
+              thinkTagSplitter.push(delta.content);
+            }
+
+            if (hasToolCallActivity(delta.tool_calls)) {
+              onEvent?.('tool_call', { active: true });
+            }
+          }
+          return;
+        }
 
         if ((event.type === 'response.completed' || event.type === 'response.incomplete') && event.response?.usage) {
           rawUsage = event.response.usage;
