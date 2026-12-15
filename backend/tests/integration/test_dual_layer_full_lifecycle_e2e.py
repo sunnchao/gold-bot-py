@@ -746,9 +746,21 @@ async def test_e2e_phase2_and_phase3_full_position_lifecycle_memory_blackout_and
             },
             headers=AUTH_HEADERS,
         )
-        await _wait_until(lambda: store.list_patrol_logs(ACCOUNT_ID, "GOLDM#", limit=3))
-        plogs = await store.list_patrol_logs(ACCOUNT_ID, "GOLDM#", limit=3)
-        assert plogs[0]["action_taken"] == "blocked_macro_blackout"
+        expected_m15_bar = str(m15_base[-2]["time"])
+
+        async def _find_m15_patrol_log() -> dict[str, Any] | None:
+            rows = await store.list_patrol_logs(ACCOUNT_ID, "GOLDM#", limit=10)
+            for row in rows:
+                raw_details = row.get("details_json")
+                details = json.loads(raw_details) if isinstance(raw_details, str) and raw_details else {}
+                if str(details.get("bar_time") or "") == expected_m15_bar:
+                    return row
+            return None
+
+        await _wait_until(_find_m15_patrol_log)
+        m15_log = await _find_m15_patrol_log()
+        assert m15_log is not None
+        assert m15_log["action_taken"] == "blocked_macro_blackout"
 
         # 解除黑窗
         del_bo = await client.post(
